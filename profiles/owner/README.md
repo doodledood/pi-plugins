@@ -8,7 +8,7 @@ This is a copy/merge profile for the owner's Pi setup. It is not a blind overwri
 - `mcp.example.json`: MCP setup template with placeholders for local wrapper paths, direct remote MCP URLs, `mcp-remote` command servers, proxy-style MCP URLs, proxy IDs, and API keys.
 - `models.example.json`: model override example.
 - `AGENTS.md` and `APPEND_SYSTEM.md`: The owner's global instruction/profile text.
-- `configs/`: current non-secret extension config defaults.
+- `configs/`: current non-secret extension config overrides. Default-valued fields are intentionally omitted so package defaults continue to apply.
 
 ## Install/copy flow
 
