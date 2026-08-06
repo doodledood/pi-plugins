@@ -49,7 +49,7 @@ These repos carry a `.claude/.manifest-dev-sync.json` and sync together under `-
 
 | Repo | Layout | Notes |
 |---|---|---|
-| `owner/private-repo-a` | plain | |
+| `owner/private-repo-a` | plain + `.agents/` mirror | |
 | `owner/private-repo-b` | plain + `.agents/` mirror | |
 | `owner/private-repo-c` | plain, no `.agents/` | no mirror to manage |
 | `doodledood/claude-code-plugins` | plain + `.agents/` mirror | `review-prompt` is a foreign symlink, always skipped |
