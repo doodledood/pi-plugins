@@ -25,7 +25,7 @@ For agent-guided replication onto another computer—including target inspection
   local, and so does the rest of `~/.pi/hq`: rulings, decisions, logs and session state.
 - `models.example.json` — empty model-provider template. The full profile keeps Sol and Luna's dual-window configuration in `configs/model-aliases.json` instead of using model-provider overrides.
 - `auth.example.json` — secret-free template for `~/.pi/agent/auth.json`. It uses `$OPENAI_API_KEY` env indirection and scopes `PI_CACHE_RETENTION=long` to the built-in OpenAI provider.
-- `AGENTS.md` and `APPEND_SYSTEM.md` — the owner's portable operating posture for the agent.
+- `AGENTS.md` — a lean, always-loaded operating posture, written in the voice of whoever installs it. Detail that only some work needs is disclosed in `CODING_CONVENTIONS.md` and `CLOUD_PLATFORM.md`; `AGENTS.md` keeps the rules a session must know before it would open either. It installs to `~/.agents/AGENTS.md`, and `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` are symlinks onto it, so Pi, Claude Code and Codex read one file and a rule changes in one place. Its last section points at `~/.agents/PERSONAL.md`, read when present. You write that file yourself: it holds what belongs to one person or one machine, such as merge rights, paths, accounts, alert routes and employer-specific workflows. Keep those there and leave `AGENTS.md` portable.
 
 ## Sync flow
 
@@ -37,7 +37,7 @@ For agent-guided replication onto another computer—including target inspection
    reviewing them. The Sol and Luna entries in `configs/model-aliases.json` enforce a 272K operating boundary through Pi's automatic compaction and native compact-and-retry paths while delegating allowed requests with a 1.05M target window. The goal-controller config deliberately overrides only checker model and thinking, leaving all other controller settings on package defaults.
 5. Copy or merge `agents/*.md` into `~/.pi/agent/agents/`; same-name files override `@gotgenes/pi-subagents` defaults. Copy or merge skill directories from `skills/` into `~/.agents/skills/`, backing up any same-named skill first.
 6. Copy or merge `auth.example.json` into `~/.pi/agent/auth.json`, keep it `0600`, and provide the real `OPENAI_API_KEY` through the local environment rather than in this repo.
-7. Merge `AGENTS.md` / `APPEND_SYSTEM.md` only when the user wants the owner's agent behavior.
+7. Merge `AGENTS.md` only when the user wants its agent behavior, into `~/.agents/AGENTS.md`, and copy `CODING_CONVENTIONS.md` and `CLOUD_PLATFORM.md` beside it — `AGENTS.md` points at both by name, so the references dangle without them. `PERSONAL.md` is optional and yours to write; `AGENTS.md` skips it when absent. Then symlink `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` onto `~/.agents/AGENTS.md`, backing up any real file at those paths first (merge its local rules in before replacing it). If `~/.pi/agent/APPEND_SYSTEM.md` exists, fold its content in too, then delete it.
 8. Copy `mcp.example.json` and `web-search.example.json` as local templates, then fill placeholders in local files. Do not ask the user to paste secrets into chat.
 9. If local MCP server names are changed, update matching `mcp-tool-loadout` prior keys in `configs/mcp-tool-loadout.json` before copying that config.
 10. If a previous machine used `models.json` or `model-aliases.json` for an older model profile, remove obsolete overrides and aliases before merging the current Sol and Luna aliases.
