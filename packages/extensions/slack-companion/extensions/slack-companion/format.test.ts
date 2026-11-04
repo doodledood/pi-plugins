@@ -26,7 +26,7 @@ const PROFILE = JSON.stringify({ result: "User ID: U0OWNER001\nUsername: dana.ow
 const SENT = JSON.stringify({ message_link: "https://example.slack.com/archives/D0FAKE0001/p1793710422126239", message_context: { message_ts: "1793710422.126239", channel_id: "D0FAKE0001" } });
 
 for (const [variant, text] of [["gateway", CHANNEL_GATEWAY], ["official", CHANNEL_OFFICIAL]] as const) {
-  test(`channel listing (${variant} format) yields ids, authors, reply counts and the next cursor`, () => {
+  test(`channel listing (${variant} format) yields ids, authors, text without the thread line, and the next cursor`, () => {
     const listing = parseChannelListing(text);
     assert.equal(listing.messages.length, 1);
     const [m] = listing.messages;
@@ -34,7 +34,6 @@ for (const [variant, text] of [["gateway", CHANNEL_GATEWAY], ["official", CHANNE
     assert.equal(m!.userId, "U0COLL0001");
     assert.equal(m!.userName, "Robin Colleague");
     assert.equal(m!.text, "1. agree.\n2. not sure I understand the question.");
-    assert.equal(m!.replyCount, 2);
     assert.equal(listing.nextCursor, "bmV4dF90czoxNzkzNzg0NTMyNjk1Mzg5");
   });
 }
@@ -50,8 +49,11 @@ test("thread listing yields the parent and replies, and strips the MCP footer", 
   assert.ok(listing.nextCursor);
 });
 
-test("a lookup's first header is the message looked up", () => {
-  assert.deepEqual(parseLookup(LOOKUP_OF_REPLY), { ts: "1793715394.603439", userId: "U0COLL0001" });
+test("a lookup returns the message looked up, its text ending at the server's trailer", () => {
+  assert.deepEqual(parseLookup(LOOKUP_OF_REPLY), { ts: "1793715394.603439", userId: "U0COLL0001", userName: "Robin Colleague", text: "Not sure how it can know but I like the direction", agentFooter: false });
+  const withReplies = parseLookup(THREAD);
+  assert.equal(withReplies.text, "Three things so I build the right thing:\n1. first");
+  assert.equal(withReplies.agentFooter, true);
 });
 
 test("profile and send results parse; garbage fails loudly", () => {
