@@ -1,7 +1,7 @@
 {
-  "defaultProvider": "anthropic",
-  "defaultModel": "claude-opus-5-5-full",
-  "defaultThinkingLevel": "high",
+  "defaultProvider": "google",
+  "defaultModel": "gemini-4-neon",
+  "defaultThinkingLevel": "xhigh",
   "enabledModels": [
     "anthropic/claude-opus-5-5:high",
     "anthropic/claude-opus-5-5-full:high",
@@ -9,7 +9,7 @@
     "openai/gpt-6.2-sol:high",
     "anthropic/claude-fable-5-2:max",
     "google/gemini-4-neon-300k:high",
-    "google/gemini-4-neon:high"
+    "google/gemini-4-neon:xhigh"
   ],
   "followUpMode": "all",
   "steeringMode": "all",

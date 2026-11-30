@@ -18,7 +18,7 @@ const expectedEnabledModels = [
   "openai/gpt-6.2-sol:high",
   "anthropic/claude-fable-5-2:max",
   "google/gemini-4-neon-300k:high",
-  "google/gemini-4-neon:high",
+  "google/gemini-4-neon:xhigh",
 ];
 
 function readJson(path) {
@@ -107,9 +107,9 @@ if (installedSettings && localSettings) {
     }),
   );
   for (const [label, settings] of [["installed", installedSettings], ["local", localSettings]]) {
-    if (settings.defaultProvider !== "anthropic") errors.push(`setup ${label} settings: defaultProvider must be anthropic`);
-    if (settings.defaultModel !== "claude-opus-5-5-full") errors.push(`setup ${label} settings: defaultModel must be claude-opus-5-5-full`);
-    if (settings.defaultThinkingLevel !== "high") errors.push(`setup ${label} settings: defaultThinkingLevel must be high`);
+    if (settings.defaultProvider !== "google") errors.push(`setup ${label} settings: defaultProvider must be google`);
+    if (settings.defaultModel !== "gemini-4-neon") errors.push(`setup ${label} settings: defaultModel must be gemini-4-neon`);
+    if (settings.defaultThinkingLevel !== "xhigh") errors.push(`setup ${label} settings: defaultThinkingLevel must be xhigh`);
     if (settings["pi-image-gen"]?.defaultModel !== "gpt-image-2.5-sunburst") {
       errors.push(`setup ${label} settings: pi-image-gen.defaultModel must be gpt-image-2.5-sunburst`);
     }

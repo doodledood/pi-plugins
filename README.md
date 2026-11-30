@@ -116,7 +116,7 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
 6. **Verify the effective setup**
    - Parse every JSON file changed without printing credential-bearing contents.
    - Run `pi list` and compare package identities with the selected package list.
-   - Run `pi --list-models`; for the full profile confirm `openai/gpt-6.2-astra`, `openai/gpt-6.2-sol`, `openai/gpt-5.6-luna`, `openai/gpt-6-luna`, `anthropic/claude-opus-5-5`, `anthropic/claude-opus-5-5-full`, `anthropic/claude-fable-5-2`, `google/gemini-4-neon-300k`, and `google/gemini-4-neon` are available. Confirm the configured model cycle contains only Opus 5.5 at high, Opus 5.5 full-window at high, Astra 6.2 at medium, Sol 6.2 at high, Fable 5.2 at max, Gemini 4 Neon 300K at high, and Gemini 4 Neon at high; Astra and Sol report 272K context, both Luna generations report 270K, Opus 5.5 and Gemini 4 Neon 300K report 300K, Fable 5.2, the Opus 5.5 full-window alias, and Gemini 4 Neon report 1M, and `model-aliases.json` gives the OpenAI models a 1,050,000-token target window, the Anthropic models a 1,000,000-token one, and Gemini 4 Neon 300K a 1,048,576-token one.
+   - Run `pi --list-models`; for the full profile confirm `openai/gpt-6.2-astra`, `openai/gpt-6.2-sol`, `openai/gpt-5.6-luna`, `openai/gpt-6-luna`, `anthropic/claude-opus-5-5`, `anthropic/claude-opus-5-5-full`, `anthropic/claude-fable-5-2`, `google/gemini-4-neon-300k`, and `google/gemini-4-neon` are available. Confirm the configured model cycle contains only Opus 5.5 at high, Opus 5.5 full-window at high, Astra 6.2 at medium, Sol 6.2 at high, Fable 5.2 at max, Gemini 4 Neon 300K at high, and Gemini 4 Neon at xhigh; Astra and Sol report 272K context, both Luna generations report 270K, Opus 5.5 and Gemini 4 Neon 300K report 300K, Fable 5.2, the Opus 5.5 full-window alias, and Gemini 4 Neon report 1M, and `model-aliases.json` gives the OpenAI models a 1,050,000-token target window, the Anthropic models a 1,000,000-token one, and Gemini 4 Neon 300K a 1,048,576-token one.
    - Confirm each selected config, instruction, and agent file exists at its target path. For the goal-controller profile, confirm `checker.model: openai/gpt-6-luna` and `checker.thinking: medium`; for the Explore override, confirm `model: openai/gpt-5.6-luna` and `thinking: medium` without displaying unrelated local content.
    - Search copied files for unresolved markers such as `<...>` and `/ABSOLUTE/PATH/TO`; report them rather than inventing values.
    - Restart Pi or run `/reload` after changing settings, instruction files, or agent definitions.
@@ -130,9 +130,9 @@ The normal setup template is [`setup/settings.example.json`](setup/settings.exam
 
 ```json
 {
-  "defaultProvider": "anthropic",
-  "defaultModel": "claude-opus-5-5-full",
-  "defaultThinkingLevel": "high",
+  "defaultProvider": "google",
+  "defaultModel": "gemini-4-neon",
+  "defaultThinkingLevel": "xhigh",
   "enabledModels": [
     "anthropic/claude-opus-5-5:high",
     "anthropic/claude-opus-5-5-full:high",
@@ -140,7 +140,7 @@ The normal setup template is [`setup/settings.example.json`](setup/settings.exam
     "openai/gpt-6.2-sol:high",
     "anthropic/claude-fable-5-2:max",
     "google/gemini-4-neon-300k:high",
-    "google/gemini-4-neon:high"
+    "google/gemini-4-neon:xhigh"
   ],
   "theme": "graphite",
   "pi-image-gen": {
@@ -149,7 +149,7 @@ The normal setup template is [`setup/settings.example.json`](setup/settings.exam
 }
 ```
 
-The setup makes `anthropic/claude-opus-5-5-full` the default at high thinking, so a session starts on the planning window. The model cycle contains Opus 5.5 at high twice, Astra 6.2 at medium, Sol 6.2 at high, Fable 5.2 at max, and Gemini 4 Neon at high twice. The two Opus 5.5 entries are a plan/execute pair: plan and figure things out on `claude-opus-5-5-full`, which exposes the whole 1,000,000-token window, then switch to `claude-opus-5-5`, which compacts at 300,000, to execute. Gemini 4 Neon has the same split: `gemini-4-neon` runs directly on Google's own 1,048,576-token window with no visible boundary, and `gemini-4-neon-300k` compacts at 300,000. Fable 5.2 is unrestricted. The Luna helper models remain selectable outside the quick-switch cycle. [`setup/configs/model-aliases.json`](setup/configs/model-aliases.json) defines visible operating windows of 272,000 tokens for Astra and Sol, 270,000 for both Luna generations, and 300,000 for Opus 5.5 and Gemini 4 Neon 300K; Fable 5.2 and the Opus 5.5 full-window alias have no visible boundary. Pi starts automatic compaction one configured response reserve below the visible window; a tool loop that reaches the edge first triggers native compact-and-retry. Delegated calls and Pi-owned summaries retain the existing target windows: 1,050,000 for OpenAI, 1,000,000 for Anthropic, and 1,048,576 for Google.
+The setup makes `google/gemini-4-neon` the default at xhigh thinking, so a session starts on Neon's full 1,048,576-token window. The model cycle contains Opus 5.5 at high twice, Astra 6.2 at medium, Sol 6.2 at high, Fable 5.2 at max, Gemini 4 Neon 300K at high, and Gemini 4 Neon at xhigh. The two Opus 5.5 entries are a plan/execute pair: plan and figure things out on `claude-opus-5-5-full`, which exposes the whole 1,000,000-token window, then switch to `claude-opus-5-5`, which compacts at 300,000, to execute. Gemini 4 Neon has the same split: `gemini-4-neon` runs directly on Google's own 1,048,576-token window with no visible boundary, and `gemini-4-neon-300k` compacts at 300,000. Fable 5.2 is unrestricted. The Luna helper models remain selectable outside the quick-switch cycle. [`setup/configs/model-aliases.json`](setup/configs/model-aliases.json) defines visible operating windows of 272,000 tokens for Astra and Sol, 270,000 for both Luna generations, and 300,000 for Opus 5.5 and Gemini 4 Neon 300K; Fable 5.2 and the Opus 5.5 full-window alias have no visible boundary. Pi starts automatic compaction one configured response reserve below the visible window; a tool loop that reaches the edge first triggers native compact-and-retry. Delegated calls and Pi-owned summaries retain the existing target windows: 1,050,000 for OpenAI, 1,000,000 for Anthropic, and 1,048,576 for Google.
 
 [`setup/configs/goal-controller.config.json`](setup/configs/goal-controller.config.json) pins Aviram's goal checker to `openai/gpt-6-luna` at `medium`, regardless of the active session model. This is a setup-specific override; the goal-controller package still defaults both checker fields to `inherit`.
 
@@ -241,9 +241,9 @@ Merge is the default when target configuration exists. Do not run the fresh-prof
 
 The full-profile defaults available for an explicit merge are:
 
-- `defaultProvider: "anthropic"`
-- `defaultModel: "claude-opus-5-5-full"`
-- `defaultThinkingLevel: "high"`
+- `defaultProvider: "google"`
+- `defaultModel: "gemini-4-neon"`
+- `defaultThinkingLevel: "xhigh"`
 - the `enabledModels` list from `setup/settings.example.json`
 - `enableInstallTelemetry: false`
 - `followUpMode: "all"` and `steeringMode: "all"`
