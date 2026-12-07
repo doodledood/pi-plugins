@@ -5,8 +5,10 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import vm from "node:vm";
 import { nextCronTime, parseCronExpression } from "./cron.ts";
 import { sendInboxMessage } from "./inbox.ts";
 import { BotLockManager } from "./locks.ts";
@@ -23,9 +25,28 @@ import {
   type TriggerRunRecord,
 } from "./types.ts";
 
-// Bypass jiti's cached CJS import() transform so `?t=<mtimeMs>` hits Node's native ESM loader
-// and live edits to .mjs trigger scripts take effect immediately without /reload.
-const nativeEsmImport = new Function("url", "return import(url)") as (url: string) => Promise<Record<string, unknown>>;
+// Load a sibling .mjs helper via Node's real module loader (createRequire) so `?t=<mtimeMs>`
+// hits Node's native ESM loader for live hot-reload without `new Function("url", "return import(url)")`,
+// which throws ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING when Pi runs extensions inside jiti's vm context.
+export const nativeEsmImport: (url: string) => Promise<Record<string, unknown>> = (() => {
+  try {
+    const req = createRequire(import.meta.url);
+    const helper = req("./esm-import.mjs") as {
+      nativeEsmImport?: (url: string) => Promise<Record<string, unknown>>;
+    };
+    if (typeof helper?.nativeEsmImport === "function") return helper.nativeEsmImport;
+  } catch {
+    // Fall through on older Node (< 20.19) without require(esm).
+  }
+  const defaultLoader = (vm as unknown as { constants?: { USE_MAIN_CONTEXT_DEFAULT_LOADER?: unknown } }).constants
+    ?.USE_MAIN_CONTEXT_DEFAULT_LOADER;
+  if (defaultLoader !== undefined) {
+    return vm.runInThisContext("(url) => import(url)", {
+      importModuleDynamically: defaultLoader as never,
+    }) as (url: string) => Promise<Record<string, unknown>>;
+  }
+  return (url: string) => import(url) as Promise<Record<string, unknown>>;
+})();
 
 export interface EventBusLike {
   emit(channel: string, data: unknown): void;
