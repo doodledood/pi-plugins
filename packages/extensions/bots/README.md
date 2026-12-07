@@ -83,6 +83,7 @@ All state lives under `$PI_CODING_AGENT_DIR/bots/` (default `~/.pi/agent/bots/`)
                              # bot_session + /figure-out / /auto defaults when manifest-dev exists)
     rules.json               # Shared baseline policy (defaultEffect, allowSelfRuleEdit, rules[])
     MEMORY.md                # Durable shared facts across all bots (auto-injected into prompt)
+    default-triggers.json    # Optional JSON array of BotTrigger specs auto-seeded onto newly created bots
   <bot-id>/
     bot.json                 # Schema-validated bot metadata and triggers[] (schemaVersion: 1)
     INSTRUCTIONS.md          # Bot-specific responsibilities and operating guidance
