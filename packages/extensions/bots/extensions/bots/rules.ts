@@ -4,7 +4,7 @@
 // and canonical mcp:<server>/<tool> matching.
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { getBotPaths, normalizePath, type BotStore } from "./store.ts";
+import { getBotPaths, isRuleExpired, normalizePath, type BotStore } from "./store.ts";
 import {
   isPlainObject,
   type BotRulesFile,
@@ -105,14 +105,17 @@ export function evaluatePolicy(
   policy: EffectivePolicy,
   candidateToolNames: readonly string[],
   args: unknown,
+  nowMs = Date.now(),
 ): RuleDecision {
   for (const rule of policy.botRules.rules) {
+    if (isRuleExpired(rule, nowMs)) continue;
     if (ruleMatchesCall(rule, candidateToolNames, args)) {
       return { effect: rule.effect, source: "bot", matchedRule: rule };
     }
   }
   if (policy.inheritSharedRules) {
     for (const rule of policy.sharedRules.rules) {
+      if (isRuleExpired(rule, nowMs)) continue;
       if (ruleMatchesCall(rule, candidateToolNames, args)) {
         return { effect: rule.effect, source: "shared", matchedRule: rule };
       }
@@ -159,21 +162,22 @@ export interface PolicyTargetSnapshot {
   effectiveRules: readonly PolicyRule[];
 }
 
-export function policyTargetSnapshot(policy: EffectivePolicy): PolicyTargetSnapshot {
+export function policyTargetSnapshot(policy: EffectivePolicy, nowMs = Date.now()): PolicyTargetSnapshot {
+  const combined = policy.inheritSharedRules
+    ? [...policy.botRules.rules, ...policy.sharedRules.rules]
+    : [...policy.botRules.rules];
   return {
     defaultEffect: policy.defaultEffect,
     allowSelfRuleEdit: policy.allowSelfRuleEdit,
-    effectiveRules: policy.inheritSharedRules
-      ? [...policy.botRules.rules, ...policy.sharedRules.rules]
-      : [...policy.botRules.rules],
+    effectiveRules: combined.filter((r) => !isRuleExpired(r, nowMs)),
   };
 }
 
-export function sharedPolicySnapshot(shared: SharedRulesFile): PolicyTargetSnapshot {
+export function sharedPolicySnapshot(shared: SharedRulesFile, nowMs = Date.now()): PolicyTargetSnapshot {
   return {
     defaultEffect: shared.defaultEffect,
     allowSelfRuleEdit: shared.allowSelfRuleEdit,
-    effectiveRules: [...shared.rules],
+    effectiveRules: shared.rules.filter((r) => !isRuleExpired(r, nowMs)),
   };
 }
 

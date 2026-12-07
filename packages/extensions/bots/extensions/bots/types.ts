@@ -94,6 +94,8 @@ export interface PolicyRule {
   match?: string;
   effect: RuleEffect;
   note?: string;
+  /** Optional ISO-8601 UTC expiry timestamp; expired rules stop matching and are pruned on write. */
+  expiresAt?: string;
 }
 
 export interface SharedRulesFile {
