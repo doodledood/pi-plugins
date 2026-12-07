@@ -98,6 +98,62 @@ export function forkEntriesForChild(entries: readonly SessionEntry[]): SessionEn
   return kept;
 }
 
+/**
+ * Drop entries strictly before the latest compaction's `firstKeptEntryId`, which
+ * Pi's `buildSessionContext` never reads. Preserves the latest pre-slice
+ * `model_change` and `thinking_level_change` when none exist in the active window,
+ * so the restored session context (messages, model, thinking level) is identical
+ * while multi-day compacted sessions shrink by an order of magnitude on fork.
+ */
+export function sliceActiveContextEntries(entries: readonly SessionEntry[]): SessionEntry[] {
+  let lastCompactIdx = -1;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (entries[index]!.type === "compaction") {
+      lastCompactIdx = index;
+      break;
+    }
+  }
+  if (lastCompactIdx < 0) return [...entries];
+
+  const compaction = entries[lastCompactIdx]!;
+  if (compaction.type !== "compaction") return [...entries];
+  const firstKeptIdx = entries.findIndex((entry) => entry.id === compaction.firstKeptEntryId);
+  if (firstKeptIdx <= 0 || firstKeptIdx > lastCompactIdx) return [...entries];
+
+  const active = entries.slice(firstKeptIdx);
+  const needsModel = !active.some((entry) => entry.type === "model_change");
+  const needsThinking = !active.some((entry) => entry.type === "thinking_level_change");
+  const prefixIndices: number[] = [];
+  if (needsModel) {
+    for (let index = firstKeptIdx - 1; index >= 0; index -= 1) {
+      if (entries[index]!.type === "model_change") {
+        prefixIndices.push(index);
+        break;
+      }
+    }
+  }
+  if (needsThinking) {
+    for (let index = firstKeptIdx - 1; index >= 0; index -= 1) {
+      if (entries[index]!.type === "thinking_level_change") {
+        prefixIndices.push(index);
+        break;
+      }
+    }
+  }
+  prefixIndices.sort((left, right) => left - right);
+
+  const selected = [
+    ...prefixIndices.map((index) => entries[index]!),
+    ...active,
+  ];
+  let parentId: string | null = null;
+  return selected.map((entry) => {
+    const chained = { ...entry, parentId };
+    parentId = entry.id;
+    return chained;
+  });
+}
+
 export function snapshotParent(
   ctx: ExtensionCommandContext,
   model: Model<any> | undefined,

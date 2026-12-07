@@ -10,6 +10,7 @@ import { settleExactCustomOverlay } from "./src/custom-overlay.ts";
 import { snapshotParent } from "./src/fork.ts";
 import {
   createChildRuntime,
+  SEND_TO_MAIN_PREFIX,
   type ChildRuntimeHandle,
   type CreateChildRuntimeInput,
   type RelayOutcome,
@@ -62,6 +63,7 @@ type ClosedState = { phase: "closed" };
 type OpeningState = {
   phase: "opening";
   generation: number;
+  ctx: ExtensionCommandContext;
   promise: Promise<void>;
   overlay: OverlayResources | undefined;
   /** Prompts submitted while the child loads, sent in order once it is ready. */
@@ -73,6 +75,7 @@ type OpeningState = {
 type OpenState = {
   phase: "open";
   generation: number;
+  ctx: ExtensionCommandContext;
   overlay: OverlayResources;
   runtime: ChildRuntimeHandle;
 };
@@ -87,7 +90,7 @@ type ClosingState = {
 
 type ControllerState = ClosedState | OpeningState | OpenState | ClosingState;
 
-function createOpeningState(generation: number): OpeningState {
+function createOpeningState(generation: number, ctx: ExtensionCommandContext): OpeningState {
   let settled = false;
   let resolveReady!: () => void;
   const overlayReady = new Promise<void>((resolve) => {
@@ -96,6 +99,7 @@ function createOpeningState(generation: number): OpeningState {
   return {
     phase: "opening",
     generation,
+    ctx,
     promise: Promise.resolve(),
     overlay: undefined,
     pendingPrompts: [],
@@ -243,7 +247,7 @@ export class BtwController {
       return;
     }
 
-    const opening = createOpeningState(++this.nextGeneration);
+    const opening = createOpeningState(++this.nextGeneration, ctx);
     this.state = opening;
     if (prompt) opening.pendingPrompts.push({ text: prompt, mode: "steer" });
     opening.promise = this.openGeneration(opening, ctx).finally(() => {
@@ -397,6 +401,7 @@ export class BtwController {
       this.state = {
         phase: "open",
         generation: opening.generation,
+        ctx,
         overlay,
         runtime,
       };
@@ -438,6 +443,29 @@ export class BtwController {
     if (control === "/main") {
       const generation = this.state.phase === "closed" ? undefined : this.state.generation;
       if (generation !== undefined) this.unfocus(generation);
+      return;
+    }
+    const sendMatch = /^\/send(?:\s+([\s\S]*))?$/i.exec(prompt);
+    if (sendMatch) {
+      if (this.state.phase !== "opening" && this.state.phase !== "open") return;
+      const body = (sendMatch[1] ?? "").trim();
+      if (!body) {
+        this.state.overlay?.panel.addNotice("Usage: /send <message to relay to main>", "warning");
+        return;
+      }
+      const { generation, ctx } = this.state;
+      void this.relayToParent(generation, ctx, `${SEND_TO_MAIN_PREFIX}\n\n${body}`, undefined).then(
+        (outcome) => {
+          const panel = this.overlayForGeneration(generation)?.panel;
+          if (!panel) return;
+          if (outcome.delivered) panel.addNotice("Sent to the main session.", "info");
+          else panel.addNotice(`Not delivered: the message did not reach the main session (${outcome.reason}).`, "error");
+        },
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          this.overlayForGeneration(generation)?.panel.addNotice(`Relay failed: ${message}`, "error");
+        },
+      );
       return;
     }
     if (this.state.phase === "opening") {
