@@ -480,11 +480,17 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
       scriptPath: Type.Optional(
         Type.String({
           description:
-            'Path to .mjs module for kind="script" (relative to bot triggers/ or absolute; requires cron or intervalMs). Must export default or named "run" async (ctx) => void with ctx = { bot, trigger, state, saveState, mcp: { call(tool, args?, server?) }, emit(text), signal }; call emit() to wake the bot. Script MCP calls fail closed on "ask" rules (require an "allow" rule).',
+            'Path to .mjs module for kind="script" (relative to bot triggers/ or absolute; requires cron or intervalMs). Must export default or named "run" async (ctx) => void with ctx = { bot, trigger, state, saveState, mcp: { call(tool, args?, server?) }, emit(text), sendToBot(to, text, opts?), listBots(), signal }; call emit() to wake this bot or sendToBot() to route directly to another bot. Script MCP calls fail closed on "ask" rules (require an "allow" rule).',
         }),
       ),
       timeoutMs: Type.Optional(Type.Number({ description: "Execution timeout in ms (>= 100)." })),
       pauseAfterErrors: Type.Optional(Type.Number({ description: "Consecutive error count before pausing (default 5)." })),
+      fleetLease: Type.Optional(
+        Type.Boolean({
+          description:
+            "When true, coordinate across all open bots via an atomic shared lease so only one bot runs this trigger per schedule window and another open bot takes over automatically if the holder closes.",
+        }),
+      ),
     }),
     async execute(_toolCallId, params): Promise<AgentToolResult<Record<string, unknown>>> {
       try {
@@ -518,7 +524,8 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
                       : t.enabled
                         ? "enabled"
                         : "disabled";
-                    return `- ${t.id} [${t.kind} · ${sched} · ${status}]`;
+                    const lease = t.fleetLease ? " · fleet-lease" : "";
+                    return `- ${t.id} [${t.kind} · ${sched}${lease} · ${status}]`;
                   })
                   .join("\n");
           return { content: [{ type: "text", text }], details: { bot: cfg.id, triggers: items } };
@@ -539,6 +546,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             scriptPath: params.scriptPath,
             timeoutMs: params.timeoutMs,
             pauseAfterErrors: params.pauseAfterErrors,
+            ...(params.fleetLease !== undefined ? { fleetLease: params.fleetLease } : {}),
           });
           if (cfg.triggers.some((t) => t.id === trigger.id)) {
             throw new ValidationError(`Trigger "${trigger.id}" already exists on bot "${cfg.id}".`);
@@ -575,6 +583,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             ...(params.scriptPath !== undefined ? { scriptPath: params.scriptPath } : {}),
             ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
             ...(params.pauseAfterErrors !== undefined ? { pauseAfterErrors: params.pauseAfterErrors } : {}),
+            ...(params.fleetLease !== undefined ? { fleetLease: params.fleetLease } : {}),
           };
 
           if (params.cron !== undefined && params.intervalMs !== undefined) {

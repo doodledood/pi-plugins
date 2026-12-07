@@ -4,13 +4,15 @@
 // execution, schedule-aware live bot.json reload, sleep-jump skip, clean teardown, and error backoff.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { nextCronTime, parseCronExpression } from "./cron.ts";
+import { sendInboxMessage } from "./inbox.ts";
+import { BotLockManager } from "./locks.ts";
 import type { DesktopNotifier } from "./notify.ts";
 import { MCP_RUNTIME_TOOL_CALL_EVENT } from "./rules.ts";
-import type { BotStore } from "./store.ts";
+import { writeJsonAtomic, type BotStore } from "./store.ts";
 import {
   DEFAULT_TRIGGER_ERROR_PAUSE_STREAK,
   DEFAULT_TRIGGER_TIMEOUT_MS,
@@ -21,8 +23,26 @@ import {
   type TriggerRunRecord,
 } from "./types.ts";
 
+// Bypass jiti's cached CJS import() transform so `?t=<mtimeMs>` hits Node's native ESM loader
+// and live edits to .mjs trigger scripts take effect immediately without /reload.
+const nativeEsmImport = new Function("url", "return import(url)") as (url: string) => Promise<Record<string, unknown>>;
+
 export interface EventBusLike {
   emit(channel: string, data: unknown): void;
+}
+
+export interface TriggerBotSummary {
+  id: string;
+  name: string;
+  role: string;
+  active: boolean;
+}
+
+export interface TriggerSendToBotResult {
+  botId: string;
+  botName: string;
+  envelopeId: string;
+  active: boolean;
 }
 
 export interface TriggerScriptContext {
@@ -34,6 +54,8 @@ export interface TriggerScriptContext {
     call: (tool: string, args?: Record<string, unknown>, server?: string) => Promise<string>;
   };
   emit: (message: string) => void;
+  sendToBot: (to: string, message: string, opts?: { replyTo?: string }) => TriggerSendToBotResult;
+  listBots: () => TriggerBotSummary[];
   signal: AbortSignal;
 }
 
@@ -47,6 +69,7 @@ export interface TriggerExecutionSummary {
 export interface TriggerRunnerDeps {
   store: BotStore;
   botId: string;
+  locks?: BotLockManager;
   events: EventBusLike;
   notifier: DesktopNotifier;
   /** Returns true iff the message was delivered into a live active session. */
@@ -242,6 +265,7 @@ interface ScheduledSlot {
 export class TriggerScheduler {
   private readonly store: BotStore;
   private readonly botId: string;
+  private readonly locks: BotLockManager;
   private readonly events: EventBusLike;
   private readonly notifier: DesktopNotifier;
   private readonly deliver: (text: string) => boolean;
@@ -265,13 +289,14 @@ export class TriggerScheduler {
   constructor(deps: TriggerRunnerDeps) {
     this.store = deps.store;
     this.botId = deps.botId;
+    this.now = deps.now ?? Date.now;
+    this.locks = deps.locks ?? new BotLockManager({ now: this.now });
     this.events = deps.events;
     this.notifier = deps.notifier;
     this.deliver = deps.deliver;
     this.onNotify = deps.onNotify;
     this.onStateChange = deps.onStateChange;
     this.onConfigChanged = deps.onConfigChanged;
-    this.now = deps.now ?? Date.now;
     this.tickMs = deps.tickMs ?? 1_000;
     this.sleepJumpMs = deps.sleepJumpMs ?? 60_000;
     this.lastTickAt = this.now();
@@ -510,6 +535,26 @@ export class TriggerScheduler {
     return { pausedNow };
   }
 
+  private fleetLeaseCooldownMs(trigger: BotTrigger): number {
+    if ("intervalMs" in trigger && typeof trigger.intervalMs === "number") {
+      return Math.max(250, Math.floor(trigger.intervalMs * 0.8));
+    }
+    return 55_000;
+  }
+
+  private readFleetLeaseMeta(metaPath: string): { lastStartedAt?: number; lastCompletedAt?: number } {
+    if (!existsSync(metaPath)) return {};
+    try {
+      const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+      return {
+        ...(typeof parsed.lastStartedAt === "number" ? { lastStartedAt: parsed.lastStartedAt } : {}),
+        ...(typeof parsed.lastCompletedAt === "number" ? { lastCompletedAt: parsed.lastCompletedAt } : {}),
+      };
+    } catch {
+      return {};
+    }
+  }
+
   private async executeTrigger(
     cfg: BotConfig,
     trigger: BotTrigger,
@@ -521,7 +566,33 @@ export class TriggerScheduler {
     const startedAt = this.now();
     const atIso = new Date(startedAt).toISOString();
 
+    let leaseLockPath: string | undefined;
+    let leaseMetaPath: string | undefined;
+    let leaseHeld = false;
+    let leaseRan = false;
+
     try {
+      if (trigger.fleetLease) {
+        const leaseDir = this.store.paths().sharedStateDir;
+        mkdirSync(leaseDir, { recursive: true });
+        leaseLockPath = join(leaseDir, `lease-${trigger.id}.lock`);
+        leaseMetaPath = join(leaseDir, `lease-${trigger.id}.meta.json`);
+        const acquired = this.locks.acquire(leaseLockPath);
+        if (!acquired.ok) {
+          return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "fleet lease held" };
+        }
+        leaseHeld = true;
+        if (!manual) {
+          const meta = this.readFleetLeaseMeta(leaseMetaPath);
+          const lastAt = Math.max(meta.lastCompletedAt ?? 0, meta.lastStartedAt ?? 0);
+          if (lastAt > 0 && startedAt - lastAt < this.fleetLeaseCooldownMs(trigger)) {
+            return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "fleet lease recent" };
+          }
+        }
+        writeJsonAtomic(leaseMetaPath, { holderBotId: this.botId, lastStartedAt: startedAt });
+        leaseRan = true;
+      }
+
       switch (trigger.kind) {
         case "cron":
         case "interval":
@@ -615,7 +686,7 @@ export class TriggerScheduler {
             throw new Error(`Trigger script not found: ${scriptFile}`);
           }
           const mtimeMs = statSync(scriptFile).mtimeMs;
-          const mod = await import(`${pathToFileURL(scriptFile).href}?t=${mtimeMs}`);
+          const mod = await nativeEsmImport(`${pathToFileURL(scriptFile).href}?t=${mtimeMs}`);
           const fn = typeof mod.default === "function" ? mod.default : typeof mod.run === "function" ? mod.run : undefined;
           if (!fn) {
             throw new Error(`Trigger script ${scriptFile} must export a default or named "run" async function.`);
@@ -647,6 +718,35 @@ export class TriggerScheduler {
                 bufferedEmits.push(message);
               }
             },
+            sendToBot: (to, message, opts) => {
+              if (controller.signal.aborted || this.stopped) {
+                throw new Error(`Trigger "${trigger.id}" cannot sendToBot after abort or shutdown.`);
+              }
+              const res = sendInboxMessage(
+                this.store,
+                this.locks,
+                {
+                  to,
+                  message,
+                  ...(opts?.replyTo ? { replyTo: opts.replyTo } : {}),
+                  sender: { fromKind: "bot", fromId: cfg.id, fromName: cfg.name },
+                },
+                this.now,
+              );
+              return {
+                botId: res.targetBotId,
+                botName: res.targetBotName,
+                envelopeId: res.envelope.id,
+                active: res.deliveredLive,
+              };
+            },
+            listBots: () =>
+              this.store.listSummaries(this.locks).map((s) => ({
+                id: s.config.id,
+                name: s.config.name,
+                role: s.config.role,
+                active: s.active,
+              })),
             signal: controller.signal,
           };
 
@@ -703,6 +803,20 @@ export class TriggerScheduler {
       );
       return { triggerId: trigger.id, outcome: "error", emittedCount: 0, detail: message };
     } finally {
+      if (leaseHeld && leaseLockPath) {
+        if (leaseRan && leaseMetaPath && !this.stopped && !controller.signal.aborted) {
+          try {
+            writeJsonAtomic(leaseMetaPath, {
+              holderBotId: this.botId,
+              lastStartedAt: startedAt,
+              lastCompletedAt: this.now(),
+            });
+          } catch {
+            // Best-effort lease metadata update on release.
+          }
+        }
+        this.locks.release(leaseLockPath);
+      }
       this.activeControllers.delete(controller);
       this.inFlight.delete(trigger.id);
     }

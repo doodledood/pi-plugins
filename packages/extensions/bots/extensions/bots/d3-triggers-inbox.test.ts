@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -448,6 +448,110 @@ test("two-way bot_message: uninterrupted >10-turn live ping-pong (INV-G6), offli
     await alice.dispose();
     await bob.dispose();
     await nonBot.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test(".mjs trigger ctx.sendToBot, ctx.listBots, and fleetLease failover across two open bots", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-lease-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "alpha", name: "Alpha", role: "Coordinator", cwd: workspace });
+  store.createBot({ id: "beta", name: "Beta", role: "Specialist", cwd: workspace });
+
+  const sharedScript = join(root, "shared-router.mjs");
+  const runLog = join(root, "runs.log");
+  writeFileSync(
+    sharedScript,
+    `import { appendFileSync } from "node:fs";
+export async function run(ctx) {
+  const bots = ctx.listBots();
+  const beta = bots.find((b) => b.id === "beta");
+  appendFileSync(${JSON.stringify(runLog)}, ctx.bot.id + ":" + String(beta?.active) + "\\n");
+  if (ctx.bot.id === "alpha") {
+    ctx.sendToBot("beta", "Routed work from shared trigger");
+  } else {
+    ctx.emit("Failover took over cleanly");
+  }
+}
+`,
+    "utf8",
+  );
+
+  for (const id of ["alpha", "beta"]) {
+    const cfg = store.requireConfig(id);
+    cfg.triggers.push({
+      id: "shared-poll",
+      kind: "script",
+      enabled: true,
+      intervalMs: 10_000,
+      scriptPath: sharedScript,
+      fleetLease: true,
+    });
+    store.saveBotConfig(cfg);
+  }
+
+  let clock = 1_900_000_000_000;
+  let schedA: TriggerScheduler | undefined;
+  let schedB: TriggerScheduler | undefined;
+
+  const a = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "alpha").session,
+    overrides: {
+      now: () => clock,
+      lockDeps: { instanceId: "lease-a" },
+      triggerTickMs: 60_000,
+      inboxPollMs: 30,
+      onScheduler: (s) => {
+        schedA = s;
+      },
+    },
+  });
+  const b = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "beta").session,
+    overrides: {
+      now: () => clock,
+      lockDeps: { instanceId: "lease-b" },
+      triggerTickMs: 60_000,
+      inboxPollMs: 30,
+      onScheduler: (s) => {
+        schedB = s;
+      },
+    },
+  });
+
+  try {
+    // Window 1: Alpha runs, routes via ctx.sendToBot directly to Beta's live inbox, and Beta skips on lease cooldown!
+    clock += 10_000;
+    await schedA!.tick();
+    await waitUntil(() => b.calls.some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("Routed work from shared trigger")), 5000);
+
+    clock += 500;
+    await schedB!.tick();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const linesAfterWin1 = readFileSync(runLog, "utf8").trim().split("\n");
+    assert.deepEqual(linesAfterWin1, ["alpha:true"], "only Alpha ran in window 1 and saw Beta active=true");
+
+    // Alpha closes -> next interval window, Beta seamlessly takes over the fleet lease!
+    await a.dispose();
+    clock += 10_000;
+    await schedB!.tick();
+    await waitUntil(() => b.calls.some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("Failover took over cleanly")), 5000);
+
+    const linesAfterFailover = readFileSync(runLog, "utf8").trim().split("\n");
+    assert.deepEqual(linesAfterFailover, ["alpha:true", "beta:true"], "Beta took over after Alpha closed");
+  } finally {
+    await a.dispose();
+    await b.dispose();
     rmSync(root, { recursive: true, force: true });
   }
 });
