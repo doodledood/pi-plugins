@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { executePanelAction, type BotCommandsHandle } from "./commands.ts";
+import { buildPanelSnapshot, executePanelAction, type BotCommandsHandle } from "./commands.ts";
 import { BotLockManager } from "./locks.ts";
 import { escapeAppleScriptString } from "./notify.ts";
 import { createBotHarness } from "./pi-harness.ts";
@@ -520,6 +520,98 @@ test("/bots active-bot self-deletion switches to a detached session outside the 
     assert.equal(h.calls.length, 1);
   } finally {
     await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("buildPanelSnapshot filters expired rules and BotsPanel renders active expiresAt TTLs and fleet badges cleanly", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-ui-expiry-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const nowMs = Date.parse("2026-12-08T12:00:00Z");
+  const store = new BotStore(agentDir, () => nowMs);
+  const locks = new BotLockManager({ instanceId: "exp-ui", now: () => nowMs });
+  store.createBot({ id: "ops", name: "Ops", role: "Watches fleet", cwd: workspace });
+  const cfg = store.requireConfig("ops");
+  cfg.triggers.push({
+    id: "shared-inbox",
+    kind: "script",
+    enabled: true,
+    intervalMs: 120_000,
+    scriptPath: "inbox.mjs",
+    fleetLease: true,
+  });
+  store.saveBotConfig(cfg);
+
+  store.writeSharedRules({
+    schemaVersion: 1,
+    defaultEffect: "allow",
+    allowSelfRuleEdit: false,
+    rules: [
+      { id: "shared-expired", tool: "mcp:slack/old_tool", effect: "allow", expiresAt: "2026-12-07T00:00:00Z" },
+      { id: "shared-active", tool: "mcp:slack/slack_send_message", effect: "allow", expiresAt: "2026-12-09T09:30:00Z", note: "Temp shared window" },
+    ],
+  });
+  store.writeBotRules("ops", {
+    schemaVersion: 1,
+    rules: [
+      { id: "bot-expired", tool: "mcp:slack/expired_bot_tool", effect: "allow", expiresAt: "2026-12-08T11:59:59Z" },
+      { id: "bot-active", tool: "*slack_send_message", match: '*"thread_ts":"1.2"*', effect: "allow", expiresAt: "2026-12-08T20:00:00Z", note: "24h thread opt-in" },
+    ],
+  });
+
+  const handle: BotCommandsHandle = {
+    store,
+    locks,
+    now: () => nowMs,
+    getActiveBotId: () => undefined,
+    getTriggerScheduler: () => undefined,
+    getWorkerSupervisor: () => undefined,
+    notify: () => {},
+    refreshStatusBadge: () => {},
+  };
+
+  try {
+    const snap = buildPanelSnapshot(handle);
+    assert.deepEqual(
+      snap.sharedRules.rules.map((r) => r.id),
+      ["shared-active"],
+      "expired shared rules must be filtered out of /bots snapshot",
+    );
+    assert.deepEqual(
+      snap.bots[0]!.botRules.map((r) => r.id),
+      ["bot-active"],
+      "expired bot rules must be filtered out of /bots snapshot",
+    );
+
+    for (const width of [60, 100, 140]) {
+      const panel = new BotsPanel(() => snap, async () => {}, () => {}, ansiPaint, () => {});
+      panel.handleInput("i"); // detail:triggers
+      const trigLines = panel.render(width);
+      assertValidAnsiAndWidth(trigLines, width, `fleet-trigger@${width}`);
+      assert.match(trigLines.join("\n"), /fleet/, `fleetLease trigger must show fleet badge at ${width} cols`);
+
+      panel.handleInput("\t");
+      panel.handleInput("\t"); // detail:rules
+      const ruleLines = panel.render(width);
+      assertValidAnsiAndWidth(ruleLines, width, `expiry-bot-rules@${width}`);
+      const ruleText = ruleLines.join("\n");
+      assert.doesNotMatch(ruleText, /expired_bot_tool|old_tool/);
+      assert.match(ruleText, /exp 2026-12-08 20:00Z/, `active bot rule expiry must show at ${width} cols`);
+      assert.match(ruleText, /exp 2026-12-09 09:30Z/, `inherited shared rule expiry must show at ${width} cols`);
+
+      panel.handleInput("\x1b");
+      panel.handleInput("s"); // shared rules
+      const sharedLines = panel.render(width);
+      assertValidAnsiAndWidth(sharedLines, width, `expiry-shared-rules@${width}`);
+      const sharedText = sharedLines.join("\n");
+      assert.doesNotMatch(sharedText, /old_tool/);
+      assert.match(sharedText, /exp 2026-12-09 09:30Z/, `shared rule expiry must show at ${width} cols`);
+    }
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

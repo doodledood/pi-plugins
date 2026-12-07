@@ -707,7 +707,7 @@ export class BotStore {
   }
 
   /** Owning rule add helper shared by bot_rule, inline ask prompts, and /bots. */
-  addRule(scope: "bot" | "shared", botId: string | undefined, rule: PolicyRule, nowMs = Date.now()): PolicyRule {
+  addRule(scope: "bot" | "shared", botId: string | undefined, rule: PolicyRule, nowMs = this.now()): PolicyRule {
     const parsed = parsePolicyRule(rule);
     if (scope === "shared") {
       const shared = this.readSharedRules();
@@ -725,7 +725,7 @@ export class BotStore {
   }
 
   /** Owning rule remove helper shared by bot_rule and /bots. */
-  removeRule(scope: "bot" | "shared", botId: string | undefined, ruleId: string, nowMs = Date.now()): PolicyRule {
+  removeRule(scope: "bot" | "shared", botId: string | undefined, ruleId: string, nowMs = this.now()): PolicyRule {
     const trimmed = ruleId.trim();
     if (!trimmed) throw new ValidationError("Rule id is required.");
     if (scope === "shared") {

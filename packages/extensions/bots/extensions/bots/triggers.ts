@@ -4,9 +4,9 @@
 // execution, schedule-aware live bot.json reload, sleep-jump skip, clean teardown, and error backoff.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { nextCronTime, parseCronExpression } from "./cron.ts";
@@ -69,6 +69,12 @@ export interface TriggerSendToBotResult {
 export interface TriggerScriptContext {
   bot: { id: string; name: string; role: string; cwd: string; dir: string };
   trigger: { id: string; name?: string };
+  /** Absolute path to the bots root directory (`~/.pi/agent/bots` or `$PI_CODING_AGENT_DIR/bots`). */
+  botsRoot: string;
+  /** True when invoked manually via `bot_trigger({ action: "run_now" })` or `/bots` `r`. */
+  manual: boolean;
+  /** Alias of `manual` for scripts that check `ctx.force` to bypass internal poll cooldowns. */
+  force: boolean;
   state: Record<string, unknown>;
   saveState: (next: Record<string, unknown>) => void;
   mcp: {
@@ -105,6 +111,40 @@ export interface TriggerRunnerDeps {
 
 const MAX_COMMAND_STDOUT_BYTES = 1024 * 1024;
 const MAX_PROMPT_OUTPUT_CHARS = 16_384;
+const MAX_SIBLING_MJS_SCAN = 200;
+
+/**
+ * Computes a deterministic cache-bust token covering `scriptFile` and sibling `.mjs` helper
+ * modules in the same directory so editing a shared helper reloads dependent triggers on the
+ * next tick (without leaking ESM cache entries on unchanged ticks).
+ */
+export function computeScriptReloadToken(scriptFile: string): string {
+  const entryStat = statSync(scriptFile);
+  let maxMtime = Math.trunc(entryStat.mtimeMs);
+  let totalSize = entryStat.size;
+  try {
+    const dir = dirname(scriptFile);
+    let scanned = 0;
+    for (const entry of readdirSync(dir)) {
+      if (!entry.endsWith(".mjs")) continue;
+      if (++scanned > MAX_SIBLING_MJS_SCAN) break;
+      const full = join(dir, entry);
+      if (full === scriptFile) continue;
+      try {
+        const st = statSync(full);
+        if (!st.isFile()) continue;
+        const m = Math.trunc(st.mtimeMs);
+        if (m > maxMtime) maxMtime = m;
+        totalSize += st.size;
+      } catch {
+        // Ignore transient sibling removal/race.
+      }
+    }
+  } catch {
+    // Fall back to entry file stat alone.
+  }
+  return `${maxMtime}-${totalSize}`;
+}
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -706,8 +746,8 @@ export class TriggerScheduler {
           if (!existsSync(scriptFile)) {
             throw new Error(`Trigger script not found: ${scriptFile}`);
           }
-          const mtimeMs = statSync(scriptFile).mtimeMs;
-          const mod = await nativeEsmImport(`${pathToFileURL(scriptFile).href}?t=${mtimeMs}`);
+          const reloadToken = computeScriptReloadToken(scriptFile);
+          const mod = await nativeEsmImport(`${pathToFileURL(scriptFile).href}?t=${reloadToken}`);
           const fn = typeof mod.default === "function" ? mod.default : typeof mod.run === "function" ? mod.run : undefined;
           if (!fn) {
             throw new Error(`Trigger script ${scriptFile} must export a default or named "run" async function.`);
@@ -722,6 +762,9 @@ export class TriggerScheduler {
           const scriptCtx: TriggerScriptContext = {
             bot: { id: cfg.id, name: cfg.name, role: cfg.role, cwd: cfg.cwd, dir: bp.dir },
             trigger: { id: trigger.id, ...(trigger.name ? { name: trigger.name } : {}) },
+            botsRoot: this.store.paths().root,
+            manual,
+            force: manual,
             state: currentScriptState,
             saveState: (next) => {
               // Fence timed-out or shut-down runs so late async writes cannot clobber newer cursor state.
