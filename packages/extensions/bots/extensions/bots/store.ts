@@ -47,6 +47,7 @@ export interface BotPaths {
   sharedRules: string;
   sharedMemory: string;
   sharedDefaultTriggers: string;
+  sharedStateDir: string;
 }
 
 export interface SingleBotPaths {
@@ -115,6 +116,7 @@ export function getBotPaths(agentDir: string): BotPaths {
     sharedRules: join(sharedDir, "rules.json"),
     sharedMemory: join(sharedDir, "MEMORY.md"),
     sharedDefaultTriggers: join(sharedDir, "default-triggers.json"),
+    sharedStateDir: join(sharedDir, "state"),
   };
 }
 
@@ -258,6 +260,7 @@ export function parseTrigger(raw: unknown): BotTrigger {
   const scriptPath = raw.scriptPath !== undefined ? String(raw.scriptPath).trim() || undefined : undefined;
   const timeoutMs = raw.timeoutMs !== undefined ? Number(raw.timeoutMs) : undefined;
   const pauseAfterErrors = raw.pauseAfterErrors !== undefined ? Number(raw.pauseAfterErrors) : undefined;
+  const fleetLease = assertOptionalBoolean(raw.fleetLease, `Trigger "${id}": fleetLease`);
   const completedAt = typeof raw.completedAt === "string" && raw.completedAt.trim().length > 0 ? raw.completedAt : undefined;
 
   if (intervalMs !== undefined && (!Number.isFinite(intervalMs) || intervalMs < 100)) {
@@ -279,6 +282,7 @@ export function parseTrigger(raw: unknown): BotTrigger {
     enabled,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(pauseAfterErrors !== undefined ? { pauseAfterErrors } : {}),
+    ...(fleetLease ? { fleetLease: true } : {}),
   };
 
   if (kind === "cron") {

@@ -1,0 +1,44 @@
+[
+  {
+    "id": "memory-prune",
+    "name": "Weekly memory prune",
+    "kind": "script",
+    "cron": "0 18 * * 0",
+    "scriptPath": "/ABSOLUTE/PATH/TO/.pi/agent/bots/_shared/memory-prune.mjs",
+    "enabled": true,
+    "timeoutMs": 30000,
+    "pauseAfterErrors": 5
+  },
+  {
+    "id": "slack-watch",
+    "name": "Slack thread/channel watcher",
+    "kind": "script",
+    "intervalMs": 120000,
+    "scriptPath": "/ABSOLUTE/PATH/TO/.pi/agent/bots/_shared/slack-watch.mjs",
+    "enabled": true,
+    "timeoutMs": 60000,
+    "pauseAfterErrors": 5
+  },
+  {
+    "id": "slack-inbox",
+    "name": "Hybrid Slack inbox & fleet router",
+    "kind": "script",
+    "intervalMs": 120000,
+    "scriptPath": "/ABSOLUTE/PATH/TO/.pi/agent/bots/_shared/slack-inbox.mjs",
+    "enabled": true,
+    "timeoutMs": 90000,
+    "pauseAfterErrors": 5,
+    "fleetLease": true
+  },
+  {
+    "id": "slack-self-dm",
+    "name": "Self-DM 'hey bot' chat watcher",
+    "kind": "script",
+    "intervalMs": 25000,
+    "scriptPath": "/ABSOLUTE/PATH/TO/.pi/agent/bots/_shared/slack-self-dm.mjs",
+    "enabled": true,
+    "timeoutMs": 45000,
+    "pauseAfterErrors": 5,
+    "fleetLease": true
+  }
+]

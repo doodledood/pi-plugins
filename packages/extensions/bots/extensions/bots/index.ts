@@ -336,6 +336,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     triggerScheduler = new TriggerScheduler({
       store,
       botId,
+      locks,
       events: pi.events,
       notifier,
       deliver: deliverToSession,

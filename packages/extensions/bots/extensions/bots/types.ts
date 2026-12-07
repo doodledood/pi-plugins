@@ -24,6 +24,8 @@ interface BotTriggerBase {
   enabled: boolean;
   timeoutMs?: number;
   pauseAfterErrors?: number;
+  /** When true, only one open bot across the fleet runs this trigger per schedule window. */
+  fleetLease?: boolean;
 }
 
 export type TriggerSchedule =

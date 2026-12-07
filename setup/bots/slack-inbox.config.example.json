@@ -1,0 +1,46 @@
+{
+  "ownerUserId": "U_YOUR_SLACK_USER_ID",
+  "ownerName": "Your Name",
+  "workspaceUrl": "https://YOUR-WORKSPACE.slack.com",
+  "selfDmChannelId": "D_YOUR_SELF_DM_CHANNEL_ID",
+  "defaultBotId": "chief-of-staff",
+  "minPollIntervalMs": 90000,
+  "selfDmMinPollIntervalMs": 18000,
+  "selfDmThreadMaxAgeHours": 72,
+  "trackedThreadsRefreshMs": 600000,
+  "trackedThreadsPollEveryNTicks": 2,
+  "maxTrackedThreads": 10,
+  "trackedThreadMaxAgeHours": 48,
+  "settleWindowMs": 120000,
+  "maxBurstWaitMs": 300000,
+  "digestIntervalMs": 10800000,
+  "maxLogLines": 5000,
+  "usernotedEnabled": true,
+  "triage": {
+    "enabled": true,
+    "model": "google/gemini-2.5-flash",
+    "thinking": "off",
+    "timeoutMs": 35000,
+    "extraExtensions": []
+  },
+  "noiseBotUserIds": [],
+  "noiseBotNames": [
+    "Google Calendar",
+    "Slackbot"
+  ],
+  "noiseChannelNames": [
+    "#staging-deploys",
+    "#production-deploys"
+  ],
+  "ignoreUsernotedTypes": [
+    "jitcal"
+  ],
+  "botAlertRegex": "\\b(fail(ed|ure|ing)?|error(s)?|crash(ed)?|rollback|rolled back|reverted|outage|incident|sev[012]|500|502|503|504|400 errors|blocked|urgent|assigned( to)? you|mentioned you|commented on)\\b",
+  "immediateUrgencyChannelPrefixes": [
+    "#ext-"
+  ],
+  "immediateUrgencyRegex": "\\b(urgent|asap|sev[01]|incident|outage|prod(uction)? (is )?(down|broken|failing)|400 errors|500 errors)\\b",
+  "routingHints": {
+    "chief-of-staff": "Everything else: cross-domain coordination, general engineering/PRs/deploys, calendar/team logistics, 1:1 DMs"
+  }
+}
