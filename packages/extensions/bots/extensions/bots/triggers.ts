@@ -53,6 +53,7 @@ export interface TriggerRunnerDeps {
   deliver: (text: string) => boolean;
   onNotify: (level: "info" | "warning" | "error", text: string) => void;
   onStateChange?: () => void;
+  onConfigChanged?: (cfg: BotConfig) => void;
   now?: () => number;
   tickMs?: number;
   sleepJumpMs?: number;
@@ -246,6 +247,7 @@ export class TriggerScheduler {
   private readonly deliver: (text: string) => boolean;
   private readonly onNotify: (level: "info" | "warning" | "error", text: string) => void;
   private readonly onStateChange?: () => void;
+  private readonly onConfigChanged?: (cfg: BotConfig) => void;
   private readonly now: () => number;
   private readonly tickMs: number;
   private readonly sleepJumpMs: number;
@@ -268,6 +270,7 @@ export class TriggerScheduler {
     this.deliver = deps.deliver;
     this.onNotify = deps.onNotify;
     this.onStateChange = deps.onStateChange;
+    this.onConfigChanged = deps.onConfigChanged;
     this.now = deps.now ?? Date.now;
     this.tickMs = deps.tickMs ?? 1_000;
     this.sleepJumpMs = deps.sleepJumpMs ?? 60_000;
@@ -304,7 +307,7 @@ export class TriggerScheduler {
 
   reload(): void {
     this.lastConfigMtimeMs = 0;
-    this.syncFromDisk(false);
+    this.syncFromDisk(false, false);
   }
 
   private reportSyncError(message: string): void {
@@ -334,7 +337,7 @@ export class TriggerScheduler {
     return undefined;
   }
 
-  private syncFromDisk(forceRescheduleAll: boolean): BotConfig | undefined {
+  private syncFromDisk(forceRescheduleAll: boolean, notifyConfigChange = false): BotConfig | undefined {
     const bp = this.store.botPaths(this.botId);
     let mtime = 0;
     try {
@@ -357,9 +360,13 @@ export class TriggerScheduler {
     }
     if (!cfg) return undefined;
 
+    const hadPreviousConfig = this.lastConfig !== undefined;
     this.lastConfigMtimeMs = mtime;
     this.lastConfig = cfg;
     this.lastSyncError = undefined;
+    if (notifyConfigChange && hadPreviousConfig) {
+      this.onConfigChanged?.(cfg);
+    }
 
     const currentNow = this.now();
     const activeIds = new Set(cfg.triggers.map((t) => t.id));
@@ -395,7 +402,7 @@ export class TriggerScheduler {
       const jump = currentNow - this.lastTickAt;
       this.lastTickAt = currentNow;
 
-      const cfg = this.syncFromDisk(false);
+      const cfg = this.syncFromDisk(false, true);
       if (!cfg) return;
 
       // Sleep-jump protection: skip missed slots rather than storm-replaying stacked crons.

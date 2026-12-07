@@ -29,6 +29,7 @@ export interface BotToolsHandle {
   getTriggerScheduler: () => TriggerScheduler | undefined;
   getWorkerSupervisor: () => WorkerSupervisor | undefined;
   refreshStatusBadge: (ctx?: ExtensionContext) => void;
+  syncActiveBot?: (ctx?: ExtensionContext) => Promise<void>;
   beginDeferredSelfDelete: (botId: string, ctx: ExtensionContext) => Promise<void>;
   confirmWideningChange: (botId: string | undefined, summary: string, ctx: ExtensionContext) => Promise<boolean>;
 }
@@ -191,6 +192,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
               locks,
             );
             if (activeBotId === updated.id) {
+              await handle.syncActiveBot?.(ctx);
               handle.refreshStatusBadge(ctx);
             }
             return {

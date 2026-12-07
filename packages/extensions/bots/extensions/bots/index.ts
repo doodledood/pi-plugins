@@ -4,6 +4,7 @@
 // and managed persisted child Pi sessions right inside the open Pi session.
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionUIDialogOptions } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { registerBotCommands } from "./commands.ts";
 import { InboxWatcher } from "./inbox.ts";
 import { BotLockManager, type LockDeps } from "./locks.ts";
@@ -23,7 +24,7 @@ import {
 import { botIdFromSessionFile, BotStore, normalizePath } from "./store.ts";
 import { registerBotTools } from "./tools.ts";
 import { TriggerScheduler } from "./triggers.ts";
-import { isPlainObject, stripControlChars, WORKER_ENV_FLAG, type BotConfig } from "./types.ts";
+import { isPlainObject, stripControlChars, WORKER_ENV_FLAG, type BotConfig, type BotThinkingLevel } from "./types.ts";
 import { cut } from "./ui.ts";
 import { WorkerSupervisor, type WorkerSpawnConfig } from "./workers.ts";
 
@@ -72,6 +73,8 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
   let pendingDeferredDeleteBotId: string | undefined;
   let activeLockPath: string | undefined;
   let promptSnapshot: BotPromptSnapshot | undefined;
+  let appliedConfigModel: string | undefined;
+  let appliedConfigThinking: BotThinkingLevel | undefined;
   let triggerScheduler: TriggerScheduler | undefined;
   let inboxWatcher: InboxWatcher | undefined;
   let workerSupervisor: WorkerSupervisor | undefined;
@@ -127,13 +130,16 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     target.ui.setStatus(STATUS_KEY, formatStatusBadge(cfg.name, workersActive, paused));
   };
 
-  const refreshPromptSnapshot = (botId: string) => {
-    const cfg = safeGetConfig(botId);
+  const refreshPromptSnapshot = (botId: string, preloadedCfg?: BotConfig) => {
+    const cfg = preloadedCfg ?? safeGetConfig(botId);
     if (!cfg) {
-      promptSnapshot = undefined;
       return;
     }
-    promptSnapshot = buildBotPromptSnapshot(store, cfg);
+    const fresh = buildBotPromptSnapshot(store, cfg);
+    // Keep the exact existing snapshot object when unchanged so consecutive turns stay byte-identical.
+    if (!promptSnapshot || promptSnapshot.botId !== fresh.botId || promptSnapshot.sectionText !== fresh.sectionText) {
+      promptSnapshot = fresh;
+    }
   };
 
   /** Stops all in-process timers/watchers first, then awaits worker RPC shutdown cleanly. */
@@ -171,6 +177,8 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     activeBotId = undefined;
     activeLockPath = undefined;
     promptSnapshot = undefined;
+    appliedConfigModel = undefined;
+    appliedConfigThinking = undefined;
     await stopRuntimeLoops(ctx);
 
     if (deferredId && store.isTombstoned(deferredId)) {
@@ -192,30 +200,76 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     if (prevLock) locks.release(prevLock);
   };
 
-  const applyBotModelAndThinking = async (cfg: BotConfig, ctx: ExtensionContext) => {
-    if (cfg.model) {
-      const parsed = parseModelSpec(cfg.model);
-      if (!parsed) {
-        notify("warning", `Bot "${cfg.name}" has invalid model spec "${cfg.model}" (expected provider/model-id).`, ctx);
-      } else {
-        const found = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
-        if (!found) {
-          notify("warning", `Bot "${cfg.name}" configured model "${cfg.model}" is not available in this Pi setup; keeping current model.`, ctx);
-        } else {
-          const ok = await pi.setModel(found);
-          if (!ok) {
-            notify("warning", `Bot "${cfg.name}" could not switch to model "${cfg.model}" (missing credentials?); keeping current model.`, ctx);
-          }
+  const applyBotModel = async (cfg: BotConfig, ctx: ExtensionContext) => {
+    if (!cfg.model) return;
+    const parsed = parseModelSpec(cfg.model);
+    if (!parsed) {
+      notify("warning", `Bot "${cfg.name}" has invalid model spec "${cfg.model}" (expected provider/model-id).`, ctx);
+      return;
+    }
+    const found = ctx.modelRegistry.find(parsed.provider, parsed.modelId);
+    if (!found) {
+      notify("warning", `Bot "${cfg.name}" configured model "${cfg.model}" is not available in this Pi setup; keeping current model.`, ctx);
+      return;
+    }
+    const ok = await pi.setModel(found);
+    if (!ok) {
+      notify("warning", `Bot "${cfg.name}" could not switch to model "${cfg.model}" (missing credentials?); keeping current model.`, ctx);
+    }
+  };
+
+  const applyBotThinking = (cfg: BotConfig, ctx: ExtensionContext) => {
+    if (!cfg.thinking) return;
+    try {
+      pi.setThinkingLevel(cfg.thinking);
+    } catch {
+      notify("warning", `Bot "${cfg.name}" could not apply thinking level "${cfg.thinking}".`, ctx);
+    }
+  };
+
+  /**
+   * Re-reads the active bot's config, instructions, memory, and peer roster from disk so edits
+   * (by the user, another tab, or the bot itself) take effect immediately without /reload.
+   * Preserves prompt-cache byte identity whenever nothing on disk changed, and only switches
+   * model/thinking when bot.json itself changed (never clobbering manual user overrides).
+   */
+  const syncActiveBotFromDisk = async (ctx?: ExtensionContext, opts: { reloadTriggers?: boolean } = {}) => {
+    if (!live || !activeBotId) return;
+    const botId = activeBotId;
+    const targetCtx = ctx ?? currentCtx;
+    const bp = store.botPaths(botId);
+
+    if (!existsSync(bp.config)) {
+      await teardownActiveBot(targetCtx);
+      notify("warning", `Active bot "${botId}" was removed on disk; bot runtime disabled in this session.`, targetCtx);
+      return;
+    }
+
+    const cfg = safeGetConfig(botId);
+    if (!cfg) return; // Transient malformed JSON: keep previous snapshot & warn loudly.
+
+    refreshPromptSnapshot(botId, cfg);
+
+    if (targetCtx) {
+      if (cfg.model !== appliedConfigModel) {
+        appliedConfigModel = cfg.model;
+        if (cfg.model) {
+          await applyBotModel(cfg, targetCtx);
+          if (!live || activeBotId !== botId) return;
+        }
+      }
+      if (cfg.thinking !== appliedConfigThinking) {
+        appliedConfigThinking = cfg.thinking;
+        if (cfg.thinking) {
+          applyBotThinking(cfg, targetCtx);
         }
       }
     }
-    if (cfg.thinking) {
-      try {
-        pi.setThinkingLevel(cfg.thinking);
-      } catch {
-        notify("warning", `Bot "${cfg.name}" could not apply thinking level "${cfg.thinking}".`, ctx);
-      }
+
+    if (opts.reloadTriggers !== false) {
+      triggerScheduler?.reload();
     }
+    refreshStatusBadge(targetCtx);
   };
 
   const activateForSession = async (ctx: ExtensionContext) => {
@@ -253,8 +307,11 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
 
     activeBotId = botId;
     activeLockPath = bp.lock;
-    refreshPromptSnapshot(botId);
-    await applyBotModelAndThinking(cfg, ctx);
+    appliedConfigModel = cfg.model;
+    appliedConfigThinking = cfg.thinking;
+    refreshPromptSnapshot(botId, cfg);
+    await applyBotModel(cfg, ctx);
+    applyBotThinking(cfg, ctx);
 
     // Guard against session_shutdown or session replacement racing while setModel awaited.
     if (!live || activeBotId !== botId) return;
@@ -284,6 +341,9 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
       deliver: deliverToSession,
       onNotify: (level, text) => notify(level, text),
       onStateChange: () => refreshStatusBadge(),
+      onConfigChanged: () => {
+        void syncActiveBotFromDisk(undefined, { reloadTriggers: false });
+      },
       now,
       tickMs: overrides.triggerTickMs ?? 1_000,
     });
@@ -307,11 +367,10 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     await activateForSession(ctx);
   });
 
-  pi.on("session_compact", (_event, ctx) => {
+  pi.on("session_compact", async (_event, ctx) => {
     currentCtx = ctx;
     if (!activeBotId) return;
-    refreshPromptSnapshot(activeBotId);
-    refreshStatusBadge(ctx);
+    await syncActiveBotFromDisk(ctx);
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
@@ -326,7 +385,11 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     currentCtx = undefined;
   });
 
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", async (event, ctx) => {
+    currentCtx = ctx;
+    if (activeBotId) {
+      await syncActiveBotFromDisk(ctx);
+    }
     const sections = { ...(event.systemPromptOptions.sections ?? {}) };
     if (activeBotId && promptSnapshot && promptSnapshot.botId === activeBotId) {
       sections[BOT_PROMPT_SECTION] = promptSnapshot.sectionText;
@@ -566,6 +629,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     getTriggerScheduler: () => triggerScheduler,
     getWorkerSupervisor: () => workerSupervisor,
     refreshStatusBadge,
+    syncActiveBot: (ctx) => syncActiveBotFromDisk(ctx),
     beginDeferredSelfDelete,
     confirmWideningChange,
   });
@@ -579,6 +643,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     getWorkerSupervisor: () => workerSupervisor,
     notify,
     refreshStatusBadge,
+    syncActiveBot: (ctx) => syncActiveBotFromDisk(ctx),
   });
 }
 

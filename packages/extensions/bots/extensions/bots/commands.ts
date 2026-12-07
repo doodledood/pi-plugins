@@ -34,6 +34,7 @@ export interface BotCommandsHandle {
   getWorkerSupervisor: () => WorkerSupervisor | undefined;
   notify: (level: "info" | "warning" | "error", text: string, ctx?: ExtensionContext) => void;
   refreshStatusBadge: (ctx?: ExtensionContext) => void;
+  syncActiveBot?: (ctx?: ExtensionContext) => Promise<void>;
 }
 
 export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot {
@@ -255,6 +256,9 @@ export async function executePanelAction(
 
         if (Object.keys(patch).length > 0) {
           store.updateBot(cfg.id, patch, locks);
+          if (activeBotId === cfg.id) {
+            await handle.syncActiveBot?.(ctx);
+          }
           return { feedback: { level: "info" as const, text: `Updated "${cfg.name}".` } };
         }
         return { feedback: { level: "info" as const, text: "No changes made." } };

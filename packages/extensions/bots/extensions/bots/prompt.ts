@@ -1,6 +1,7 @@
 // Cache-safe static base bot system prompt builder and editable _shared/INSTRUCTIONS.md seed.
-// Built once at session_start (including /reload) and refreshed only on session_compact so the
-// system prompt never churns across consecutive turns and preserves provider prompt caches.
+// Re-evaluated from disk before each turn and only replaced when content actually changes, so
+// consecutive unchanged turns stay byte-identical (preserving provider prompt caches) while edits
+// to instructions, memory, config, or the peer roster take effect immediately without /reload.
 import { getBotPaths, getSingleBotPaths, readOptionalText, type BotStore } from "./store.ts";
 import type { BotConfig } from "./types.ts";
 
