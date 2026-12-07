@@ -1,4 +1,5 @@
-import { isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, resolve } from "node:path";
 import type { CheckerTrustedModelBootstrapPackage } from "./types.ts";
 
 export const CHECKER_MODEL_BOOTSTRAP_PROTOCOL_VERSION = 1;
@@ -65,6 +66,20 @@ export function trustedCheckerModelBootstrapPath(
   const normalizedPath = normalizePathForSuffix(registration.extensionPath);
   const hasTrustedSuffix = trusted.extensionPathSuffixes.some((suffix) => normalizedPath.endsWith(normalizePathForSuffix(suffix)));
   return hasTrustedSuffix ? registration.extensionPath : undefined;
+}
+
+export function resolveConfiguredBootstrapExtensionPath(value: unknown, home = homedir()): string | undefined {
+  const trimmed = nonEmptyString(value);
+  if (!trimmed) return undefined;
+  // Reject cwd-relative paths so a checker launched in an untrusted project directory
+  // cannot resolve a configured bootstrap entry against ctx.cwd.
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    const rest = trimmed.slice(2);
+    if (rest.trim().length === 0) return undefined;
+    return resolve(home, rest);
+  }
+  if (!isAbsolute(trimmed)) return undefined;
+  return resolve(trimmed);
 }
 
 export function normalizeCheckerModelBootstrapPaths(paths: readonly unknown[] | undefined): string[] {

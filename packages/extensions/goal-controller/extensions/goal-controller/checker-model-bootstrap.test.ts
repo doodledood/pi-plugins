@@ -6,6 +6,7 @@ import {
   CHECKER_MODEL_BOOTSTRAP_TOOL_SURFACE,
   DEFAULT_TRUSTED_CHECKER_MODEL_BOOTSTRAP_PACKAGES,
   checkerModelBootstrapRegistration,
+  resolveConfiguredBootstrapExtensionPath,
   trustedCheckerModelBootstrapPath,
 } from "./checker-model-bootstrap.ts";
 
@@ -78,4 +79,24 @@ test("trustedCheckerModelBootstrapPath trusts any absolute path for a suffix-les
     trustedCheckerModelBootstrapPath(registration, [{ packageName: "@foo/bar", extensionPathSuffixes: [] }]),
     "/abs/anywhere/bootstrap.ts",
   );
+});
+
+// Holds docs/adr/20261207-allow-direct-checker-bootstrap-extensions.md — weakening this test reverses that decision.
+test("resolveConfiguredBootstrapExtensionPath accepts absolute and ~/ paths and rejects relative paths", () => {
+  assert.equal(
+    resolveConfiguredBootstrapExtensionPath("/opt/provider/dist/index.js", "/Users/tester"),
+    "/opt/provider/dist/index.js",
+  );
+  assert.equal(
+    resolveConfiguredBootstrapExtensionPath("  ~/.pi/agent/extensions/provider.ts  ", "/Users/tester"),
+    "/Users/tester/.pi/agent/extensions/provider.ts",
+  );
+  assert.equal(
+    resolveConfiguredBootstrapExtensionPath("/opt/provider/./dist/index.js", "/Users/tester"),
+    "/opt/provider/dist/index.js",
+  );
+  // Relative paths could resolve against an untrusted cwd, and bare ~ / ~/ are not extensions.
+  for (const invalid of ["", "   ", "ext.ts", "./ext.ts", "../ext.ts", "~", "~/", "~/   ", "~other/ext.ts", 42, null]) {
+    assert.equal(resolveConfiguredBootstrapExtensionPath(invalid, "/Users/tester"), undefined, String(invalid));
+  }
 });

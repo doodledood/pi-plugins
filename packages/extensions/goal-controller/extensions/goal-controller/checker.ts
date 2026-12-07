@@ -169,6 +169,9 @@ function classifyExecutionFailure(message: string): string {
     return "The provider refused the checker request as suspected reverse engineering or duplicating model outputs.";
   }
   if (/rate.?limit|quota|\b429\b/iu.test(message)) return "The provider reported a rate-limit or quota failure.";
+  if (/failed to load extension|extension path does not exist/iu.test(message)) {
+    return "A checker bootstrap extension could not be loaded.";
+  }
   if (/no models match|model[^\r\n]*(?:not found|does not exist|invalid|unavailable|not supported)|model_not_found|unknown model|no such model|(?:404[^\r\n]*model|model[^\r\n]*404)/iu.test(message)) return "The requested checker model could not be resolved.";
   if (/no API key|API key not found|missing credentials?/iu.test(message)) {
     return "Checker process authentication or authorization failed.";

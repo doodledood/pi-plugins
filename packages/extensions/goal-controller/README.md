@@ -196,6 +196,7 @@ Default installed config:
     "model": "inherit",
     "thinking": "inherit",
     "timeoutMs": 300000,
+    "bootstrapExtensions": [],
     "trustedModelBootstrapPackages": [
       {
         "packageName": "@doodledood/pi-model-aliases",
@@ -215,11 +216,26 @@ The checker subprocess capability profile is fixed: it can use built-in `read`, 
 
 ### Checker model bootstrap integration
 
-When another installed extension advertises itself as a checker model-bootstrap provider, `goal-controller` validates the registration against `checker.trustedModelBootstrapPackages` and then passes that package's explicit bootstrap entrypoint to the checker subprocess with `-e <path>`. This is how inherited extension-defined models, such as aliases from `@doodledood/pi-model-aliases`, stay executable inside the checker without extra `goal-controller` config.
+The checker subprocess always launches with normal extension discovery disabled (`--no-extensions`) and keeps the fixed `read,grep,find,ls` tool allowlist. Models provided by another Pi extension (custom provider gateways, aliases, etc.) can reach the checker subprocess through `-e <path>` in two ways:
 
-By default, `@doodledood/pi-model-aliases` is trusted only for its dedicated no-tools checker bootstrap entrypoint at `/extensions/model-aliases/checker-bootstrap.ts`. Future model/provider bootstrap extensions can be trusted by adding their package name and optional entrypoint suffixes to `checker.trustedModelBootstrapPackages`.
+1. **Direct config (`checker.bootstrapExtensions`) — recommended for third-party provider extensions.** List absolute or `~/`-prefixed paths to extension files or Pi package directories directly in `goal-controller.config.json`:
 
-The checker still launches with normal extension discovery disabled (`--no-extensions`) and keeps the fixed `read,grep,find,ls` tool allowlist. Bootstrap extensions are trusted code exceptions for model/provider registration and request rewriting only; they must advertise `toolSurface: "none"`, and their extension tools are not added to the checker tool surface by this mechanism.
+   ```json
+   {
+     "checker": {
+       "model": "custom-provider/my-model",
+       "bootstrapExtensions": [
+         "~/.pi/agent/extensions/my-provider.ts"
+       ]
+     }
+   }
+   ```
+
+   Relative paths (anything not starting with `/` or `~/`) are rejected so a configured entry can never resolve against an untrusted project `cwd`. Third-party provider extensions need no changes or `goal-controller`-specific code to work this way.
+
+2. **Automatic event-bus discovery (`checker.trustedModelBootstrapPackages`).** When another installed extension advertises itself on `goal-controller`'s bootstrap bus, `goal-controller` validates the registration against `checker.trustedModelBootstrapPackages` and passes its entrypoint via `-e <path>`. By default, `@doodledood/pi-model-aliases` is trusted only for its dedicated no-tools checker bootstrap entrypoint at `/extensions/model-aliases/checker-bootstrap.ts`, so alias models work inside the checker with zero extra config.
+
+Duplicates across both sources are deduplicated before launching `pi`. Because the checker passes `--tools read,grep,find,ls`, tools registered by a bootstrap extension stay excluded from the checker's tool surface. If a configured bootstrap extension fails to load (for example, a typo or moved file), the checker pauses the goal with `"A checker bootstrap extension could not be loaded."` instead of masking the problem as a missing model.
 
 If an existing local config still contains `checker.toolMode`, remove that field. It no longer changes checker behavior; the loader warns that it is unsupported and uses the fixed audit-only profile.
 
