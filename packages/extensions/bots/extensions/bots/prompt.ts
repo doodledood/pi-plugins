@@ -1,0 +1,96 @@
+// Cache-safe static base bot system prompt builder and editable _shared/INSTRUCTIONS.md seed.
+// Built once at session_start (including /reload) and refreshed only on session_compact so the
+// system prompt never churns across consecutive turns and preserves provider prompt caches.
+import { getBotPaths, getSingleBotPaths, readOptionalText, type BotStore } from "./store.ts";
+import type { BotConfig } from "./types.ts";
+
+export const BOT_PROMPT_SECTION = "pi_bots";
+
+/**
+ * Editable default shared operating instructions seeded to ~/.pi/agent/bots/_shared/INSTRUCTIONS.md.
+ * Users and bots can freely modify or replace this file.
+ */
+export const DEFAULT_SHARED_INSTRUCTIONS = `# Shared Bot Instructions
+
+These defaults apply to every bot and can be edited freely by the owner or authorized bots.
+
+## Autonomous Delegation
+- Work autonomously toward your responsibilities and escalate to the owner only for genuine preferences, irreversible decisions, or blockers you cannot resolve.
+
+## Heavy Coding and Research Sessions (Editable Default)
+- By default, delegate heavy coding, debugging, or deep research to a proper persisted Pi session via \`bot_session\` so you remain free to coordinate, answer messages, and monitor triggers.
+- When \`manifest-dev\` skills are available, start heavy coding or research sessions with \`/figure-out\` (when understanding or design comes first) or \`/auto\` (for autonomous end-to-end execution).
+- This is a default, not an exclusive rule: use another session platform or tool whenever your instructions, skills, or task call for it.
+- When a child session notifies you with \`needs_input\`, answer routine questions directly on the owner's behalf via \`bot_session\` \`respond\`, and relay only true owner decisions.
+
+## Bot-to-Bot Communication
+- Conclude a \`bot_message\` exchange once nothing new is needed — skip empty acknowledgements so bots do not loop unproductively.
+`;
+
+export interface BotPromptSnapshot {
+  botId: string;
+  sectionText: string;
+}
+
+function formatFleetRoster(currentBotId: string, allBots: readonly BotConfig[]): string {
+  const peers = allBots.filter((b) => b.id !== currentBotId);
+  if (peers.length === 0) {
+    return "No peer bots are configured yet. Use `bot_manage` to create specialist bots as needed.";
+  }
+  return peers.map((b) => `- \`${b.id}\` (${b.name}): ${b.role}`).join("\n");
+}
+
+/**
+ * Builds the static system-prompt section for an active bot session.
+ * Deliberately excludes volatile per-turn values (timestamps, inbox counts, live active/offline status)
+ * so consecutive turns inside a compaction window stay byte-identical.
+ * Wraps injected Markdown files in XML delimiters so nested headings inside user files never invert
+ * the outer section hierarchy.
+ */
+export function buildBotPromptSnapshot(store: BotStore, bot: BotConfig): BotPromptSnapshot {
+  const sharedPaths = getBotPaths(store.agentDir);
+  const botPaths = getSingleBotPaths(store.agentDir, bot.id);
+  const allBots = store.listConfigs();
+
+  const sharedInstructions = readOptionalText(sharedPaths.sharedInstructions).trim();
+  const botInstructions = readOptionalText(botPaths.instructions).trim();
+  const sharedMemory = readOptionalText(sharedPaths.sharedMemory).trim();
+  const botMemory = readOptionalText(botPaths.memory).trim();
+
+  const lines: string[] = [
+    `You are running as the persistent Pi bot **${bot.name}** (\`${bot.id}\`).`,
+    `Role: ${bot.role}`,
+    "",
+    "### Bot Workspace",
+    `- Bot folder: \`${botPaths.dir}\``,
+    `- Instructions: \`${botPaths.instructions}\` (shared: \`${sharedPaths.sharedInstructions}\`)`,
+    `- Memory: \`${botPaths.memory}\` (shared: \`${sharedPaths.sharedMemory}\`)`,
+    `- Triggers folder: \`${botPaths.triggersDir}\``,
+    "",
+    "### Mechanisms",
+    "- Manage bots with `bot_manage`, schedules and deterministic triggers with `bot_trigger`, policy rules with `bot_rule`, peer messaging with `bot_message`, and persisted child Pi sessions with `bot_session`.",
+    "- Persist durable facts, decisions, and preferences directly to `MEMORY.md` (or `_shared/MEMORY.md` when shared across bots) with file tools so they survive compaction and restarts.",
+    "- Inspect live fleet active/offline status with `bot_manage` (`list`).",
+    "",
+    "### Fleet Roster",
+    formatFleetRoster(bot.id, allBots),
+  ];
+
+  if (sharedInstructions) {
+    lines.push("", "<shared_instructions>", sharedInstructions, "</shared_instructions>");
+  }
+  if (botInstructions) {
+    lines.push("", "<bot_instructions>", botInstructions, "</bot_instructions>");
+  }
+  if (sharedMemory) {
+    lines.push("", "<shared_memory>", sharedMemory, "</shared_memory>");
+  }
+  if (botMemory) {
+    lines.push("", "<bot_memory>", botMemory, "</bot_memory>");
+  }
+
+  return {
+    botId: bot.id,
+    sectionText: lines.join("\n"),
+  };
+}

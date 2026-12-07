@@ -1,0 +1,981 @@
+// Interactive TUI overlay for /bots and pure layout helpers.
+// Graphite visual hierarchy: brightness carries hierarchy, color only means state,
+// non-primary destructive actions stay muted until the dedicated target-named confirmation step,
+// and every rendered line fits strictly within `width` cells using ANSI-safe truncation.
+import { type Component, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { stripControlChars, type BotConfig, type PolicyRule, type RuleEffect, type SharedRulesFile, type TriggerRuntimeState, type WorkerRecord } from "./types.ts";
+
+export type PaintColor = "accent" | "dim" | "muted" | "warning" | "error" | "success" | "text" | "border" | "borderMuted";
+
+export interface Paint {
+  fg(color: PaintColor, text: string): string;
+  bold(text: string): string;
+}
+
+export const PANEL_HEIGHT_PERCENT = 80;
+
+export function sanitizeSingleLine(text: string): string {
+  return stripControlChars(text).replace(/[\r\n]+/g, " ");
+}
+
+/** Plain-text cell cutter (sanitizes newlines/control chars and cuts unstyled text before painting). */
+export function cut(text: string, width: number): string {
+  const clean = sanitizeSingleLine(text);
+  if (width <= 0) return "";
+  if (visibleWidth(clean) <= width) return clean;
+  if (width === 1) return "…";
+  let out = "";
+  for (const ch of clean) {
+    if (visibleWidth(out + ch) > width - 1) break;
+    out += ch;
+  }
+  return `${out.trimEnd()}…`;
+}
+
+export function padRight(text: string, width: number): string {
+  const vis = visibleWidth(text);
+  if (vis >= width) return text;
+  return `${text}${" ".repeat(width - vis)}`;
+}
+
+export function wrapPlain(text: string, width: number): string[] {
+  const clean = sanitizeSingleLine(text);
+  if (width <= 0) return [""];
+  if (visibleWidth(clean) <= width) return [clean];
+  const words = clean.split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    if (!current) {
+      current = visibleWidth(word) <= width ? word : cut(word, width);
+      continue;
+    }
+    const candidate = `${current} ${word}`;
+    if (visibleWidth(candidate) <= width) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = visibleWidth(word) <= width ? word : cut(word, width);
+    }
+  }
+  if (current) lines.push(current);
+  return lines.length > 0 ? lines : [""];
+}
+
+/** Wraps ` · `-separated key hints onto multiple lines without ever slicing a hint mid-word. */
+export function wrapKeyHints(items: readonly string[], width: number): string[] {
+  if (items.length === 0) return [];
+  const sep = " · ";
+  const lines: string[] = [];
+  let current = "";
+  for (const item of items) {
+    if (!current) {
+      current = visibleWidth(item) <= width ? item : cut(item, width);
+      continue;
+    }
+    const candidate = `${current}${sep}${item}`;
+    if (visibleWidth(candidate) <= width) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = visibleWidth(item) <= width ? item : cut(item, width);
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+export function formatIntervalHuman(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  if (ms % 3_600_000 === 0) return `every ${ms / 3_600_000}h`;
+  if (ms % 60_000 === 0) return `every ${ms / 60_000}m`;
+  if (ms % 1000 === 0) return `every ${ms / 1000}s`;
+  return `every ${(ms / 1000).toFixed(1)}s`;
+}
+
+export function formatWorkerStatusHuman(status: WorkerRecord["status"]): string {
+  switch (status) {
+    case "waiting_input":
+      return "needs input";
+    case "working":
+      return "working";
+    case "idle":
+      return "idle";
+    case "stopped":
+      return "stopped";
+    case "error":
+      return "error";
+  }
+}
+
+export interface PanelBotItem {
+  config: BotConfig;
+  active: boolean;
+  isCurrent: boolean;
+  lockPid?: number;
+  inboxCount: number;
+  pausedTriggerCount: number;
+  triggerStates: Record<string, TriggerRuntimeState>;
+  workers: WorkerRecord[];
+  botRules: PolicyRule[];
+  effectiveDefaultEffect: RuleEffect;
+  effectiveAllowSelfRuleEdit: boolean;
+  botDefaultEffectOverride?: RuleEffect;
+  botAllowSelfRuleEditOverride?: boolean;
+}
+
+export interface BotsPanelSnapshot {
+  bots: PanelBotItem[];
+  sharedRules: SharedRulesFile;
+  activeBotId?: string;
+  notice?: { level: "info" | "warning" | "error"; text: string };
+}
+
+export type RuleActionScope =
+  | { scope: "shared" }
+  | { scope: "bot"; botId: string };
+
+export type BotsPanelAction =
+  | { kind: "resume_bot"; botId: string }
+  | { kind: "open_worker"; sessionFile: string; label: string }
+  | { kind: "create_bot" }
+  | { kind: "edit_bot"; botId: string }
+  | { kind: "delete_bot"; botId: string }
+  | { kind: "toggle_trigger"; botId: string; triggerId: string; enabled: boolean }
+  | { kind: "run_trigger"; botId: string; triggerId: string }
+  | ({ kind: "cycle_default_effect" } & RuleActionScope)
+  | ({ kind: "toggle_self_rule_edit" } & RuleActionScope)
+  | ({ kind: "add_rule" } & RuleActionScope)
+  | ({ kind: "remove_rule"; ruleId: string } & RuleActionScope);
+
+export type PanelMode = "list" | "detail" | "shared" | "confirm-delete";
+export type DetailSection = "triggers" | "workers" | "rules";
+
+interface ScrollBlock {
+  lines: string[];
+  selected: boolean;
+}
+
+interface PanelLayout {
+  header: string[];
+  blocks?: ScrollBlock[];
+  staticBody?: string[];
+  footer: string[];
+}
+
+/**
+ * Windows an array of multi-line item blocks into at most `budgetRows` rows, keeping the selected
+ * block visible and rendering compact `↑ N more` / `↓ N more` indicators when clipped.
+ */
+function layoutScrollBlocks(blocks: readonly ScrollBlock[], budgetRows: number, paint: Paint, width: number): string[] {
+  if (blocks.length === 0 || budgetRows <= 0) return [];
+  const totalLines = blocks.reduce((acc, b) => acc + b.lines.length, 0);
+  if (totalLines <= budgetRows) {
+    return blocks.flatMap((b) => b.lines);
+  }
+
+  const selIdx = Math.max(
+    0,
+    blocks.findIndex((b) => b.selected),
+  );
+
+  // Always reserve room for the selected block FIRST so `↑ N more` can never displace it.
+  const selLines = blocks[selIdx]!.lines;
+  if (selLines.length >= budgetRows) {
+    return selLines.slice(0, budgetRows);
+  }
+
+  let start = selIdx;
+  let end = selIdx;
+  let used = selLines.length;
+
+  const markerRows = (s: number, e: number) => (s > 0 ? 1 : 0) + (e < blocks.length - 1 ? 1 : 0);
+
+  let grew = true;
+  while (grew) {
+    grew = false;
+    if (end + 1 < blocks.length) {
+      const nextCost = blocks[end + 1]!.lines.length;
+      if (used + nextCost + markerRows(start, end + 1) <= budgetRows) {
+        end++;
+        used += nextCost;
+        grew = true;
+      }
+    }
+    if (start - 1 >= 0) {
+      const prevCost = blocks[start - 1]!.lines.length;
+      if (used + prevCost + markerRows(start - 1, end) <= budgetRows) {
+        start--;
+        used += prevCost;
+        grew = true;
+      }
+    }
+  }
+
+  const hasAbove = start > 0;
+  const hasBelow = end < blocks.length - 1;
+  const remainingForMarkers = budgetRows - used;
+  const showAbove = hasAbove && remainingForMarkers >= (hasBelow ? 2 : 1);
+  const showBelow = hasBelow && remainingForMarkers >= (showAbove ? 2 : 1);
+
+  const out: string[] = [];
+  if (showAbove) out.push(paint.fg("dim", cut(`↑ ${start} more`, width)));
+  for (let i = start; i <= end; i++) {
+    out.push(...blocks[i]!.lines);
+  }
+  if (showBelow) out.push(paint.fg("dim", cut(`↓ ${blocks.length - 1 - end} more`, width)));
+  return out.slice(0, budgetRows);
+}
+
+export class BotsPanel implements Component {
+  mode: PanelMode = "list";
+  private returnMode: "list" | "detail" = "list";
+  selectedBotIdx = 0;
+  detailSection: DetailSection = "triggers";
+  detailItemIdx = 0;
+  sharedRuleIdx = 0;
+  private snapshot: BotsPanelSnapshot;
+  private busy = false;
+  private inlineFeedback?: { level: "info" | "warning" | "error"; text: string };
+  private readonly getMaxRows: () => number;
+
+  constructor(
+    private readonly getSnapshot: () => BotsPanelSnapshot,
+    private readonly onAction: (
+      action: BotsPanelAction,
+    ) => Promise<{ close?: boolean; feedback?: { level: "info" | "warning" | "error"; text: string } } | void>,
+    private readonly onClose: () => void,
+    private readonly paint: Paint,
+    private readonly requestRender: () => void,
+    maxRows: number | (() => number) = 28,
+  ) {
+    this.snapshot = getSnapshot();
+    this.getMaxRows = typeof maxRows === "function" ? maxRows : () => maxRows;
+  }
+
+  refresh(feedback?: { level: "info" | "warning" | "error"; text: string }): void {
+    this.snapshot = this.getSnapshot();
+    if (feedback !== undefined) this.inlineFeedback = feedback;
+    if (this.snapshot.bots.length === 0) {
+      this.selectedBotIdx = 0;
+      if (this.mode === "detail" || this.mode === "confirm-delete") this.mode = "list";
+    } else if (this.selectedBotIdx >= this.snapshot.bots.length) {
+      this.selectedBotIdx = this.snapshot.bots.length - 1;
+    }
+
+    // Clamp secondary list cursors so deleting the last item never strands selection off-end.
+    const sharedLen = this.snapshot.sharedRules.rules.length;
+    if (sharedLen === 0) this.sharedRuleIdx = 0;
+    else if (this.sharedRuleIdx >= sharedLen) this.sharedRuleIdx = sharedLen - 1;
+
+    const bot = this.selectedBot();
+    if (bot) {
+      const detailLen = this.detailListLength(bot);
+      if (detailLen === 0) this.detailItemIdx = 0;
+      else if (this.detailItemIdx >= detailLen) this.detailItemIdx = detailLen - 1;
+    } else {
+      this.detailItemIdx = 0;
+    }
+
+    this.requestRender();
+  }
+
+  private selectedBot(): PanelBotItem | undefined {
+    return this.snapshot.bots[this.selectedBotIdx];
+  }
+
+  private detailListLength(bot: PanelBotItem): number {
+    if (this.detailSection === "triggers") return bot.config.triggers.length;
+    if (this.detailSection === "workers") return bot.workers.length;
+    const inheritedCount = bot.config.inheritSharedRules ? this.snapshot.sharedRules.rules.length : 0;
+    return bot.botRules.length + inheritedCount;
+  }
+
+  private run(action: BotsPanelAction): void {
+    if (this.busy) return;
+    this.busy = true;
+    void Promise.resolve(this.onAction(action))
+      .then((res) => {
+        this.busy = false;
+        if (res?.close) {
+          this.onClose();
+          return;
+        }
+        this.refresh(res?.feedback);
+      })
+      .catch((error) => {
+        this.busy = false;
+        this.refresh({ level: "error", text: error instanceof Error ? error.message : String(error) });
+      });
+  }
+
+  handleInput(data: string): void {
+    if (this.busy) return;
+    const p = this.snapshot;
+
+    if (this.mode === "confirm-delete") {
+      const bot = this.selectedBot();
+      if (matchesKey(data, Key.escape) || data === "n" || data === "N") {
+        this.mode = this.returnMode;
+        this.inlineFeedback = undefined;
+        this.requestRender();
+        return;
+      }
+      if (!bot) {
+        this.mode = "list";
+        this.requestRender();
+        return;
+      }
+      // Locked by another live session: ignore destructive confirm and allow Enter to step back cleanly.
+      if (bot.active && !bot.isCurrent) {
+        if (matchesKey(data, Key.enter)) {
+          this.mode = this.returnMode;
+          this.inlineFeedback = undefined;
+          this.requestRender();
+        }
+        return;
+      }
+      // Require explicit `y` (never reflexive Enter) to permanently delete a bot.
+      if (data === "y" || data === "Y") {
+        this.mode = "list";
+        this.run({ kind: "delete_bot", botId: bot.config.id });
+      }
+      return;
+    }
+
+    if (this.mode === "shared") {
+      if (matchesKey(data, Key.escape) || matchesKey(data, Key.backspace)) {
+        this.mode = "list";
+        this.inlineFeedback = undefined;
+        this.requestRender();
+        return;
+      }
+      const rules = p.sharedRules.rules;
+      if (matchesKey(data, Key.down) || data === "j") {
+        if (rules.length > 0) this.sharedRuleIdx = (this.sharedRuleIdx + 1) % rules.length;
+        this.requestRender();
+        return;
+      }
+      if (matchesKey(data, Key.up) || data === "k") {
+        if (rules.length > 0) this.sharedRuleIdx = (this.sharedRuleIdx - 1 + rules.length) % rules.length;
+        this.requestRender();
+        return;
+      }
+      if (data === "p") {
+        this.run({ kind: "cycle_default_effect", scope: "shared" });
+        return;
+      }
+      if (data === "a") {
+        this.run({ kind: "toggle_self_rule_edit", scope: "shared" });
+        return;
+      }
+      if (data === "+") {
+        this.run({ kind: "add_rule", scope: "shared" });
+        return;
+      }
+      if (data === "x" && rules[this.sharedRuleIdx]) {
+        this.run({ kind: "remove_rule", scope: "shared", ruleId: rules[this.sharedRuleIdx]!.id });
+        return;
+      }
+      return;
+    }
+
+    if (this.mode === "detail") {
+      const bot = this.selectedBot();
+      if (!bot) {
+        this.mode = "list";
+        this.requestRender();
+        return;
+      }
+      if (matchesKey(data, Key.escape) || matchesKey(data, Key.backspace)) {
+        this.mode = "list";
+        this.inlineFeedback = undefined;
+        this.requestRender();
+        return;
+      }
+      if (matchesKey(data, Key.tab)) {
+        const order: DetailSection[] = ["triggers", "workers", "rules"];
+        this.detailSection = order[(order.indexOf(this.detailSection) + 1) % order.length]!;
+        this.detailItemIdx = 0;
+        this.requestRender();
+        return;
+      }
+      const listLen = this.detailListLength(bot);
+      if (matchesKey(data, Key.down) || data === "j") {
+        if (listLen > 0) this.detailItemIdx = (this.detailItemIdx + 1) % listLen;
+        this.requestRender();
+        return;
+      }
+      if (matchesKey(data, Key.up) || data === "k") {
+        if (listLen > 0) this.detailItemIdx = (this.detailItemIdx - 1 + listLen) % listLen;
+        this.requestRender();
+        return;
+      }
+      if (data === "o") {
+        this.run({ kind: "resume_bot", botId: bot.config.id });
+        return;
+      }
+      if (matchesKey(data, Key.enter) && this.detailSection === "workers" && bot.workers[this.detailItemIdx]) {
+        const w = bot.workers[this.detailItemIdx]!;
+        this.run({ kind: "open_worker", sessionFile: w.sessionFile, label: w.label ?? w.workerId });
+        return;
+      }
+      if (data === "e") {
+        this.run({ kind: "edit_bot", botId: bot.config.id });
+        return;
+      }
+      if (data === "d") {
+        this.returnMode = "detail";
+        this.mode = "confirm-delete";
+        this.inlineFeedback = undefined;
+        this.requestRender();
+        return;
+      }
+      if (this.detailSection === "triggers") {
+        const trig = bot.config.triggers[this.detailItemIdx];
+        if (data === "t" && trig) {
+          const st = bot.triggerStates[trig.id];
+          // If paused due to errors, pressing `t` immediately unpauses and clears the error streak.
+          const nextEnabled = st?.pausedForErrors ? true : !trig.enabled;
+          this.run({ kind: "toggle_trigger", botId: bot.config.id, triggerId: trig.id, enabled: nextEnabled });
+          return;
+        }
+        if (data === "r" && trig) {
+          this.run({ kind: "run_trigger", botId: bot.config.id, triggerId: trig.id });
+          return;
+        }
+      }
+      if (this.detailSection === "rules") {
+        if (data === "p") {
+          this.run({ kind: "cycle_default_effect", scope: "bot", botId: bot.config.id });
+          return;
+        }
+        if (data === "a") {
+          this.run({ kind: "toggle_self_rule_edit", scope: "bot", botId: bot.config.id });
+          return;
+        }
+        if (data === "+") {
+          this.run({ kind: "add_rule", scope: "bot", botId: bot.config.id });
+          return;
+        }
+        if (data === "x" && bot.botRules[this.detailItemIdx]) {
+          this.run({ kind: "remove_rule", scope: "bot", botId: bot.config.id, ruleId: bot.botRules[this.detailItemIdx]!.id });
+          return;
+        }
+      }
+      return;
+    }
+
+    // mode === "list"
+    if (matchesKey(data, Key.escape) || data === "q") {
+      this.onClose();
+      return;
+    }
+    if (data === "n") {
+      this.run({ kind: "create_bot" });
+      return;
+    }
+    if (data === "s") {
+      this.mode = "shared";
+      this.sharedRuleIdx = 0;
+      this.inlineFeedback = undefined;
+      this.requestRender();
+      return;
+    }
+    if (p.bots.length === 0) {
+      if (matchesKey(data, Key.enter)) this.run({ kind: "create_bot" });
+      return;
+    }
+    if (matchesKey(data, Key.down) || data === "j") {
+      this.selectedBotIdx = (this.selectedBotIdx + 1) % p.bots.length;
+      this.requestRender();
+      return;
+    }
+    if (matchesKey(data, Key.up) || data === "k") {
+      this.selectedBotIdx = (this.selectedBotIdx - 1 + p.bots.length) % p.bots.length;
+      this.requestRender();
+      return;
+    }
+    const bot = this.selectedBot();
+    if (!bot) return;
+    if (matchesKey(data, Key.enter)) {
+      this.run({ kind: "resume_bot", botId: bot.config.id });
+      return;
+    }
+    if (data === "i" || matchesKey(data, Key.right)) {
+      this.mode = "detail";
+      this.detailSection = "triggers";
+      this.detailItemIdx = 0;
+      this.inlineFeedback = undefined;
+      this.requestRender();
+      return;
+    }
+    if (data === "d") {
+      this.returnMode = "list";
+      this.mode = "confirm-delete";
+      this.inlineFeedback = undefined;
+      this.requestRender();
+    }
+  }
+
+  invalidate(): void {
+    // Re-render reads current snapshot directly.
+  }
+
+  render(width: number): string[] {
+    const inner = Math.max(20, width - 4);
+    const maxBodyRows = Math.max(6, this.getMaxRows() - 2);
+
+    const feedback = this.inlineFeedback ?? this.snapshot.notice;
+    const rawFeedbackWrapped = feedback ? wrapPlain(feedback.text, inner) : [];
+    const feedbackColor: PaintColor = feedback?.level === "error" ? "error" : feedback?.level === "warning" ? "warning" : "muted";
+
+    const layout: PanelLayout =
+      this.mode === "confirm-delete"
+        ? this.buildConfirmDelete(inner)
+        : this.mode === "shared"
+          ? this.buildShared(inner)
+          : this.mode === "detail"
+            ? this.buildDetail(inner)
+            : this.buildList(inner);
+
+    const footerBlock = layout.footer.length > 0 ? ["", ...layout.footer] : [];
+    // Always reserve header and pinned footer first so esc back/close can never be sliced off.
+    const availableForMiddleAndFeedback = Math.max(0, maxBodyRows - layout.header.length - footerBlock.length);
+    const minMiddleRows = availableForMiddleAndFeedback >= 1 ? 1 : 0;
+    const maxFeedbackRows = Math.max(0, availableForMiddleAndFeedback - minMiddleRows);
+    let boundedFeedback: string[] = [];
+    if (feedback && maxFeedbackRows > 0) {
+      // Omit the leading blank separator when only 1 feedback row fits so the error text itself is shown.
+      const useLeadingBlank = maxFeedbackRows >= 2;
+      const textBudget = useLeadingBlank ? maxFeedbackRows - 1 : maxFeedbackRows;
+      let keptText: string[];
+      if (rawFeedbackWrapped.length <= textBudget) {
+        keptText = rawFeedbackWrapped;
+      } else {
+        keptText = rawFeedbackWrapped.slice(0, textBudget);
+        const tailJoined = rawFeedbackWrapped.slice(textBudget - 1).join(" ");
+        keptText[textBudget - 1] = cut(tailJoined, inner);
+      }
+      boundedFeedback = [
+        ...(useLeadingBlank ? [""] : []),
+        ...keptText.map((l) => this.paint.fg(feedbackColor, l)),
+      ];
+    }
+    const scrollBudget = Math.max(0, availableForMiddleAndFeedback - boundedFeedback.length);
+    const middleLines = layout.blocks
+      ? layoutScrollBlocks(layout.blocks, scrollBudget, this.paint, inner)
+      : (layout.staticBody ?? []).slice(0, scrollBudget);
+
+    const visibleBody = [...layout.header, ...middleLines, ...boundedFeedback, ...footerBlock].slice(0, maxBodyRows);
+
+    const top = this.paint.fg("border", `╭${"─".repeat(Math.max(1, width - 2))}╮`);
+    const bottom = this.paint.fg("border", `╰${"─".repeat(Math.max(1, width - 2))}╯`);
+    const framed = visibleBody.map((line) => {
+      // Collapse any embedded CR/LF so every element maps strictly to one terminal row,
+      // and truncate ANSI-safely so escape sequences are never split mid-token.
+      const singleLine = line.replace(/[\r\n]+/g, " ");
+      const safe = visibleWidth(singleLine) > inner ? truncateToWidth(singleLine, inner, "…") : singleLine;
+      return `${this.paint.fg("border", "│")} ${padRight(safe, inner)} ${this.paint.fg("border", "│")}`;
+    });
+    return [top, ...framed, bottom];
+  }
+
+  private buildList(width: number): { header: string[]; blocks?: ScrollBlock[]; staticBody?: string[]; footer: string[] } {
+    const { bots } = this.snapshot;
+    const activeCount = bots.filter((b) => b.active).length;
+    const title = this.paint.bold(this.paint.fg("text", "Bots"));
+    const metaText = bots.length === 0 ? "none yet" : `${bots.length} total · ${activeCount} active`;
+    const header = [
+      visibleWidth(`Bots  ${metaText}`) <= width ? `${title}  ${this.paint.fg("muted", metaText)}` : title,
+      this.paint.fg("borderMuted", "─".repeat(width)),
+    ];
+
+    if (bots.length === 0) {
+      return {
+        header,
+        staticBody: [
+          "",
+          ...wrapPlain("No local bots configured yet.", width).map((l) => this.paint.fg("text", l)),
+          ...wrapPlain("Press Enter or n to create your first bot.", width).map((l) => this.paint.fg("muted", l)),
+        ],
+        footer: wrapKeyHints(["enter/n create", "s shared rules", "esc close"], width).map((l) => this.paint.fg("dim", l)),
+      };
+    }
+
+    const blocks: ScrollBlock[] = bots.map((bot, idx) => {
+      const selected = idx === this.selectedBotIdx;
+      const cursor = selected ? this.paint.fg("accent", "▸") : " ";
+      const namePart = selected ? this.paint.bold(this.paint.fg("text", bot.config.name)) : this.paint.fg("text", bot.config.name);
+      const idPart = this.paint.fg("dim", `(${bot.config.id})`);
+
+      // Per-segment Graphite state colors: neutral metadata stays muted, only state takes color.
+      const stateParts: Array<{ raw: string; styled: string }> = [];
+      if (bot.isCurrent) stateParts.push({ raw: "here", styled: this.paint.fg("accent", "here") });
+      else if (bot.active) stateParts.push({ raw: "active", styled: this.paint.fg("success", "active") });
+      else stateParts.push({ raw: "offline", styled: this.paint.fg("muted", "offline") });
+
+      if (bot.inboxCount > 0) {
+        const s = `${bot.inboxCount} inbox`;
+        stateParts.push({ raw: s, styled: this.paint.fg("muted", s) });
+      }
+      const waitingWorkers = bot.workers.filter((w) => w.status === "waiting_input").length;
+      const liveWorkers = bot.workers.filter((w) => w.status === "working" || w.status === "waiting_input" || w.status === "idle").length;
+      if (waitingWorkers > 0) {
+        const s = `${waitingWorkers} needs input`;
+        stateParts.push({ raw: s, styled: this.paint.fg("warning", s) });
+      } else if (liveWorkers > 0) {
+        const s = `${liveWorkers} ${liveWorkers === 1 ? "worker" : "workers"}`;
+        stateParts.push({ raw: s, styled: this.paint.fg("muted", s) });
+      }
+      if (bot.pausedTriggerCount > 0) {
+        const s = `${bot.pausedTriggerCount} err`;
+        stateParts.push({ raw: s, styled: this.paint.fg("error", s) });
+      }
+
+      const sep = this.paint.fg("dim", " · ");
+      const stateRaw = stateParts.map((s) => s.raw).join(" · ");
+      const stateStyled = stateParts.map((s) => s.styled).join(sep);
+
+      const headRaw = `▸ ${bot.config.name} (${bot.config.id})  ${stateRaw}`;
+      const nameIdRaw = `▸ ${bot.config.name} (${bot.config.id})`;
+      const itemLines: string[] = [];
+
+      if (visibleWidth(headRaw) <= width) {
+        itemLines.push(`${cursor} ${namePart} ${idPart}  ${stateStyled}`);
+      } else if (visibleWidth(nameIdRaw) <= width) {
+        itemLines.push(`${cursor} ${namePart} ${idPart}`);
+        itemLines.push(`  ${stateStyled}`);
+      } else {
+        itemLines.push(`${cursor} ${selected ? this.paint.bold(this.paint.fg("text", cut(bot.config.name, width - 2))) : this.paint.fg("text", cut(bot.config.name, width - 2))}`);
+        const idStateRaw = `  ${bot.config.id}  ${stateRaw}`;
+        if (visibleWidth(idStateRaw) <= width) {
+          itemLines.push(`  ${this.paint.fg("dim", bot.config.id)}  ${stateStyled}`);
+        } else {
+          itemLines.push(`  ${this.paint.fg("dim", cut(bot.config.id, width - 2))}`);
+          itemLines.push(`  ${stateStyled}`);
+        }
+      }
+      itemLines.push(`  ${this.paint.fg("muted", cut(bot.config.role, width - 2))}`);
+      // Outer spacing between bot items so entries read as distinct units.
+      if (idx < bots.length - 1) itemLines.push("");
+      return { lines: itemLines, selected };
+    });
+
+    return {
+      header,
+      blocks,
+      footer: wrapKeyHints(["enter resume", "i inspect", "n new", "s shared rules", "d delete", "esc close"], width).map((l) =>
+        this.paint.fg("dim", l),
+      ),
+    };
+  }
+
+  private buildDetail(width: number): { header: string[]; blocks?: ScrollBlock[]; staticBody?: string[]; footer: string[] } {
+    const bot = this.selectedBot();
+    if (!bot) return { header: [this.paint.fg("muted", "No bot selected.")], staticBody: [], footer: [] };
+
+    const stateRaw = bot.isCurrent
+      ? "active here"
+      : bot.active
+        ? `active (pid ${bot.lockPid ?? "?"})`
+        : "offline";
+    const stateStyled = bot.isCurrent
+      ? this.paint.fg("accent", stateRaw)
+      : bot.active
+        ? this.paint.fg("success", stateRaw)
+        : this.paint.fg("muted", stateRaw);
+
+    const inboxRaw = bot.inboxCount > 0 ? ` · ${bot.inboxCount} inbox` : "";
+    const statusPrefixRaw = `${stateRaw}${inboxRaw} · `;
+    const statusPrefixStyled = `${stateStyled}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}${this.paint.fg("dim", " · ")}`;
+    const roleRoom = Math.max(10, width - visibleWidth(statusPrefixRaw));
+
+    const nameIdRaw = `${bot.config.name} (${bot.config.id})`;
+    const titleLines =
+      visibleWidth(nameIdRaw) <= width
+        ? [`${this.paint.bold(this.paint.fg("text", bot.config.name))} ${this.paint.fg("dim", `(${bot.config.id})`)}`]
+        : [
+            this.paint.bold(this.paint.fg("text", cut(bot.config.name, width))),
+            this.paint.fg("dim", cut(`id: ${bot.config.id}`, width)),
+          ];
+
+    const modelSummary = `Model: ${bot.config.model ?? "default"} · Thinking: ${bot.config.thinking ?? "default"}`;
+    const policySummary = `Default: ${bot.effectiveDefaultEffect} · Self-edit: ${bot.effectiveAllowSelfRuleEdit ? "on" : "off"}`;
+    const metaLines =
+      visibleWidth(`${modelSummary} · ${policySummary}`) <= width
+        ? [this.paint.fg("dim", `${modelSummary} · ${policySummary}`)]
+        : [this.paint.fg("dim", cut(modelSummary, width)), this.paint.fg("dim", cut(policySummary, width))];
+
+    const tabLabel = (sec: DetailSection, text: string) =>
+      this.detailSection === sec ? this.paint.bold(this.paint.fg("accent", `▸ ${text}`)) : this.paint.fg("muted", text);
+
+    const header = [
+      ...titleLines,
+      visibleWidth(statusPrefixRaw) + 12 <= width
+        ? `${statusPrefixStyled}${this.paint.fg("muted", cut(bot.config.role, roleRoom))}`
+        : `${stateStyled}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}`,
+      ...(visibleWidth(statusPrefixRaw) + 12 > width ? [this.paint.fg("muted", cut(bot.config.role, width))] : []),
+      this.paint.fg("dim", cut(`cwd: ${bot.config.cwd}`, width)),
+      ...metaLines,
+      this.paint.fg("borderMuted", "─".repeat(width)),
+      `${tabLabel("triggers", `Triggers (${bot.config.triggers.length})`)}   ${tabLabel("workers", `Workers (${bot.workers.length})`)}   ${tabLabel("rules", `Rules (${bot.botRules.length})`)}`,
+      "",
+    ];
+
+    if (this.detailSection === "triggers") {
+      if (bot.config.triggers.length === 0) {
+        return {
+          header,
+          staticBody: [this.paint.fg("muted", cut("No triggers configured. Add via bot_trigger.", width))],
+          footer: wrapKeyHints(["tab switch", "o resume", "e edit", "d delete", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+        };
+      }
+      const selectedTrigger = bot.config.triggers[this.detailItemIdx];
+      const selectedPaused = selectedTrigger ? Boolean(bot.triggerStates[selectedTrigger.id]?.pausedForErrors) : false;
+
+      const blocks: ScrollBlock[] = bot.config.triggers.map((t, idx) => {
+        const st = bot.triggerStates[t.id];
+        const selected = idx === this.detailItemIdx;
+        const cursor = selected ? this.paint.fg("accent", "▸") : " ";
+        const sched =
+          t.kind === "cron"
+            ? t.cron
+            : t.kind === "interval"
+              ? formatIntervalHuman(t.intervalMs)
+              : t.kind === "once"
+                ? t.runAt
+                : t.cron ?? formatIntervalHuman(t.intervalMs!);
+        const badgeColor: PaintColor = st?.pausedForErrors ? "error" : t.enabled ? "success" : "muted";
+        const badgeText = st?.pausedForErrors ? `paused (${st.errorStreak}!)` : t.enabled ? "on" : "off";
+        const metaPart = `${t.kind} · ${sched}`;
+        const rightWidth = visibleWidth(badgeText) + 1;
+        const leftBudget = Math.max(10, width - rightWidth - 2);
+        const leftRaw = `${t.id}  ${metaPart}`;
+        const leftStyled =
+          visibleWidth(leftRaw) <= leftBudget
+            ? `${this.paint.fg("text", t.id)}  ${this.paint.fg("dim", metaPart)}`
+            : `${this.paint.fg("text", cut(t.id, Math.max(8, leftBudget - 10)))} ${this.paint.fg("dim", cut(metaPart, Math.max(6, leftBudget - visibleWidth(t.id) - 1)))}`;
+        const rowLines = [`${cursor} ${padRight(leftStyled, leftBudget)} ${this.paint.fg(badgeColor, badgeText)}`];
+        if (st?.lastError) {
+          rowLines.push(`  ${this.paint.fg("error", cut(`err: ${st.lastError}`, width - 2))}`);
+        }
+        return { lines: rowLines, selected };
+      });
+      return {
+        header,
+        blocks,
+        footer: wrapKeyHints(
+          ["tab switch", selectedPaused ? "t unpause" : "t on/off", "r run now", "o resume", "e edit", "d delete", "esc back"],
+          width,
+        ).map((l) => this.paint.fg("dim", l)),
+      };
+    }
+
+    if (this.detailSection === "workers") {
+      if (bot.workers.length === 0) {
+        return {
+          header,
+          staticBody: [this.paint.fg("muted", cut("No worker sessions yet. Bots spawn them with bot_session.", width))],
+          footer: wrapKeyHints(["tab switch", "o resume", "e edit", "d delete", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+        };
+      }
+      const blocks: ScrollBlock[] = bot.workers.map((w, idx) => {
+        const selected = idx === this.detailItemIdx;
+        const cursor = selected ? this.paint.fg("accent", "▸") : " ";
+        const color: PaintColor =
+          w.status === "error"
+            ? "error"
+            : w.status === "waiting_input"
+              ? "warning"
+              : w.status === "working" || w.status === "idle"
+                ? "success"
+                : "muted";
+        const statusText = formatWorkerStatusHuman(w.status);
+        const rightWidth = visibleWidth(statusText) + 1;
+        const leftBudget = Math.max(10, width - rightWidth - 2);
+        const idSuffix = ` (${w.workerId})`;
+        const labelBudget = Math.max(8, leftBudget - visibleWidth(idSuffix));
+        const labelStyled = w.label
+          ? `${this.paint.fg("text", cut(w.label, labelBudget))}${this.paint.fg("dim", idSuffix)}`
+          : this.paint.fg("text", cut(w.workerId, leftBudget));
+        const rowLines = [`${cursor} ${padRight(labelStyled, leftBudget)} ${this.paint.fg(color, statusText)}`];
+        if (w.pendingDialog) {
+          rowLines.push(`  ${this.paint.fg("warning", cut(`waiting: ${w.pendingDialog.title ?? w.pendingDialog.method}`, width - 2))}`);
+        }
+        if (w.lastError) {
+          rowLines.push(`  ${this.paint.fg("error", cut(`err: ${w.lastError}`, width - 2))}`);
+        }
+        return { lines: rowLines, selected };
+      });
+      return {
+        header,
+        blocks,
+        footer: wrapKeyHints(["tab switch", "enter open worker", "o resume", "e edit", "d delete", "esc back"], width).map((l) =>
+          this.paint.fg("dim", l),
+        ),
+      };
+    }
+
+    // detailSection === "rules"
+    const fallbackOrigin = bot.config.inheritSharedRules ? "shared" : "default";
+    const defOrigin = bot.botDefaultEffectOverride !== undefined ? "bot" : fallbackOrigin;
+    const selfOrigin = bot.botAllowSelfRuleEditOverride !== undefined ? "bot" : fallbackOrigin;
+    const policyLine = `Default: ${bot.effectiveDefaultEffect} (${defOrigin}) · Self-edit: ${bot.effectiveAllowSelfRuleEdit ? "on" : "off"} (${selfOrigin}) · Inherit shared: ${bot.config.inheritSharedRules ? "yes" : "no"}`;
+
+    const rulesHeader = [...header, ...wrapPlain(policyLine, width).map((l) => this.paint.fg("muted", l))];
+    const blocks: ScrollBlock[] = [];
+
+    if (bot.botRules.length === 0) {
+      blocks.push({
+        lines: [this.paint.fg("muted", cut("No bot-specific rules yet. Press + to add one.", width))],
+        selected: false,
+      });
+    } else {
+      bot.botRules.forEach((r, idx) => {
+        const selected = idx === this.detailItemIdx;
+        const cursor = selected ? this.paint.fg("accent", "▸") : " ";
+        const color: PaintColor = r.effect === "deny" ? "error" : r.effect === "ask" ? "warning" : "success";
+        const body = `${r.tool}${r.match ? ` [${r.match}]` : ""}${r.note ? ` — ${r.note}` : ""}`;
+        blocks.push({
+          lines: [`${cursor} ${this.paint.fg(color, r.effect.padEnd(5))} ${this.paint.fg("text", cut(body, Math.max(8, width - 9)))}`],
+          selected,
+        });
+      });
+    }
+
+    if (bot.config.inheritSharedRules && this.snapshot.sharedRules.rules.length > 0) {
+      this.snapshot.sharedRules.rules.forEach((sr, idx) => {
+        const absoluteIdx = bot.botRules.length + idx;
+        const selected = absoluteIdx === this.detailItemIdx;
+        const cursor = selected ? this.paint.fg("accent", "▸") : " ";
+        const body = `${sr.effect.padEnd(5)} ${sr.tool}${sr.match ? ` [${sr.match}]` : ""}${sr.note ? ` — ${sr.note}` : ""}`;
+        const prefixLines =
+          idx === 0
+            ? ["", this.paint.fg("dim", cut(`Inherited shared rules (${this.snapshot.sharedRules.rules.length}):`, width))]
+            : [];
+        blocks.push({
+          lines: [...prefixLines, `${cursor} ${this.paint.fg(selected ? "text" : "dim", cut(body, width - 2))}`],
+          selected,
+        });
+      });
+    }
+
+    const canRemoveSelected = this.detailItemIdx < bot.botRules.length && bot.botRules.length > 0;
+    const hints = [
+      "tab switch",
+      "p default",
+      "a self-edit",
+      "+ add",
+      ...(canRemoveSelected ? ["x remove"] : []),
+      "o resume",
+      "e edit",
+      "d delete",
+      "esc back",
+    ];
+    return {
+      header: rulesHeader,
+      blocks,
+      footer: wrapKeyHints(hints, width).map((l) => this.paint.fg("dim", l)),
+    };
+  }
+
+  private buildShared(width: number): { header: string[]; blocks?: ScrollBlock[]; staticBody?: string[]; footer: string[] } {
+    const { sharedRules } = this.snapshot;
+    const titleRaw = "Shared rules (_shared/rules.json)";
+    const titleLine =
+      visibleWidth(titleRaw) <= width
+        ? `${this.paint.bold(this.paint.fg("text", "Shared rules"))} ${this.paint.fg("dim", "(_shared/rules.json)")}`
+        : this.paint.bold(this.paint.fg("text", "Shared rules"));
+
+    const header = [
+      titleLine,
+      this.paint.fg(
+        "muted",
+        cut(`Default: ${sharedRules.defaultEffect} · Self-edit: ${sharedRules.allowSelfRuleEdit ? "on" : "off"}`, width),
+      ),
+      this.paint.fg("borderMuted", "─".repeat(width)),
+    ];
+
+    if (sharedRules.rules.length === 0) {
+      return {
+        header,
+        staticBody: [this.paint.fg("muted", cut("No shared rules yet. Press + to add one.", width))],
+        footer: wrapKeyHints(["p default", "a self-edit", "+ add rule", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+      };
+    }
+
+    const blocks: ScrollBlock[] = sharedRules.rules.map((r, idx) => {
+      const selected = idx === this.sharedRuleIdx;
+      const cursor = selected ? this.paint.fg("accent", "▸") : " ";
+      const color: PaintColor = r.effect === "deny" ? "error" : r.effect === "ask" ? "warning" : "success";
+      const body = `${r.tool}${r.match ? ` [${r.match}]` : ""}${r.note ? ` — ${r.note}` : ""}`;
+      return {
+        lines: [`${cursor} ${this.paint.fg(color, r.effect.padEnd(5))} ${this.paint.fg("text", cut(body, Math.max(8, width - 9)))}`],
+        selected,
+      };
+    });
+
+    return {
+      header,
+      blocks,
+      footer: wrapKeyHints(["p default", "a self-edit", "+ add rule", "x remove", "esc back"], width).map((l) =>
+        this.paint.fg("dim", l),
+      ),
+    };
+  }
+
+  private buildConfirmDelete(width: number): { header: string[]; staticBody: string[]; footer: string[] } {
+    const bot = this.selectedBot();
+    if (!bot) return { header: [this.paint.fg("muted", "No bot selected.")], staticBody: [], footer: [] };
+    const targetName = `${bot.config.name} (${bot.config.id})`;
+    const targetLines =
+      visibleWidth(targetName) <= width
+        ? [`${this.paint.bold(this.paint.fg("text", bot.config.name))} ${this.paint.fg("dim", `(${bot.config.id})`)}`]
+        : [
+            this.paint.bold(this.paint.fg("text", cut(bot.config.name, width))),
+            this.paint.fg("text", cut(`id: ${bot.config.id}`, width)),
+          ];
+
+    if (bot.active && !bot.isCurrent) {
+      return {
+        header: [
+          this.paint.bold(this.paint.fg("error", cut("Cannot delete active bot", width))),
+          this.paint.fg("borderMuted", "─".repeat(width)),
+        ],
+        staticBody: [
+          ...targetLines,
+          "",
+          ...wrapPlain(`Currently open in PID ${bot.lockPid ?? "another session"}. Close that session first.`, width).map((l) =>
+            this.paint.fg("muted", l),
+          ),
+        ],
+        footer: [this.paint.fg("dim", cut("esc/n back", width))],
+      };
+    }
+
+    const liveWorkers = bot.workers.filter((w) => w.status === "working" || w.status === "waiting_input" || w.status === "idle").length;
+    const workerNote =
+      liveWorkers > 0
+        ? `Stops ${liveWorkers} active worker ${liveWorkers === 1 ? "session" : "sessions"} and permanently removes this bot's folder, session, memory, triggers, and worker sessions.`
+        : "Permanently removes this bot's folder, session, memory, triggers, and worker sessions.";
+
+    return {
+      header: [
+        this.paint.bold(this.paint.fg("error", cut("Confirm bot deletion", width))),
+        this.paint.fg("borderMuted", "─".repeat(width)),
+      ],
+      staticBody: [
+        ...targetLines,
+        "",
+        ...wrapPlain(workerNote, width).map((l) => this.paint.fg("muted", l)),
+        ...(bot.isCurrent
+          ? wrapPlain("This session is currently in this bot; Pi will switch to a fresh session first.", width).map((l) =>
+              this.paint.fg("warning", l),
+            )
+          : []),
+      ],
+      footer: [`${this.paint.bold(this.paint.fg("error", "y delete"))}  ${this.paint.fg("muted", "n/esc cancel")}`],
+    };
+  }
+}

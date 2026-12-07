@@ -278,6 +278,7 @@ Use these descriptions when guiding a partial sync. The user may select individu
 ### Extensions
 
 - `advisor-consult` — independent second-opinion advisor tool.
+- `bots` — self-contained autonomous local Pi bots under `~/.pi/agent/bots/<id>/`: one ongoing `session.jsonl` per bot opened via `/resume_bot [name|id]`, `/bots` management panel, local instructions and memory, flexible `allow`/`ask`/`deny` rules, in-process crons and zero-token deterministic shell or `.mjs` MCP triggers, two-way bot-to-bot messaging, and managed persisted Pi worker sessions (`bot_session`).
 - `btw` — `/btw` side conversations with separate child history and a shared project workspace; the aside persists under the parent session so its spend stays countable.
 - `cache-optimization` — prompt-cache diagnostics and TTL keepalive.
 - `context-breakdown` — `/context` command for context-window usage breakdown.

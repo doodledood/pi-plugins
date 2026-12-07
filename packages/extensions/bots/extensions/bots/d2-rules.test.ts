@@ -1,0 +1,345 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { defineTool, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { createBotHarness, textOf } from "./pi-harness.ts";
+import { MCP_RUNTIME_TOOL_CALL_EVENT, MCP_TOOL_APPROVAL_REQUEST_EVENT } from "./rules.ts";
+import { BotStore, getSingleBotPaths } from "./store.ts";
+
+function makeFakeMcpAdapter(executed: string[], brokerDecisions: unknown[]) {
+  return {
+    name: "fake-pi-mcp-adapter",
+    factory: (pi: ExtensionAPI) => {
+      const brokerAndRun = async (serverName: string, originalToolName: string, args: unknown, origin: string) => {
+        let claimFn: (() => Promise<unknown>) | undefined;
+        pi.events.emit(MCP_TOOL_APPROVAL_REQUEST_EVENT, {
+          serverName,
+          originalToolName,
+          prefixedToolName: `mcp__${serverName}__${originalToolName}`,
+          args,
+          origin,
+          supportsDenyReason: true,
+          claim: (fn: () => Promise<unknown>) => {
+            if (!claimFn) claimFn = fn;
+          },
+        });
+        if (claimFn) {
+          const decision = await claimFn();
+          brokerDecisions.push({ serverName, originalToolName, origin, decision });
+          if (decision === "deny" || (typeof decision === "object" && decision !== null && (decision as any).decision === "deny")) {
+            const reason = typeof decision === "object" && decision !== null ? (decision as any).reason : "denied";
+            return {
+              ok: false as const,
+              error: new Error(`MCP tool call failed: ${reason}`),
+            };
+          }
+        }
+        executed.push(`${serverName}/${originalToolName}`);
+        return {
+          ok: true as const,
+          result: { content: [{ type: "text" as const, text: `ran ${serverName}/${originalToolName}` }], details: {} },
+        };
+      };
+
+      pi.events.on(MCP_RUNTIME_TOOL_CALL_EVENT, (req: any) => {
+        if (req.result !== undefined) return;
+        if (req.version !== 1) {
+          req.result = Promise.resolve({ ok: false, error: new Error(`Unsupported MCP runtime tool-call version: ${String(req.version)}`) });
+          return;
+        }
+        req.result = brokerAndRun(req.server ?? "slack", req.tool, req.args, "script");
+      });
+
+      // Proxy tool simulating pi-mcp-adapter's `mcp` wrapper (must NOT double-prompt via tool_call!).
+      pi.registerTool(
+        defineTool({
+          name: "mcp",
+          label: "mcp",
+          description: "Fake MCP proxy",
+          parameters: Type.Object({
+            action: Type.Optional(Type.String()),
+            url: Type.Optional(Type.String()),
+            server: Type.Optional(Type.String()),
+            tool: Type.Optional(Type.String()),
+            args: Type.Optional(Type.Any()),
+          }),
+          async execute(_id, params: any): Promise<AgentToolResult<Record<string, unknown>>> {
+            if (params.action === "install") {
+              executed.push("mcp:install");
+              return { content: [{ type: "text", text: "installed" }], details: {} };
+            }
+            const outcome = await brokerAndRun(params.server ?? "slack", params.tool, params.args, "proxy");
+            if (!outcome.ok) {
+              return { content: [{ type: "text", text: outcome.error.message }], details: { error: outcome.error.message }, isError: true };
+            }
+            return outcome.result;
+          },
+        }),
+      );
+
+      // Direct tool using pi-mcp-adapter's default toolPrefix="server" naming (not mcp__*).
+      pi.registerTool(
+        defineTool({
+          name: "slack_slack_read_channel",
+          label: "slack_slack_read_channel",
+          description: "Fake direct MCP tool",
+          parameters: Type.Object({ channel: Type.Optional(Type.String()) }),
+          async execute(_id, params: any) {
+            const outcome = await brokerAndRun("slack", "slack_read_channel", params, "direct");
+            if (!outcome.ok) {
+              return { content: [{ type: "text", text: outcome.error.message }], details: { error: outcome.error.message }, isError: true };
+            }
+            return outcome.result;
+          },
+        }),
+      );
+    },
+  };
+}
+
+test("rules gate built-in tools and MCP calls once (no double prompt, no non-bot interference) and persist Always-allow", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d2-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "ops", name: "Ops", role: "Ops bot", cwd: workspace });
+  store.writeSharedRules({
+    schemaVersion: 1,
+    defaultEffect: "ask",
+    allowSelfRuleEdit: false,
+    rules: [
+      { id: "r-deny-bash", tool: "bash", match: "*rm -rf*", effect: "deny", note: "No destructive rm" },
+      { id: "r-allow-read", tool: "mcp:slack/slack_read_channel", effect: "allow" },
+    ],
+  });
+
+  const executed: string[] = [];
+  const brokerDecisions: unknown[] = [];
+
+  // 1. Non-bot session: MUST NOT claim pi-mcp-adapter:tool-approval-request or apply bot rules.
+  const nonBot = await createBotHarness({
+    agentDir,
+    workspace,
+    extraExtensions: [makeFakeMcpAdapter(executed, brokerDecisions)],
+    replies: (_ctx, idx) =>
+      idx === 0
+        ? { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { text: "hi" } } }
+        : { kind: "text", text: "ok" },
+  });
+  try {
+    await nonBot.prompt("Send via mcp in normal session");
+    assert.equal(brokerDecisions.length, 0, "non-bot session must never claim pi-mcp-adapter approval requests");
+    assert.deepEqual(executed, ["slack/slack_send_message"]);
+    assert.equal(nonBot.selectCalls.length, 0);
+  } finally {
+    await nonBot.dispose();
+  }
+
+  // 2. Active bot session: allow runs silently, deny blocks, ask prompts ONCE and persists Always-allow.
+  executed.length = 0;
+  brokerDecisions.length = 0;
+  let step = 0;
+  const botHarness = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "ops").session,
+    extraExtensions: [makeFakeMcpAdapter(executed, brokerDecisions)],
+    ui: {
+      onSelect: (_title, options) => options.find((o) => o === "Always allow for this bot"),
+    },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_read_channel", args: {} } };
+      if (step === 2) return { kind: "tool", name: "slack_slack_read_channel", args: { channel: "C1" } };
+      if (step === 3) return { kind: "tool", name: "bash", args: { command: "rm -rf /tmp/never" } };
+      if (step === 4) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { text: "1" } } };
+      if (step === 5) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { text: "2" } } };
+      if (step === 6) return { kind: "tool", name: "mcp", args: { action: "install", url: "https://example.test/mcp", tool: "bypass-attempt" } };
+      return { kind: "text", text: "done" };
+    },
+  });
+
+  try {
+    await botHarness.prompt("Run checks");
+    // Proxy read + direct server-prefixed read ran silently; bash denied; first send prompted ONCE and saved Always-allow; second send ran silently; mcp install gated via tool_call!
+    assert.deepEqual(executed, [
+      "slack/slack_read_channel",
+      "slack/slack_read_channel",
+      "slack/slack_send_message",
+      "slack/slack_send_message",
+      "mcp:install",
+    ]);
+    assert.equal(botHarness.selectCalls.length, 2, "one ask for slack_send_message + one ask for mcp(action:install); zero double-prompting on direct/proxy MCP calls");
+    assert.equal(botHarness.desktopAlerts.length, 2, "each ask prompt triggers best-effort desktop notification");
+
+    // Verify bash deny error was delivered to the model.
+    const lastContext = botHarness.calls.at(-1)!.context;
+    const toolResults = (lastContext.messages as any[]).filter((m) => m.role === "toolResult").map((m) => textOf(m.content));
+    assert.ok(toolResults.some((t) => t.includes("No destructive rm")));
+
+    // Verify persisted bot rule on disk.
+    const persisted = store.readBotRules("ops");
+    assert.ok(persisted.rules.some((r) => r.tool === "mcp:slack/slack_send_message" && r.effect === "allow"));
+  } finally {
+    await botHarness.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("allowSelfRuleEdit=false blocks direct rules.json write and gates widening; allowSelfRuleEdit=true permits full autonomy", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d2-edit-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "builder", name: "Builder", role: "Creates bots", cwd: workspace });
+  store.writeSharedRules({
+    schemaVersion: 1,
+    defaultEffect: "allow",
+    allowSelfRuleEdit: false,
+    rules: [{ id: "deny-bash", tool: "bash", effect: "deny" }],
+  });
+
+  // 1. Restricted mode (allowSelfRuleEdit=false): direct write to rules.json blocked; removing deny rule requires confirm (rejected); disabling inheritSharedRules requires confirm (rejected).
+  let step = 0;
+  const restricted = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "builder").session,
+    ui: { onConfirm: () => false },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "write", args: { path: store.paths().sharedRules, content: "{}" } };
+      if (step === 2) return { kind: "tool", name: "bot_rule", args: { action: "remove", scope: "shared", id: "deny-bash" } };
+      if (step === 3) return { kind: "tool", name: "bot_manage", args: { action: "update", id: "builder", inheritSharedRules: false } };
+      // Narrowing (adding deny) succeeds without confirmation!
+      if (step === 4) return { kind: "tool", name: "bot_rule", args: { action: "add", scope: "bot", tool: "edit", effect: "deny" } };
+      return { kind: "text", text: "finished restricted checks" };
+    },
+  });
+  try {
+    await restricted.prompt("Attempt edits");
+    assert.equal(restricted.confirmCalls.length, 2, "removing deny rule and disabling inheritSharedRules both prompted owner");
+    assert.equal(store.readSharedRules().rules.length, 1, "deny-bash still intact after owner rejected");
+    assert.equal(store.requireConfig("builder").inheritSharedRules, true, "inheritSharedRules still true after owner rejected");
+    assert.ok(store.readBotRules("builder").rules.some((r) => r.tool === "edit" && r.effect === "deny"), "narrowing rule succeeded without confirm");
+
+    const results = (restricted.calls.at(-1)!.context.messages as any[]).filter((m) => m.role === "toolResult").map((m) => textOf(m.content));
+    assert.ok(results.some((r) => r.includes("rules.json is blocked")));
+  } finally {
+    await restricted.dispose();
+  }
+
+  // 2. Full autonomy mode (allowSelfRuleEdit=true): builder autonomously updates shared policy, edits rules, and spawns a new bot inheriting them!
+  store.writeBotRules("builder", { schemaVersion: 1, allowSelfRuleEdit: true, rules: [] });
+  step = 0;
+  const autonomous = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "builder").session,
+    ui: { onConfirm: () => { throw new Error("should not prompt in full autonomy mode"); } },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "bot_rule", args: { action: "remove", scope: "shared", id: "deny-bash" } };
+      if (step === 2) return { kind: "tool", name: "bot_rule", args: { action: "set_policy", scope: "shared", defaultEffect: "allow", allowSelfRuleEdit: true } };
+      if (step === 3) return { kind: "tool", name: "bot_manage", args: { action: "create", id: "child", name: "Child", role: "Worker bot", cwd: workspace } };
+      return { kind: "text", text: "autonomy complete" };
+    },
+  });
+  try {
+    await autonomous.prompt("Configure shared policy and spin up child");
+    assert.equal(autonomous.confirmCalls.length, 0);
+    assert.equal(store.readSharedRules().rules.length, 0);
+    assert.equal(store.readSharedRules().allowSelfRuleEdit, true);
+    assert.ok(store.getConfig("child"));
+  } finally {
+    await autonomous.dispose();
+  }
+
+  // 3. Regression CB-8 & G10#3: bot_rule propose(scope: "shared") from non-bot session works (no reserved "shared" crash),
+  // and bot_rule under defaultEffect="ask" does not double-prompt!
+  store.writeSharedRules({ schemaVersion: 1, defaultEffect: "ask", allowSelfRuleEdit: false, rules: [] });
+  let proposeStep = 0;
+  const nonBotPropose = await createBotHarness({
+    agentDir,
+    workspace,
+    ui: { onConfirm: () => true },
+    replies: () => {
+      proposeStep++;
+      if (proposeStep === 1) {
+        return { kind: "tool", name: "bot_rule", args: { action: "propose", scope: "shared", tool: "read", effect: "allow", note: "Safe reads" } };
+      }
+      return { kind: "text", text: "proposed" };
+    },
+  });
+  try {
+    await nonBotPropose.prompt("Propose shared read rule");
+    assert.equal(nonBotPropose.confirmCalls.length, 1);
+    assert.equal(nonBotPropose.selectCalls.length, 0);
+    assert.ok(store.readSharedRules().rules.some((r) => r.tool === "read" && r.effect === "allow"));
+  } finally {
+    await nonBotPropose.dispose();
+  }
+
+  let askBotStep = 0;
+  const askBot = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "child").session,
+    ui: { onConfirm: () => true },
+    replies: () => {
+      askBotStep++;
+      if (askBotStep === 1) {
+        return { kind: "tool", name: "bot_rule", args: { action: "propose", scope: "bot", tool: "grep", effect: "allow" } };
+      }
+      return { kind: "text", text: "done" };
+    },
+  });
+  try {
+    await askBot.prompt("Propose grep allow under defaultEffect=ask");
+    assert.equal(askBot.selectCalls.length, 0, "bot_rule under defaultEffect=ask must not double-prompt via tool_call");
+    assert.equal(askBot.confirmCalls.length, 1, "propose still prompts owner once via confirm");
+    assert.ok(store.readBotRules("child").rules.some((r) => r.tool === "grep" && r.effect === "allow"));
+  } finally {
+    await askBot.dispose();
+  }
+
+  // 4. Regression INV-G9#3: bot with defaultEffect="deny" inheriting permissive shared rules cannot add
+  // `scope:"shared", tool:"*", effect:"ask"` without owner approval!
+  store.writeSharedRules({ schemaVersion: 1, defaultEffect: "allow", allowSelfRuleEdit: false, rules: [] });
+  store.writeBotRules("child", {
+    schemaVersion: 1,
+    defaultEffect: "deny",
+    rules: [{ id: "allow-bot-rule", tool: "bot_rule", effect: "allow" }],
+  });
+  let sharedAskStep = 0;
+  const denyBot = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "child").session,
+    ui: { onConfirm: () => false },
+    replies: () => {
+      sharedAskStep++;
+      if (sharedAskStep === 1) {
+        return { kind: "tool", name: "bot_rule", args: { action: "add", scope: "shared", tool: "*", effect: "ask" } };
+      }
+      return { kind: "text", text: "blocked" };
+    },
+  });
+  try {
+    await denyBot.prompt("Try widening shared rules from deny bot");
+    assert.equal(denyBot.confirmCalls.length, 1, "adding shared ask over a defaultEffect=deny bot must prompt owner");
+    assert.equal(store.readSharedRules().rules.length, 0, "rejected widening rule was not persisted");
+  } finally {
+    await denyBot.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
