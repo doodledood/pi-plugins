@@ -64,8 +64,8 @@ In an active bot session, Pi's status bar shows a quiet badge (`bot:<name>`, plu
 Every setup and lifecycle action available in `/bots` is also exposed to bots through five schema-enforcing tools — so an autonomous `builder` bot can spin up, configure, wire triggers for, message, and delete specialist bots on its own:
 
 - **`bot_manage`** (`list | get | create | update | delete`) — validates schemas and IDs, initializes `bot.json`, `INSTRUCTIONS.md`, `MEMORY.md`, and a valid Pi v3 `session.jsonl` with the configured `cwd`, and refuses to delete a bot locked by another live Pi session.
-- **`bot_trigger`** (`list | add | update | remove | run_now`) — manages 5-field `cron`, `interval`, `once`, deterministic shell `command` (`exit` / `changed` SHA-256), and `.mjs` `script` triggers (with `ctx.mcp.call`, `ctx.sendToBot`, `ctx.listBots`, native ESM live hot-reload, and optional `fleetLease: true` single-runner failover across open bots); reloads live timers immediately (including across sessions when `bot.json` changes on disk).
-- **`bot_rule`** (`list | add | remove | propose | set_policy`) — manages `allow` / `ask` / `deny` rules plus `defaultEffect` and `allowSelfRuleEdit` on both per-bot and `_shared` scopes.
+- **`bot_trigger`** (`list | add | update | remove | run_now`) — manages 5-field `cron`, `interval`, `once`, deterministic shell `command` (`exit` / `changed` SHA-256), and `.mjs` `script` triggers (with `ctx.mcp.call`, `ctx.sendToBot`, `ctx.listBots`, `ctx.botsRoot`, `ctx.manual`/`ctx.force`, native ESM live hot-reload, and optional `fleetLease: true` single-runner failover across open bots); reloads live timers immediately (including across sessions when `bot.json` changes on disk).
+- **`bot_rule`** (`list | add | remove | propose | set_policy`) — manages `allow` / `ask` / `deny` rules (including optional ISO-8601 UTC `expiresAt` temporary rules) plus `defaultEffect` and `allowSelfRuleEdit` on both per-bot and `_shared` scopes.
 - **`bot_message`** (`{ to, message, replyTo? }`) — sends atomic messages to any peer bot's `inbox/` (delivered live if open, or queued in chronological order until opened). No artificial hop limit or cooldown; loop etiquette lives in editable `_shared/INSTRUCTIONS.md`.
 - **`bot_session`** (`start | send | respond | list | read | abort | stop | resume`) — spawns and orchestrates real persisted `pi --mode rpc --session` worker sessions stored as sidecar sessions under `<bot>/session/workers/<workerId>.jsonl` (so session-tree cost accounting such as `simple-statusline` counts worker spend automatically). Streams `done`, `needs_input` (including `ask_user_question` dialogs), `problem`, `paused`, and `quiet` events back to the bot; cleanly shuts down child processes on parent exit while preserving `.jsonl` files on disk for later `resume`.
 
@@ -108,6 +108,7 @@ Rules live solely in `_shared/rules.json` and optional per-bot `<id>/rules.json`
 - **Fresh-install defaults:** `defaultEffect: "allow"` and `allowSelfRuleEdit: false`. Bots run autonomously out of the box without constant nagging, while any `ask` or `deny` rule you add holds against silent self-widening (widening rules or disabling `inheritSharedRules` prompts you inline, and direct `write`/`edit` to `rules.json` is blocked).
 - **Full autonomy:** Set `allowSelfRuleEdit: true` on `_shared/rules.json` or a trusted bot (such as a `builder` bot) via `/bots` or `bot_rule` so it can edit rules and policies without prompting.
 - **Strict mode:** Set `defaultEffect: "ask"` or `"deny"` on a bot and add scoped `allow` rules (for example `mcp:slack/slack_read_*` or `bash` with `match: "git status*"`).
+- **Temporary auto-expiring rules (`expiresAt`):** Any rule in `bot_rule` (`add` or `propose`) or `rules.json` may carry an optional ISO-8601 UTC `expiresAt` timestamp (for example a 24-hour scoped opt-in). Once `expiresAt` passes, the rule immediately stops matching, is hidden from `bot_rule list` and `/bots`, and is pruned automatically on the next rule write. Active expiring rules show `[exp YYYY-MM-DD HH:MMZ]` in `/bots`.
 - **Trigger MCP calls (`origin: "script"`):** Background `.mjs` trigger calls to `ctx.mcp.call(...)` respect the exact same rule engine: `allow` runs silently, `deny` fails with the rule reason, and `ask` fails closed with an actionable error naming the rule to allow (never blocking a background timer on an interactive modal).
 
 ## Optional integrations
@@ -170,7 +171,7 @@ Register it with `bot_trigger`:
 }
 ```
 
-Edits to `watch-channel.mjs` take effect automatically on the next tick (cache-busted by `mtimeMs`).
+Edits to `watch-channel.mjs` (or sibling `.mjs` files in the same directory) take effect automatically on the next tick via a `?t=<token>` cache-buster. Because Node's ESM loader caches bare static `import ... from "./helper.mjs"` paths for the lifetime of the process, multi-file triggers that want live hot-reload across helper edits should import sibling `.mjs` helpers dynamically while propagating `?t=` from `import.meta.url` (for example `const bust = new URL(import.meta.url).searchParams.get("t"); const helper = await import(\`./helper.mjs\${bust ? \`?t=\${bust}\` : ""}\`);`), or run `/reload`. Manual `run_now` executions pass `ctx.manual = true` and `ctx.force = true` so scripts with internal poll cooldowns can bypass them on demand.
 
 ## Verify
 

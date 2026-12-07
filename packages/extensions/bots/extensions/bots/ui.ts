@@ -108,6 +108,57 @@ export function formatWorkerStatusHuman(status: WorkerRecord["status"]): string 
   }
 }
 
+export function formatRuleExpiry(expiresAt?: string): string {
+  if (!expiresAt) return "";
+  const ms = Date.parse(expiresAt);
+  if (!Number.isFinite(ms)) return "";
+  const iso = new Date(ms).toISOString();
+  return `exp ${iso.slice(0, 10)} ${iso.slice(11, 16)}Z`;
+}
+
+function formatRuleBlockLines(
+  rule: PolicyRule,
+  width: number,
+  paint: Paint,
+  options: { selected: boolean; inherited: boolean },
+): string[] {
+  const cursor = options.selected ? paint.fg("accent", "▸") : " ";
+  const expText = formatRuleExpiry(rule.expiresAt);
+  const core = `${rule.tool}${rule.match ? ` [${rule.match}]` : ""}`;
+  const noteSuffix = rule.note ? ` — ${rule.note}` : "";
+
+  if (options.inherited) {
+    const lineBudget = Math.max(8, width - 2);
+    const prefix = `${rule.effect.padEnd(5)} `;
+    const textColor: PaintColor = options.selected ? "text" : "dim";
+    if (!expText) {
+      return [`${cursor} ${paint.fg(textColor, cut(`${prefix}${core}${noteSuffix}`, lineBudget))}`];
+    }
+    const inlineHead = `${prefix}${core} [${expText}]`;
+    if (visibleWidth(inlineHead) <= lineBudget) {
+      return [`${cursor} ${paint.fg(textColor, cut(`${inlineHead}${noteSuffix}`, lineBudget))}`];
+    }
+    return [
+      `${cursor} ${paint.fg(textColor, cut(`${prefix}${core}${noteSuffix}`, lineBudget))}`,
+      `  ${paint.fg("dim", cut(`[${expText}]`, lineBudget))}`,
+    ];
+  }
+
+  const color: PaintColor = rule.effect === "deny" ? "error" : rule.effect === "ask" ? "warning" : "success";
+  const bodyBudget = Math.max(8, width - 9);
+  if (!expText) {
+    return [`${cursor} ${paint.fg(color, rule.effect.padEnd(5))} ${paint.fg("text", cut(`${core}${noteSuffix}`, bodyBudget))}`];
+  }
+  const inlineHead = `${core} [${expText}]`;
+  if (visibleWidth(inlineHead) <= bodyBudget) {
+    return [`${cursor} ${paint.fg(color, rule.effect.padEnd(5))} ${paint.fg("text", cut(`${inlineHead}${noteSuffix}`, bodyBudget))}`];
+  }
+  return [
+    `${cursor} ${paint.fg(color, rule.effect.padEnd(5))} ${paint.fg("text", cut(`${core}${noteSuffix}`, bodyBudget))}`,
+    `        ${paint.fg("dim", cut(`[${expText}]`, bodyBudget))}`,
+  ];
+}
+
 export interface PanelBotItem {
   config: BotConfig;
   active: boolean;
@@ -748,7 +799,7 @@ export class BotsPanel implements Component {
                 : t.cron ?? formatIntervalHuman(t.intervalMs!);
         const badgeColor: PaintColor = st?.pausedForErrors ? "error" : t.enabled ? "success" : "muted";
         const badgeText = st?.pausedForErrors ? `paused (${st.errorStreak}!)` : t.enabled ? "on" : "off";
-        const metaPart = `${t.kind} · ${sched}`;
+        const metaPart = `${t.kind} · ${sched}${t.fleetLease ? " · fleet" : ""}`;
         const rightWidth = visibleWidth(badgeText) + 1;
         const leftBudget = Math.max(10, width - rightWidth - 2);
         const leftRaw = `${t.id}  ${metaPart}`;
@@ -834,11 +885,8 @@ export class BotsPanel implements Component {
     } else {
       bot.botRules.forEach((r, idx) => {
         const selected = idx === this.detailItemIdx;
-        const cursor = selected ? this.paint.fg("accent", "▸") : " ";
-        const color: PaintColor = r.effect === "deny" ? "error" : r.effect === "ask" ? "warning" : "success";
-        const body = `${r.tool}${r.match ? ` [${r.match}]` : ""}${r.note ? ` — ${r.note}` : ""}`;
         blocks.push({
-          lines: [`${cursor} ${this.paint.fg(color, r.effect.padEnd(5))} ${this.paint.fg("text", cut(body, Math.max(8, width - 9)))}`],
+          lines: formatRuleBlockLines(r, width, this.paint, { selected, inherited: false }),
           selected,
         });
       });
@@ -848,14 +896,12 @@ export class BotsPanel implements Component {
       this.snapshot.sharedRules.rules.forEach((sr, idx) => {
         const absoluteIdx = bot.botRules.length + idx;
         const selected = absoluteIdx === this.detailItemIdx;
-        const cursor = selected ? this.paint.fg("accent", "▸") : " ";
-        const body = `${sr.effect.padEnd(5)} ${sr.tool}${sr.match ? ` [${sr.match}]` : ""}${sr.note ? ` — ${sr.note}` : ""}`;
         const prefixLines =
           idx === 0
             ? ["", this.paint.fg("dim", cut(`Inherited shared rules (${this.snapshot.sharedRules.rules.length}):`, width))]
             : [];
         blocks.push({
-          lines: [...prefixLines, `${cursor} ${this.paint.fg(selected ? "text" : "dim", cut(body, width - 2))}`],
+          lines: [...prefixLines, ...formatRuleBlockLines(sr, width, this.paint, { selected, inherited: true })],
           selected,
         });
       });
@@ -907,11 +953,8 @@ export class BotsPanel implements Component {
 
     const blocks: ScrollBlock[] = sharedRules.rules.map((r, idx) => {
       const selected = idx === this.sharedRuleIdx;
-      const cursor = selected ? this.paint.fg("accent", "▸") : " ";
-      const color: PaintColor = r.effect === "deny" ? "error" : r.effect === "ask" ? "warning" : "success";
-      const body = `${r.tool}${r.match ? ` [${r.match}]` : ""}${r.note ? ` — ${r.note}` : ""}`;
       return {
-        lines: [`${cursor} ${this.paint.fg(color, r.effect.padEnd(5))} ${this.paint.fg("text", cut(body, Math.max(8, width - 9)))}`],
+        lines: formatRuleBlockLines(r, width, this.paint, { selected, inherited: false }),
         selected,
       };
     });

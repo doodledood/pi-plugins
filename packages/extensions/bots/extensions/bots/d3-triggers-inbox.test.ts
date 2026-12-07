@@ -583,3 +583,106 @@ test("esm-import.mjs hot-reloads .mjs trigger scripts even when invoked from ins
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test(".mjs trigger receives ctx.botsRoot/manual/force on tick vs run_now and hot-reloads when only a sibling .mjs helper changes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-sibling-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  const sharedScripts = join(root, "shared-scripts");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(sharedScripts, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "runner", name: "Runner", role: "Runs modular triggers", cwd: workspace });
+
+  const corePath = join(sharedScripts, "core.mjs");
+  const midPath = join(sharedScripts, "mid.mjs");
+  const entryPath = join(sharedScripts, "entry.mjs");
+
+  writeFileSync(corePath, `export const version = 1;\n`, "utf8");
+  writeFileSync(
+    midPath,
+    `const bust = new URL(import.meta.url).searchParams.get("t") || "";
+const { version } = await import(\`./core.mjs\${bust ? \`?t=\${bust}\` : ""}\`);
+export const readVersion = () => version;\n`,
+    "utf8",
+  );
+  writeFileSync(
+    entryPath,
+    `const bust = new URL(import.meta.url).searchParams.get("t") || "";
+const { readVersion } = await import(\`./mid.mjs\${bust ? \`?t=\${bust}\` : ""}\`);
+export async function run(ctx) {
+  ctx.emit(JSON.stringify({
+    version: readVersion(),
+    manual: ctx.manual,
+    force: ctx.force,
+    botsRoot: ctx.botsRoot,
+  }));
+}\n`,
+    "utf8",
+  );
+
+  const cfg = store.requireConfig("runner");
+  cfg.triggers.push({
+    id: "modular",
+    kind: "script",
+    enabled: true,
+    intervalMs: 1_000,
+    scriptPath: entryPath,
+  });
+  store.saveBotConfig(cfg);
+
+  let clock = 2_000_000_000_000;
+  let scheduler: TriggerScheduler | undefined;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "runner").session,
+    overrides: {
+      now: () => clock,
+      triggerTickMs: 60_000,
+      onScheduler: (s) => {
+        scheduler = s;
+      },
+    },
+  });
+
+  try {
+    assert.ok(scheduler);
+
+    // 1. Scheduled tick -> manual=false, force=false, version=1, botsRoot matches store.paths().root
+    clock += 1_500;
+    await scheduler!.tick();
+    await waitUntil(() => h.calls.length === 1);
+    const tickText = textOf((h.calls[0]!.context.messages as any[]).at(-1)?.content);
+    const tickPayload = JSON.parse(tickText.slice(tickText.indexOf("{")));
+    assert.deepEqual(tickPayload, {
+      version: 1,
+      manual: false,
+      force: false,
+      botsRoot: store.paths().root,
+    });
+
+    // 2. Manual runNow -> manual=true, force=true
+    await scheduler!.runNow("modular");
+    await waitUntil(() => h.calls.length === 2);
+    const manualText = textOf((h.calls[1]!.context.messages as any[]).at(-1)?.content);
+    const manualPayload = JSON.parse(manualText.slice(manualText.indexOf("{")));
+    assert.equal(manualPayload.manual, true);
+    assert.equal(manualPayload.force, true);
+    assert.equal(manualPayload.version, 1);
+
+    // 3. Edit ONLY core.mjs (entry.mjs and mid.mjs untouched!) -> next run reloads the entire transitive chain!
+    await new Promise((r) => setTimeout(r, 25));
+    writeFileSync(corePath, `export const version = 2;\n`, "utf8");
+    await scheduler!.runNow("modular");
+    await waitUntil(() => h.calls.length === 3);
+    const reloadedText = textOf((h.calls[2]!.context.messages as any[]).at(-1)?.content);
+    const reloadedPayload = JSON.parse(reloadedText.slice(reloadedText.indexOf("{")));
+    assert.equal(reloadedPayload.version, 2, "editing only transitive sibling helper core.mjs must hot-reload entry -> mid -> core");
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

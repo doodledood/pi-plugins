@@ -283,15 +283,16 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
         const requireOwnerApprovalForWidening = Boolean(callerPolicy && !callerPolicy.allowSelfRuleEdit);
 
         const targetPolicySnapshots = () => {
+          const nowMs = now();
           if (scope !== "shared") {
-            return [policyTargetSnapshot(loadEffectivePolicy(store, targetBotId!))];
+            return [policyTargetSnapshot(loadEffectivePolicy(store, targetBotId!), nowMs)];
           }
-          const snaps = [sharedPolicySnapshot(store.readSharedRules())];
-          if (callerPolicy) snaps.push(policyTargetSnapshot(callerPolicy));
+          const snaps = [sharedPolicySnapshot(store.readSharedRules(), nowMs)];
+          if (callerPolicy) snaps.push(policyTargetSnapshot(callerPolicy, nowMs));
           for (const b of store.listConfigs()) {
             if (!b.inheritSharedRules) continue;
             try {
-              snaps.push(policyTargetSnapshot(loadEffectivePolicy(store, b.id)));
+              snaps.push(policyTargetSnapshot(loadEffectivePolicy(store, b.id), nowMs));
             } catch {
               // Ignore corrupt sibling bot rules during widening check.
             }
@@ -304,7 +305,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
         ): boolean => targetPolicySnapshots().some((snap) => isRuleMutationWidening(snap, mutation));
 
         if (params.action === "list") {
-          const nowMs = Date.now();
+          const nowMs = now();
           if (scope === "shared") {
             const raw = store.readSharedRules();
             const shared = { ...raw, rules: raw.rules.filter((r) => !isRuleExpired(r, nowMs)) };
@@ -497,7 +498,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
       scriptPath: Type.Optional(
         Type.String({
           description:
-            'Path to .mjs module for kind="script" (relative to bot triggers/ or absolute; requires cron or intervalMs). Must export default or named "run" async (ctx) => void with ctx = { bot, trigger, state, saveState, mcp: { call(tool, args?, server?) }, emit(text), sendToBot(to, text, opts?), listBots(), signal }; call emit() to wake this bot or sendToBot() to route directly to another bot. Script MCP calls fail closed on "ask" rules (require an "allow" rule).',
+            'Path to .mjs module for kind="script" (relative to bot triggers/ or absolute; requires cron or intervalMs). Must export default or named "run" async (ctx) => void with ctx = { bot, trigger, botsRoot, manual, force, state, saveState, mcp: { call(tool, args?, server?) }, emit(text), sendToBot(to, text, opts?), listBots(), signal }; call emit() to wake this bot or sendToBot() to route directly to another bot. Script MCP calls fail closed on "ask" rules (require an "allow" rule).',
         }),
       ),
       timeoutMs: Type.Optional(Type.Number({ description: "Execution timeout in ms (>= 100)." })),

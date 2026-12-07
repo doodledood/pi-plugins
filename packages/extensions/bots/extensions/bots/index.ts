@@ -543,7 +543,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
       }
     }
 
-    const decision = evaluatePolicy(policy, [toolName], args);
+    const decision = evaluatePolicy(policy, [toolName], args, now());
     if (decision.effect === "allow") return;
     if (decision.effect === "deny") {
       return { block: true, reason: formatRuleReason(toolName, decision) };
@@ -600,7 +600,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
 
       const canonical = formatMcpToolName(req.serverName, req.originalToolName);
       const candidates = mcpToolCandidates(req.serverName, req.originalToolName, req.prefixedToolName);
-      const decision = evaluatePolicy(policy, candidates, req.args);
+      const decision = evaluatePolicy(policy, candidates, req.args, now());
 
       if (decision.effect === "allow") return "allow_once";
       if (decision.effect === "deny") return denyWith(formatRuleReason(canonical, decision));

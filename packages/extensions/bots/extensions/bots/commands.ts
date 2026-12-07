@@ -9,6 +9,7 @@ import { loadEffectivePolicy } from "./rules.ts";
 import {
   defaultSharedRules,
   initPiSessionFile,
+  isRuleExpired,
   parsePolicyRule,
   syncSessionHeaderCwd,
   type BotStore,
@@ -41,11 +42,13 @@ export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot
   const { store, locks, now } = handle;
   const activeBotId = handle.getActiveBotId();
   const workerSupervisor = handle.getWorkerSupervisor();
+  const nowMs = now();
   const notices: string[] = [];
 
   let sharedRules = defaultSharedRules();
   try {
-    sharedRules = store.readSharedRules();
+    const rawShared = store.readSharedRules();
+    sharedRules = { ...rawShared, rules: rawShared.rules.filter((r) => !isRuleExpired(r, nowMs)) };
   } catch (error) {
     notices.push(error instanceof Error ? error.message : String(error));
   }
@@ -70,7 +73,7 @@ export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot
 
     try {
       const policy = loadEffectivePolicy(store, s.config.id);
-      botRules = policy.botRules.rules;
+      botRules = policy.botRules.rules.filter((r) => !isRuleExpired(r, nowMs));
       effectiveDefaultEffect = policy.defaultEffect;
       effectiveAllowSelfRuleEdit = policy.allowSelfRuleEdit;
       botDefaultEffectOverride = policy.botRules.defaultEffect;
