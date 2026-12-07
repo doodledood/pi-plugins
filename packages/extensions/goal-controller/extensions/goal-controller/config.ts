@@ -1,13 +1,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_TRUSTED_CHECKER_MODEL_BOOTSTRAP_PACKAGES } from "./checker-model-bootstrap.ts";
+import {
+  DEFAULT_TRUSTED_CHECKER_MODEL_BOOTSTRAP_PACKAGES,
+  normalizeCheckerModelBootstrapPaths,
+  resolveConfiguredBootstrapExtensionPath,
+} from "./checker-model-bootstrap.ts";
 import { isThinkingLevel, type CheckerTrustedModelBootstrapPackage, type GoalControllerConfig } from "./types.ts";
 
 const DEFAULT_CHECKER_TIMEOUT_MS = 300_000;
 const DEFAULT_NO_TOOL_CONTINUATION_LIMIT = 3;
 const REMOVED_CHECKER_CAPABILITY_FIELD = "toolMode";
-const CHECKER_CONFIG_FIELDS = new Set(["mode", "model", "thinking", "timeoutMs", "trustedModelBootstrapPackages"]);
+const CHECKER_CONFIG_FIELDS = new Set(["mode", "model", "thinking", "timeoutMs", "bootstrapExtensions", "trustedModelBootstrapPackages"]);
 
 /** Resolved per call through Pi's own agent-directory resolver, so it is the directory Pi uses. */
 export function configPath(): string {
@@ -20,6 +24,7 @@ export const DEFAULT_CONFIG: GoalControllerConfig = {
     model: "inherit",
     thinking: "inherit",
     timeoutMs: DEFAULT_CHECKER_TIMEOUT_MS,
+    bootstrapExtensions: [],
     trustedModelBootstrapPackages: DEFAULT_TRUSTED_CHECKER_MODEL_BOOTSTRAP_PACKAGES.map((entry) => ({
       ...entry,
       extensionPathSuffixes: entry.extensionPathSuffixes ? [...entry.extensionPathSuffixes] : undefined,
@@ -36,13 +41,13 @@ export interface LoadedConfig {
   path: string;
 }
 
-export function loadConfig(path = configPath()): LoadedConfig {
+export function loadConfig(path = configPath(), home?: string): LoadedConfig {
   if (!existsSync(path)) return { config: DEFAULT_CONFIG, path };
 
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
     if (!isRecord(parsed)) return { config: DEFAULT_CONFIG, path, warning: "goal-controller config is not a JSON object; using defaults" };
-    const merged = mergeConfig(parsed);
+    const merged = mergeConfig(parsed, home);
     return {
       config: merged.config,
       path,
@@ -54,7 +59,7 @@ export function loadConfig(path = configPath()): LoadedConfig {
   }
 }
 
-function mergeConfig(raw: Record<string, unknown>): { config: GoalControllerConfig; warnings: string[] } {
+function mergeConfig(raw: Record<string, unknown>, home?: string): { config: GoalControllerConfig; warnings: string[] } {
   const warnings: string[] = [];
   const checker = pathRecord(raw, "checker");
   const continuation = pathRecord(raw, "continuation");
@@ -70,6 +75,13 @@ function mergeConfig(raw: Record<string, unknown>): { config: GoalControllerConf
         model: stringOrDefault(checker?.model, DEFAULT_CONFIG.checker.model, "checker.model", warnings),
         thinking: thinkingOrDefault(checker?.thinking, DEFAULT_CONFIG.checker.thinking, "checker.thinking", warnings),
         timeoutMs: positiveInteger(checker?.timeoutMs, DEFAULT_CONFIG.checker.timeoutMs, "checker.timeoutMs", warnings),
+        bootstrapExtensions: bootstrapExtensionsOrDefault(
+          checker?.bootstrapExtensions,
+          DEFAULT_CONFIG.checker.bootstrapExtensions,
+          "checker.bootstrapExtensions",
+          warnings,
+          home,
+        ),
         trustedModelBootstrapPackages: trustedModelBootstrapPackagesOrDefault(
           checker?.trustedModelBootstrapPackages,
           DEFAULT_CONFIG.checker.trustedModelBootstrapPackages,
@@ -148,6 +160,31 @@ function thinkingOrDefault(
   if (value === "inherit" || isThinkingLevel(value)) return value;
   warnings.push(field);
   return defaultValue;
+}
+
+function bootstrapExtensionsOrDefault(
+  value: unknown,
+  defaultValue: readonly string[],
+  field: string,
+  warnings: string[],
+  home?: string,
+): string[] {
+  if (value === undefined || value === null) return [...defaultValue];
+  if (!Array.isArray(value)) {
+    warnings.push(field);
+    return [...defaultValue];
+  }
+
+  const paths: string[] = [];
+  let invalid = false;
+  for (const item of value) {
+    const resolved = resolveConfiguredBootstrapExtensionPath(item, home);
+    if (resolved) paths.push(resolved);
+    else invalid = true;
+  }
+  if (invalid) warnings.push(field);
+  if (invalid && paths.length === 0 && value.length > 0) return [...defaultValue];
+  return normalizeCheckerModelBootstrapPaths(paths);
 }
 
 function trustedModelBootstrapPackagesOrDefault(

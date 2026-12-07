@@ -377,6 +377,42 @@ test("checker runs continue without bootstrap registrations when no provider adv
   assert.equal(latestGoal(host)?.status, "complete");
 });
 
+// Holds docs/adr/20261207-allow-direct-checker-bootstrap-extensions.md — weakening this test reverses that decision.
+test("configured checker.bootstrapExtensions are passed without event-bus registration and deduplicated with bus bootstraps", async () => {
+  const host = new FakeHost();
+  const busPath = "/tmp/packages/extensions/model-aliases/extensions/model-aliases/checker-bootstrap.ts";
+  const directPath = "/tmp/custom-provider/dist/index.js";
+  host.events.on(CHECKER_MODEL_BOOTSTRAP_REQUEST_CHANNEL, () => {
+    host.events.emit(CHECKER_MODEL_BOOTSTRAP_REGISTER_CHANNEL, validCheckerBootstrapRegistration(busPath));
+  });
+  const checker = new FakeChecker([
+    {
+      decision: "complete",
+      complete: true,
+      reason: "all evidence proven",
+      evidence: ["fake"],
+      requirements: [{ requirement: "fake requirement", status: "satisfied", evidence: "fake" }],
+    },
+  ]);
+  activateGoalController(host, checker, () => ({
+    config: {
+      ...DEFAULT_CONFIG,
+      checker: {
+        ...DEFAULT_CONFIG.checker,
+        bootstrapExtensions: [directPath, busPath],
+      },
+    },
+    path: "/tmp/goal-controller-test.config.json",
+  }));
+  const ctx = makeCtx();
+
+  await host.commandHandler?.("goal using direct configured provider extension", ctx);
+  await settleRun(host, agentEnd("evidence is ready", true), ctx);
+
+  assert.deepEqual(checker.inputs[0]?.checkerModelBootstrapPaths, [busPath, directPath]);
+  assert.equal(latestGoal(host)?.status, "complete");
+});
+
 test("real model-aliases bootstrap producer advertises a path goal-controller trusts end-to-end", async () => {
   // Wire the REAL producer and REAL consumer on one shared event bus so the two
   // independently installed packages must actually agree on channel names and

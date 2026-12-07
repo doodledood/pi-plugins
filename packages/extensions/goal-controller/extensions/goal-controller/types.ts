@@ -52,6 +52,7 @@ export interface GoalControllerConfig {
     model: CheckerModelSetting;
     thinking: CheckerThinkingSetting;
     timeoutMs: number;
+    bootstrapExtensions: string[];
     trustedModelBootstrapPackages: CheckerTrustedModelBootstrapPackage[];
   };
   continuation: {

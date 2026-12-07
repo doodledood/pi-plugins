@@ -106,11 +106,12 @@ export function activate(
     pi.events.emit(CHECKER_MODEL_BOOTSTRAP_REQUEST_CHANNEL, checkerModelBootstrapRequest());
   };
   const trustedCheckerModelBootstrapPaths = (): string[] =>
-    normalizeCheckerModelBootstrapPaths(
-      [...checkerModelBootstrapRegistrations.values()].map((registration) =>
+    normalizeCheckerModelBootstrapPaths([
+      ...[...checkerModelBootstrapRegistrations.values()].map((registration) =>
         trustedCheckerModelBootstrapPath(registration, loadedConfig.config.checker.trustedModelBootstrapPackages),
       ),
-    );
+      ...loadedConfig.config.checker.bootstrapExtensions,
+    ]);
   const unsubscribeCheckerModelBootstrap = pi.events.on(CHECKER_MODEL_BOOTSTRAP_REGISTER_CHANNEL, collectCheckerModelBootstrap);
   requestCheckerModelBootstraps();
   // Goal id whose reminder message is already in the session context. Injection

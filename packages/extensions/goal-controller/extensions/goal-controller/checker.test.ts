@@ -1643,6 +1643,34 @@ test("redactSecrets scrubs common secret carriers while preserving surrounding t
   assert.equal(redactSecrets("loaded /tmp/checker-bootstrap.ts fine"), "loaded /tmp/checker-bootstrap.ts fine");
 });
 
+test("PiSubprocessCheckerRunner classifies missing bootstrap extension ahead of model-not-found without leaking paths", async () => {
+  const runner = new PiSubprocessCheckerRunner({
+    async exec() {
+      return {
+        stdout: "",
+        stderr: [
+          'Error: Failed to load extension "/Users/example/.pi/agent/extensions/missing.ts": Extension path does not exist: /Users/example/.pi/agent/extensions/missing.ts',
+          'Warning: No models match pattern "custom/model-a"',
+          'Error: Model "custom/model-a" not found. Use --list-models to see available models.',
+        ].join("\n"),
+        code: 1,
+        killed: false,
+      };
+    },
+  });
+
+  await assert.rejects(
+    () => runChecker(runner, DEFAULT_CONFIG),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /Stderr classification: A checker bootstrap extension could not be loaded\./u);
+      assert.doesNotMatch(error.message, /missing\.ts/u);
+      assert.doesNotMatch(error.message, /\/Users\/example/u);
+      return true;
+    },
+  );
+});
+
 test("redactSecrets scrubs single-quoted util.inspect config and non-sk secrets", () => {
   // Node's util.inspect (backing console.log(obj) and inlined error objects)
   // defaults to single-quoted strings, which must not leak.
