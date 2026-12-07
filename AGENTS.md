@@ -22,7 +22,7 @@ If an extension starts reading or writing local files, env vars, credentials, br
 
 ## Project surfaces
 
-<!-- setup-project surfaces v11 -->
+<!-- setup-project surfaces v32 -->
 
 This project keeps its direction, vocabulary, and decision memory in the repo — shared
 ground for every contributor and agent, regardless of tooling. Read `NORTH_STAR.md` and
@@ -45,16 +45,26 @@ ground for every contributor and agent, regardless of tooling. Read `NORTH_STAR.
 - **CONTEXT.md** — what words mean here. It is not optional reading: it exists to stop silent
   misreading, and nobody looks up a term they already believe they understand. Read it before
   naming things; add a term when the project settles one.
+- **Working practice** — load the `working-practice-principles` skill (`.agents/skills/working-practice-principles/SKILL.md`) before deciding on or changing anything in the project.
+- **Code work** — load the `code-principles` skill (`.agents/skills/code-principles/SKILL.md`) before deciding on, planning, designing, building or reviewing it.
+- **Architecture work** — load the `architecture-principles` skill (`.agents/skills/architecture-principles/SKILL.md`) before deciding on, planning, designing, building or reviewing it.
+- **Agent behavior work** — load the `agent-principles` skill (`.agents/skills/agent-principles/SKILL.md`) before deciding on, planning, designing, building or reviewing it.
+- **Design work** — load the `design-principles` skill (`.agents/skills/design-principles/SKILL.md`) before deciding on, planning, designing, building or reviewing it.
+- **Product work** — load the `product-principles` skill (`.agents/skills/product-principles/SKILL.md`) before deciding on, planning, designing, building or reviewing it.
+- **Security and privacy work** — load the `security-principles` skill (`.agents/skills/security-principles/SKILL.md`) before deciding on, planning, designing, building or reviewing it.
+- **Writing work** — load the `writing-principles` skill (`.agents/skills/writing-principles/SKILL.md`) before deciding on, planning, designing, building or reviewing it.
 - **docs/adr/** — why decisions went the way they did. Open `docs/adr/README.md` before
   deciding a question a record may already cover, and when a change contradicts or narrows
-  one; outside those two moments, leave it closed. A record gives grounds, not a veto: follow
-  it where its reasons still hold, and reopen it where a premise no longer holds or a need it
-  did not weigh makes sense. Outside the `Strategy` area, a run with no
-  person present decides for itself and lists each record it reopened first in its report
-  and pull request. Write new records per
+  one. A record gives grounds, not a veto: follow it where its reasons still hold, and reopen
+  it where a premise no longer holds or a need it did not weigh makes sense. A run with no
+  person present never reopens a record a person holds — a person's decision or rejection, a
+  `Strategy` record, or one whose `Decided by` does not plainly say an agent decided with no person's review — unless its assignment explicitly delegates that decision; it raises one to that person, citing it, only on a strong case that
+  something material changed; a record an agent decided with no person's review it may reopen,
+  listing each first in its report and pull request.
+  Before proposing work, check the records for a rejection that covers it. Spending more money
+  is a person's decision. Write new records per
   `docs/adr/CONVENTIONS.md` — it is self-contained, and writing one is one act: the
-  record, the restatus of what it changes, and the index rebuild together. The restatus is the
-  step that gets dropped; the index is rebuilt from the records, never edited beside them.
+  record, the restatus of what it changes, and the index rebuild together.
 - **Verification** — `scripts/verify`: how this project checks that its work still does its job.
   Run it before saying a change works, when reproducing a reported problem, and when a change
   touches something one of its recipes covers (`scripts/verify list` shows them); a change that

@@ -41,12 +41,10 @@ Proves: the package works as its README says, in real Pi sessions with a scripte
   held replies, limits and their daily reset, stopping, locks and routing between sessions,
   resume catch-up, crash and reload safety, bounded state, the line and panel at every size, and
   helper and cost records.
-Line: 11.1 s on darwin-arm64-12cpu; raised: round 12 added real-Seatbelt and real-git scenarios (a forged saved-output line in a timed-out command, a submodule whose superproject holds the home, TMPDIR set elsewhere, ps that cannot run) and a runner that gives the tests their own temp folder, measured with base 3dcf48b at 9.1-9.3 s and this change at 11.0 s under the same machine load
 
 ### types
 Run: `npm run typecheck --workspace @doodledood/pi-slack-companion`
 Proves: the package compiles with no type error.
-Line: 3.4 s on darwin-arm64-12cpu
 
 ## Gotchas
 

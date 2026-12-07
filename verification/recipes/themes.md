@@ -15,7 +15,6 @@ The `graphite` and `deep-focus-pi` color themes, each its own installable packag
 ### structure
 Run: `node scripts/verify-structure.mjs`
 Proves: each theme package names a theme file that exists and is listed in the root manifest.
-Line: 0.3 s on darwin-arm64-12cpu
 
 ## Gotchas
 

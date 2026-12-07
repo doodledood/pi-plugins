@@ -21,13 +21,11 @@ Proves: in three runs each, `/orchestrate`'s launch wording (read from the insta
 starts the run through the tool and the check-in reads Herdr; the joke request opens two Herdr
 sessions and a routine question gets answered through Herdr; an explicit subagent request still
 gets a subagent.
-Workload: varies
 Check: read
 
 ### once
 Run: `npm run contract --workspace @doodledood/pi-herdr-bridge -- --runs 1`
 Proves: the same three cases, one run each, for a cheaper re-check during repairs.
-Workload: varies
 
 ## Gotchas
 

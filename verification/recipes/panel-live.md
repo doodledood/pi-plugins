@@ -17,13 +17,11 @@ recipe covers the same package without spending.
 ### live
 Run: `npm run smoke --workspace @doodledood/pi-panel`
 Proves: a panel with two cheap panelists answers and the main model consumes the answers.
-Workload: varies
 Check: read
 
 ### cancel
 Run: `npm run smoke:cancel --workspace @doodledood/pi-panel`
 Proves: cancelling mid-flight aborts both panelists promptly and restores the question as unsent editor text.
-Workload: varies
 
 ## Gotchas
 

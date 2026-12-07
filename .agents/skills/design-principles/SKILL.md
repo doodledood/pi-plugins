@@ -1,0 +1,37 @@
+---
+name: design-principles
+description: 'Design principles for pi-plugins: how its people want design work done, and why. Use before deciding on, planning, designing, prototyping, building or reviewing design work in this project.'
+---
+
+Edit rule: each line is a principle with its reason and when it yields. Decisions go to the
+decision records, rules a check can hold go to the check, and a line is added only on a person's
+yes, after sharpening an existing line is ruled out.
+
+- **Write the intended experience first.** Before designing or judging a surface, who it serves, their situation, their top questions, what the project wants from them there and how the moment should feel are written down where the work shows them and used to judge it — otherwise the surface answers its maker instead of its person. Yields for a change that alters none of what the surface answers, what the project wants from its person there, or how it should feel.
+- **Lead with one primary focus.** Lead each surface with one thing — what the person came for, or what the project wants where it serves the same moment — establishing prominence by quieting competing chrome and using hierarchy and brightness over color alone (reserving color for state) — without one focal point, people take in nothing. Yields when the surface compares equal items side by side.
+- **Fix design problems at their source.** Solve a design problem at the decision, shared component, or rule producing it rather than patching one surface — a local patch leaves the cause creating the same problem elsewhere. Yields for a one-off, or when an urgent fix or large root change lands the small fix first and tickets the root change right after.
+- **Remove elements that earn no place.** Keep an element only if the person would miss it or it serves the project's aim for that moment; cut or demote everything else — needless elements crowd the surface and feel pushy. Yields for disclosures required by law, contract, or safety.
+- **Explain through form before prose.** Communicate what each element is through labels, marks, order, and layout before adding explanatory sentences, fixing confusing surfaces in the interface itself rather than adding copy — people scan and skip instructions. Yields for reading content, a brief line beside an unfamiliar term, or disclosures before costly or irreversible acts.
+- **Keep expert detail behind a press.** Show the working set and keep detail behind an on-demand control — daily experts know where detail lives, and showing all of it slows every pass. Yields for a first-time user, who gets the point directly.
+- **Answer every action and state.** Show every action as done, in progress, or declined with why, and state empty, loading, failed, stale, or partial states in place with the fewest words (never blank space, a lone dash, zero, or a vanished control) — silence looks broken and zero asserts a value. Holds without a yield.
+- **Keep counts consistent and labelled.** Count each quantity one way across adjacent views and show its unit and what it counts on the figure or label — conflicting or unlabelled figures make people guess which to trust. Yields when two figures measure different things, each clearly labelled.
+- **Organize around the person's task.** Structure surfaces around the person's activity and mental model rather than internal tables or subsystems — exposing internal wiring forces people to learn the machinery. Yields for admin or diagnostic tools meant specifically for inspecting underlying system objects.
+- **Use undo for reversible acts, specific confirmation for irreversible ones.** Use undo rather than routine confirmation dialogs for reversible actions, and require a confirmation naming exact target and effect for irreversible ones — routine prompts train autopilot clicks while vague warnings hide real harm. Yields when law, safety, or an external workflow requires confirming a reversible act.
+- **Separate and quiet destructive controls.** Keep destructive or irreversible controls separated from routine ones and visually secondary until the commitment step — look-alike destructive buttons cause slips and distract from routine tasks. Holds without a yield.
+- **Make active modes unmistakable.** Avoid hidden modes where one control changes behavior silently; wherever a mode is needed, make the active mode and its target unmistakable beside the controls — subtle badges fail on autopilot. Yields when the whole screen is manifestly a distinct place.
+- **Keep recovery guidance where the error happened.** Keep error and recovery guidance beside the problem until resolved rather than in a vanishing toast — timed notices disappear during interruptions and hide what to fix. Holds without a yield.
+- **Reserve interruptions for needed decisions.** Answer routine outcomes quietly in place and reserve dialogs, banners, badges, and sounds for events requiring a decision or action — noisy notifications train people to ignore real warnings. Yields for alerts the person explicitly requested.
+- **Keep task tools calm.** Keep task surfaces correct and calm without artificial hooks pulling people back — they came to finish a task and leave. Yields when people abandon needed tasks unfinished; then design what brings them back to finish.
+- **Build accessible visual surfaces.** Ensure every control works by keyboard, announces a clear screen-reader name, and meets readable contrast and hit-target sizes, showing manual checks for what automated tools miss — an inaccessible surface shuts people out entirely. Yields for a throwaway draft made for reaction, or a change touching none of controls, focus order, semantics, or contrast.
+- **Test against worst real content.** Design and verify surfaces against harsh real content (such as long, empty, numerous, translated, or missing items) rather than tidy samples, showing that check with the change — real content breaks layouts. Yields where content is fixed and known in full.
+
+When someone asks for what a line here rules out — its reason reaches the case and its yield does
+not apply — ask them first whether the principle has moved or this is an exception, showing the
+line as it would read if it moved, unless they already said which, and change it only on their
+yes. With nobody to ask, keep to the line and report the conflict first.
+
+Before calling design work done, check it against these principles from a fresh start — a new
+session, or a reviewer who did not do the work. Fix what departs unless the person chose the
+departure, and check only each fix and what it touches rather than re-sweeping the whole change.
+Name each departure kept, with the principle and why. Whenever you cite a principle from this
+skill, name the specific choice it changed, and cite only skills you read in this session.

@@ -1,6 +1,6 @@
 ---
 kind: walk
-covers: AGENTS.md, CONTEXT.md, NORTH_STAR.md, docs/NORTH_STAR_CONVENTIONS.md, docs/adr, tickets, scripts/adr-index.mjs, scripts/adr-index.test.mjs, scripts/adr-enforced.test.mjs, scripts/embed-conventions.mjs, .gitattributes
+covers: AGENTS.md, CONTEXT.md, NORTH_STAR.md, docs/NORTH_STAR_CONVENTIONS.md, docs/adr, tickets, scripts/adr-index.mjs, scripts/adr-index.test.mjs, scripts/adr-enforced.test.mjs, scripts/embed-conventions.mjs, scripts/verify, scripts/verify.mts, scripts/verify-harness.test.mjs, verification/harness.md, .agents/skills/agent-principles, .agents/skills/architecture-principles, .agents/skills/code-principles, .agents/skills/design-principles, .agents/skills/product-principles, .agents/skills/security-principles, .agents/skills/working-practice-principles, .agents/skills/writing-principles, .claude/skills, .gitattributes
 ---
 # Project surfaces
 
@@ -21,19 +21,16 @@ and the Ticket store config.
 ### index
 Run: `node scripts/adr-index.mjs --check`
 Proves: the decision index and the North Star's strategy list are exactly what the records rebuild.
-Line: 0.2 s on darwin-arm64-12cpu
 
 ### enforced
 Run: `node --test scripts/adr-enforced.test.mjs`
 Proves: every file a record in effect names under Enforced by exists and carries a comment citing
 that record.
-Line: 0.2 s on darwin-arm64-12cpu
 
 ### conventions
 Run: `node scripts/embed-conventions.mjs --check`
 Proves: the Coding Conventions section `AGENTS.md` embeds matches `setup/CODING_CONVENTIONS.md`;
 when it does not, the run fails without writing and names the command that regenerates it.
-Line: 0.0 s on linux-x64-4cpu
 
 ## Gotchas
 
