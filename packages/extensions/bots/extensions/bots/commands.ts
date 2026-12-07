@@ -1,0 +1,514 @@
+// Interactive slash commands (/resume_bot and /bots) and panel action dispatcher for @doodledood/pi-bots.
+// Separated from index.ts so panel snapshots and actions can be tested directly without booting a full TUI.
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import type { BotLockManager } from "./locks.ts";
+import { loadEffectivePolicy } from "./rules.ts";
+import {
+  defaultSharedRules,
+  initPiSessionFile,
+  parsePolicyRule,
+  syncSessionHeaderCwd,
+  type BotStore,
+} from "./store.ts";
+import type { TriggerScheduler } from "./triggers.ts";
+import {
+  BotsPanel,
+  cut,
+  PANEL_HEIGHT_PERCENT,
+  type BotsPanelAction,
+  type BotsPanelSnapshot,
+  type Paint,
+} from "./ui.ts";
+import { VALID_THINKING_LEVELS, type BotConfig, type BotThinkingLevel, type RuleEffect } from "./types.ts";
+import { readWorkerRecords, type WorkerSupervisor } from "./workers.ts";
+
+export interface BotCommandsHandle {
+  store: BotStore;
+  locks: BotLockManager;
+  now: () => number;
+  getActiveBotId: () => string | undefined;
+  getTriggerScheduler: () => TriggerScheduler | undefined;
+  getWorkerSupervisor: () => WorkerSupervisor | undefined;
+  notify: (level: "info" | "warning" | "error", text: string, ctx?: ExtensionContext) => void;
+  refreshStatusBadge: (ctx?: ExtensionContext) => void;
+}
+
+export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot {
+  const { store, locks, now } = handle;
+  const activeBotId = handle.getActiveBotId();
+  const workerSupervisor = handle.getWorkerSupervisor();
+  const notices: string[] = [];
+
+  let sharedRules = defaultSharedRules();
+  try {
+    sharedRules = store.readSharedRules();
+  } catch (error) {
+    notices.push(error instanceof Error ? error.message : String(error));
+  }
+
+  const { corrupt } = store.listConfigsWithErrors();
+  for (const c of corrupt) {
+    notices.push(`Invalid bot.json for "${c.id}": ${c.error}`);
+  }
+
+  const summaries = store.listSummaries(locks);
+  const bots = summaries.map((s) => {
+    const triggerStates: Record<string, ReturnType<typeof store.readTriggerState>> = {};
+    for (const t of s.config.triggers) {
+      triggerStates[t.id] = store.readTriggerState(s.config.id, t.id);
+    }
+
+    let botRules = [] as ReturnType<typeof store.readBotRules>["rules"];
+    let effectiveDefaultEffect: RuleEffect = s.config.inheritSharedRules ? sharedRules.defaultEffect : "allow";
+    let effectiveAllowSelfRuleEdit = s.config.inheritSharedRules ? sharedRules.allowSelfRuleEdit : false;
+    let botDefaultEffectOverride: RuleEffect | undefined;
+    let botAllowSelfRuleEditOverride: boolean | undefined;
+
+    try {
+      const policy = loadEffectivePolicy(store, s.config.id);
+      botRules = policy.botRules.rules;
+      effectiveDefaultEffect = policy.defaultEffect;
+      effectiveAllowSelfRuleEdit = policy.allowSelfRuleEdit;
+      botDefaultEffectOverride = policy.botRules.defaultEffect;
+      botAllowSelfRuleEditOverride = policy.botRules.allowSelfRuleEdit;
+    } catch (error) {
+      notices.push(error instanceof Error ? error.message : String(error));
+    }
+
+    const workers =
+      activeBotId === s.config.id && workerSupervisor
+        ? workerSupervisor.listRecords()
+        : readWorkerRecords(store, s.config.id, { isBotLive: s.active, now });
+
+    return {
+      config: s.config,
+      active: s.active,
+      isCurrent: activeBotId === s.config.id,
+      ...(s.lockPid !== undefined ? { lockPid: s.lockPid } : {}),
+      inboxCount: s.inboxCount,
+      pausedTriggerCount: s.pausedTriggerCount,
+      triggerStates,
+      workers,
+      botRules,
+      effectiveDefaultEffect,
+      effectiveAllowSelfRuleEdit,
+      ...(botDefaultEffectOverride !== undefined ? { botDefaultEffectOverride } : {}),
+      ...(botAllowSelfRuleEditOverride !== undefined ? { botAllowSelfRuleEditOverride } : {}),
+    };
+  });
+
+  return {
+    bots,
+    sharedRules,
+    ...(activeBotId ? { activeBotId } : {}),
+    ...(notices.length > 0 ? { notice: { level: "error" as const, text: notices[0]! } } : {}),
+  };
+}
+
+export async function switchToBot(
+  handle: BotCommandsHandle,
+  bot: BotConfig,
+  ctx: ExtensionCommandContext,
+): Promise<boolean> {
+  const { store, locks, notify } = handle;
+  if (handle.getActiveBotId() === bot.id) {
+    notify("info", `Already in bot "${bot.name}" (${bot.id}).`, ctx);
+    return true;
+  }
+  const bp = store.botPaths(bot.id);
+  const other = locks.heldByOther(bp.lock);
+  if (other.held) {
+    const who = other.holder ? `PID ${other.holder.pid}` : "another active session";
+    notify("error", `Bot "${bot.name}" (${bot.id}) is already open in ${who}. Close that session first.`, ctx);
+    return false;
+  }
+  if (!existsSync(bot.cwd)) {
+    notify(
+      "error",
+      `Bot "${bot.name}" (${bot.id}) working directory does not exist: ${bot.cwd}. Update its cwd with bot_manage before resuming.`,
+      ctx,
+    );
+    return false;
+  }
+  initPiSessionFile(bp.session, bot.cwd);
+  syncSessionHeaderCwd(bp.session, bot.cwd);
+  const result = await ctx.switchSession(bp.session);
+  if (result.cancelled) {
+    notify("info", `Switch to "${bot.name}" was cancelled.`, ctx);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Creates a fresh session file in Pi's normal sessions directory (strictly outside `<botsRoot>/<id>/`)
+ * so deleting the active bot's directory never deletes the new session's parent folder.
+ */
+function createDetachedSessionFile(agentDir: string, cwd: string): string {
+  const sessionsDir = join(agentDir, "sessions", "detached");
+  mkdirSync(sessionsDir, { recursive: true });
+  const file = join(sessionsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}_${randomUUID()}.jsonl`);
+  initPiSessionFile(file, cwd);
+  return file;
+}
+
+export interface PanelActionResult {
+  close?: boolean;
+  postClose?: () => Promise<void>;
+  feedback?: { level: "info" | "warning" | "error"; text: string };
+}
+
+export async function executePanelAction(
+  handle: BotCommandsHandle,
+  action: BotsPanelAction,
+  ctx: ExtensionCommandContext,
+  withOverlayHidden: <T>(fn: () => Promise<T>) => Promise<T>,
+): Promise<PanelActionResult> {
+  const { store, locks, notify } = handle;
+  const activeBotId = handle.getActiveBotId();
+  const triggerScheduler = handle.getTriggerScheduler();
+
+  switch (action.kind) {
+    case "resume_bot": {
+      const cfg = store.requireConfig(action.botId);
+      return {
+        close: true,
+        postClose: async () => {
+          await switchToBot(handle, cfg, ctx);
+        },
+      };
+    }
+
+    case "open_worker": {
+      return {
+        close: true,
+        postClose: async () => {
+          if (!existsSync(action.sessionFile)) {
+            notify("error", `Worker session file missing: ${action.sessionFile}`, ctx);
+            return;
+          }
+          await ctx.switchSession(action.sessionFile);
+        },
+      };
+    }
+
+    case "create_bot": {
+      return await withOverlayHidden(async () => {
+        const idRaw = await ctx.ui.input('New bot id (lowercase, digits, -/_; e.g. "feature-bot"):', "feature-bot");
+        if (idRaw === undefined) return { feedback: { level: "info" as const, text: "Create cancelled." } };
+        const id = idRaw.trim();
+        if (!id) return { feedback: { level: "info" as const, text: "Create cancelled." } };
+
+        const nameRaw = await ctx.ui.input(`Display name (empty for "${id}"):`, id);
+        if (nameRaw === undefined) return { feedback: { level: "info" as const, text: "Create cancelled." } };
+        const name = nameRaw.trim() || id;
+
+        const roleRaw = await ctx.ui.input('Role / responsibility (empty for "Autonomous assistant"):', "Autonomous assistant");
+        if (roleRaw === undefined) return { feedback: { level: "info" as const, text: "Create cancelled." } };
+        const role = roleRaw.trim() || "Autonomous assistant";
+
+        const cwdRaw = await ctx.ui.input(`Working directory (empty for "${ctx.cwd}"):`, ctx.cwd);
+        if (cwdRaw === undefined) return { feedback: { level: "info" as const, text: "Create cancelled." } };
+        const cwd = cwdRaw.trim() || ctx.cwd;
+
+        const created = store.createBot({ id, name, role, cwd });
+        return { feedback: { level: "info" as const, text: `Created bot "${created.name}" (${created.id}).` } };
+      });
+    }
+
+    case "edit_bot": {
+      return await withOverlayHidden(async () => {
+        const cfg = store.requireConfig(action.botId);
+        const roleRaw = await ctx.ui.input(`Role for ${cfg.name} (empty to keep "${cut(cfg.role, 40)}"):`, cfg.role);
+        if (roleRaw === undefined) return { feedback: { level: "info" as const, text: "Edit cancelled." } };
+
+        const modelRaw = await ctx.ui.input(
+          `Model (current: ${cfg.model ?? "default"}; empty to keep, "-" to clear):`,
+          cfg.model ?? "",
+        );
+        if (modelRaw === undefined) return { feedback: { level: "info" as const, text: "Edit cancelled." } };
+
+        const keepLabel = `Keep current (${cfg.thinking ?? "default"})`;
+        const clearLabel = "Clear (use Pi default)";
+        const thinkingChoice = await ctx.ui.select(`Thinking level for ${cfg.name}:`, [
+          keepLabel,
+          ...VALID_THINKING_LEVELS,
+          clearLabel,
+        ]);
+        if (thinkingChoice === undefined) return { feedback: { level: "info" as const, text: "Edit cancelled." } };
+
+        const patch: { role?: string; model?: string | null; thinking?: BotThinkingLevel | null } = {};
+        const role = roleRaw.trim();
+        if (role && role !== cfg.role) patch.role = role;
+        const modelTrimmed = modelRaw.trim();
+        if (modelTrimmed === "-") patch.model = null;
+        else if (modelTrimmed.length > 0 && modelTrimmed !== cfg.model) patch.model = modelTrimmed;
+
+        if (thinkingChoice === clearLabel) {
+          patch.thinking = null;
+        } else if (thinkingChoice !== keepLabel) {
+          patch.thinking = thinkingChoice as BotThinkingLevel;
+        }
+
+        if (Object.keys(patch).length > 0) {
+          store.updateBot(cfg.id, patch, locks);
+          return { feedback: { level: "info" as const, text: `Updated "${cfg.name}".` } };
+        }
+        return { feedback: { level: "info" as const, text: "No changes made." } };
+      });
+    }
+
+    case "delete_bot": {
+      if (activeBotId === action.botId) {
+        const botIdToDelete = action.botId;
+        const detachedFile = createDetachedSessionFile(store.agentDir, ctx.cwd);
+        return {
+          close: true,
+          postClose: async () => {
+            // Switch into a fresh session strictly OUTSIDE <botsRoot>/<id>/ so deleting the bot
+            // directory never removes SessionManager's active sessionDir (no ENOENT on next prompt),
+            // and notify through nextCtx inside withSession per Pi's replacement lifecycle contract.
+            const switched = await ctx.switchSession(detachedFile, {
+              withSession: async (nextCtx) => {
+                try {
+                  store.deleteBot(botIdToDelete, locks);
+                  if (nextCtx.hasUI) nextCtx.ui.notify(`Deleted bot "${botIdToDelete}".`, "info");
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  if (nextCtx.hasUI) nextCtx.ui.notify(`Could not delete "${botIdToDelete}": ${msg}`, "error");
+                }
+              },
+            });
+            if (switched.cancelled) {
+              notify("info", `Deletion of "${botIdToDelete}" cancelled.`, ctx);
+            }
+          },
+        };
+      }
+      store.deleteBot(action.botId, locks);
+      return { feedback: { level: "info" as const, text: `Deleted bot "${action.botId}".` } };
+    }
+
+    case "toggle_trigger": {
+      const cfg = store.requireConfig(action.botId);
+      const idx = cfg.triggers.findIndex((t) => t.id === action.triggerId);
+      if (idx >= 0) {
+        cfg.triggers[idx] = { ...cfg.triggers[idx]!, enabled: action.enabled };
+        store.saveBotConfig(cfg);
+        if (action.enabled) {
+          store.resetTriggerErrorState(cfg.id, action.triggerId);
+        }
+        if (activeBotId === cfg.id) {
+          triggerScheduler?.reload();
+          handle.refreshStatusBadge(ctx);
+        }
+      }
+      return {
+        feedback: {
+          level: "info" as const,
+          text: `Trigger "${action.triggerId}" ${action.enabled ? "enabled" : "disabled"}.`,
+        },
+      };
+    }
+
+    case "run_trigger": {
+      if (activeBotId !== action.botId || !triggerScheduler) {
+        return {
+          feedback: {
+            level: "warning" as const,
+            text: `Open bot "${action.botId}" with o first to run its triggers live.`,
+          },
+        };
+      }
+      const summary = await triggerScheduler.runNow(action.triggerId);
+      return {
+        feedback: {
+          level: summary.outcome === "error" ? ("error" as const) : ("info" as const),
+          text: `Trigger "${summary.triggerId}": ${summary.outcome}${summary.detail ? ` (${summary.detail})` : ""}.`,
+        },
+      };
+    }
+
+    case "cycle_default_effect": {
+      const order: RuleEffect[] = ["allow", "ask", "deny"];
+      if (action.scope === "shared") {
+        const shared = store.readSharedRules();
+        const next = order[(order.indexOf(shared.defaultEffect) + 1) % order.length]!;
+        store.updatePolicy("shared", undefined, { defaultEffect: next });
+        return { feedback: { level: "info" as const, text: `Shared default -> ${next}.` } };
+      }
+      const eff = loadEffectivePolicy(store, action.botId);
+      const next = order[(order.indexOf(eff.defaultEffect) + 1) % order.length]!;
+      store.updatePolicy("bot", action.botId, { defaultEffect: next });
+      return { feedback: { level: "info" as const, text: `${action.botId} default -> ${next}.` } };
+    }
+
+    case "toggle_self_rule_edit": {
+      if (action.scope === "shared") {
+        const shared = store.readSharedRules();
+        const next = !shared.allowSelfRuleEdit;
+        store.updatePolicy("shared", undefined, { allowSelfRuleEdit: next });
+        return { feedback: { level: "info" as const, text: `Shared self-edit -> ${next ? "on" : "off"}.` } };
+      }
+      const eff = loadEffectivePolicy(store, action.botId);
+      const next = !eff.allowSelfRuleEdit;
+      store.updatePolicy("bot", action.botId, { allowSelfRuleEdit: next });
+      return { feedback: { level: "info" as const, text: `${action.botId} self-edit -> ${next ? "on" : "off"}.` } };
+    }
+
+    case "add_rule": {
+      return await withOverlayHidden(async () => {
+        const toolRaw = await ctx.ui.input('Tool name or glob (e.g. "bash", "mcp:slack/*"):', "bash");
+        if (toolRaw === undefined) return { feedback: { level: "info" as const, text: "Add rule cancelled." } };
+        const tool = toolRaw.trim();
+        if (!tool) return { feedback: { level: "info" as const, text: "Add rule cancelled." } };
+
+        const effectChoice = await ctx.ui.select(`Effect for "${tool}":`, ["allow", "ask", "deny"]);
+        if (effectChoice === undefined) return { feedback: { level: "info" as const, text: "Add rule cancelled." } };
+
+        const matchRaw = await ctx.ui.input('Optional full-string argument glob (empty for any, e.g. "*rm -rf*"):', "");
+        if (matchRaw === undefined) return { feedback: { level: "info" as const, text: "Add rule cancelled." } };
+        const match = matchRaw.trim();
+
+        const rule = parsePolicyRule({ tool, effect: effectChoice, ...(match ? { match } : {}) });
+        store.addRule(action.scope, action.scope === "bot" ? action.botId : undefined, rule);
+        return { feedback: { level: "info" as const, text: `Added ${action.scope} rule: ${rule.tool} -> ${rule.effect}.` } };
+      });
+    }
+
+    case "remove_rule": {
+      store.removeRule(action.scope, action.scope === "bot" ? action.botId : undefined, action.ruleId);
+      return { feedback: { level: "info" as const, text: `Removed rule "${action.ruleId}".` } };
+    }
+  }
+}
+
+export function formatResumePickerOption(
+  bot: BotConfig,
+  state: string,
+  inboxCount: number,
+  maxRoleChars = 42,
+): string {
+  const inboxPart = inboxCount > 0 ? ` · ${inboxCount} inbox` : "";
+  const roleShort = cut(bot.role, maxRoleChars);
+  return `${bot.name} (${bot.id}) [${state}${inboxPart}] — ${roleShort}`;
+}
+
+export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle): void {
+  const { store, locks, notify } = handle;
+
+  async function pickBot(
+    candidates: readonly BotConfig[],
+    ctx: ExtensionCommandContext,
+    title: string,
+  ): Promise<BotConfig | undefined> {
+    if (!ctx.hasUI) {
+      notify("warning", "Cannot open bot picker without a UI; pass a bot id or name: /resume_bot <id>.", ctx);
+      return undefined;
+    }
+    if (candidates.length === 0) {
+      notify("info", "No bots configured yet. Ask Pi to create one with bot_manage or open /bots.", ctx);
+      return undefined;
+    }
+    const activeBotId = handle.getActiveBotId();
+    const options = candidates.map((bot) => {
+      const bp = store.botPaths(bot.id);
+      const lock = locks.inspect(bp.lock);
+      const inbox = store.countInbox(bot.id);
+      const state = lock.locked ? (activeBotId === bot.id ? "here" : "active") : "offline";
+      return formatResumePickerOption(bot, state, inbox);
+    });
+    const picked = await ctx.ui.select(title, options);
+    if (!picked) return undefined;
+    const index = options.indexOf(picked);
+    return index >= 0 ? candidates[index] : undefined;
+  }
+
+  pi.registerCommand("resume_bot", {
+    description: "Open or switch to a bot's ongoing Pi session (/resume_bot [name|id])",
+    handler: async (args, ctx) => {
+      const query = args.trim();
+      if (!query) {
+        const picked = await pickBot(store.listConfigs(), ctx, "Resume bot:");
+        if (picked) await switchToBot(handle, picked, ctx);
+        return;
+      }
+      const resolved = store.resolveBot(query, { allowPartial: true });
+      if (resolved.kind === "exact") {
+        await switchToBot(handle, resolved.bot, ctx);
+        return;
+      }
+      if (resolved.kind === "ambiguous") {
+        const picked = await pickBot(resolved.matches, ctx, `Multiple bots match "${query}":`);
+        if (picked) await switchToBot(handle, picked, ctx);
+        return;
+      }
+      notify("error", `No bot found matching "${query}". Run /resume_bot to pick from configured bots.`, ctx);
+    },
+  });
+
+  pi.registerCommand("bots", {
+    description: "Manage local Pi bots, triggers, worker sessions, and rules (/bots)",
+    handler: async (_args, ctx) => {
+      const ctxMode = (ctx as { mode?: string }).mode;
+      if (!ctx.hasUI || ctxMode === "rpc") {
+        const summaries = store.listSummaries(locks);
+        const text =
+          summaries.length === 0
+            ? "No bots configured."
+            : summaries.map((s) => `${s.config.id} (${s.config.name}) [${s.active ? "active" : "offline"}] — ${s.config.role}`).join("\n");
+        notify("info", text, ctx);
+        return;
+      }
+
+      let pendingPostClose: (() => Promise<void>) | undefined;
+      let overlayHandle: { setHidden: (hidden: boolean) => void } | undefined;
+
+      const withOverlayHidden = async <T,>(fn: () => Promise<T>): Promise<T> => {
+        overlayHandle?.setHidden(true);
+        try {
+          return await fn();
+        } finally {
+          overlayHandle?.setHidden(false);
+        }
+      };
+
+      await ctx.ui.custom<void>(
+        (tui, theme, _kb, done) => {
+          const paint: Paint = {
+            fg: (color, text) => theme.fg(color, text),
+            bold: (text) => theme.bold(text),
+          };
+          const getMaxRows = () => Math.max(8, Math.floor((tui.terminal.rows * PANEL_HEIGHT_PERCENT) / 100));
+
+          return new BotsPanel(
+            () => buildPanelSnapshot(handle),
+            async (action) => {
+              const res = await executePanelAction(handle, action, ctx, withOverlayHidden);
+              if (res.postClose) pendingPostClose = res.postClose;
+              return { ...(res.close ? { close: true } : {}), ...(res.feedback ? { feedback: res.feedback } : {}) };
+            },
+            () => done(undefined),
+            paint,
+            () => tui.requestRender(),
+            getMaxRows,
+          );
+        },
+        {
+          overlay: true,
+          overlayOptions: { width: "86%", minWidth: 56, maxHeight: `${PANEL_HEIGHT_PERCENT}%`, anchor: "center" },
+          onHandle: (h: { setHidden: (hidden: boolean) => void }) => {
+            overlayHandle = h;
+          },
+        },
+      );
+
+      if (pendingPostClose) {
+        await pendingPostClose();
+      }
+    },
+  });
+}

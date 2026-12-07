@@ -1,0 +1,56 @@
+{
+  "name": "@doodledood/pi-bots",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Self-contained autonomous local Pi bots: ongoing per-bot sessions, local instructions and memory, flexible allow/ask/deny rules, crons and zero-token deterministic triggers, two-way bot-to-bot messaging, and managed persisted Pi worker sessions.",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "bots",
+    "automation",
+    "cron",
+    "triggers"
+  ],
+  "homepage": "https://github.com/doodledood/pi-plugins/tree/main/packages/extensions/bots#readme",
+  "bugs": {
+    "url": "https://github.com/doodledood/pi-plugins/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/doodledood/pi-plugins.git",
+    "directory": "packages/extensions/bots"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "extensions",
+    "README.md",
+    "package.json",
+    "tsconfig.json"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/bots/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node test/run.mjs extensions/bots/*.test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.4.0",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "^1.4.0",
+    "@earendil-works/pi-ai": "^1.4.0",
+    "@earendil-works/pi-coding-agent": "^1.4.0",
+    "@earendil-works/pi-tui": "^1.4.0",
+    "@types/node": "*",
+    "tsx": "^4.22.4",
+    "typebox": "*",
+    "typescript": "^6.0.3"
+  }
+}

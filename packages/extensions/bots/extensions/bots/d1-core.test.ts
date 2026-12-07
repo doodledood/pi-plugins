@@ -1,0 +1,174 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { STATUS_KEY } from "./index.ts";
+import { createBotHarness, systemText, TEST_PROVIDER, ALT_MODEL } from "./pi-harness.ts";
+import { BotStore, getSingleBotPaths } from "./store.ts";
+
+test("standalone Pi session: non-bot sessions get no bot prompt or statusline badge, and bot_manage CRUD works end-to-end", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d1-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  const botCwd = join(root, "bot-work");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(botCwd, { recursive: true });
+
+  let step = 0;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    replies: () => {
+      step++;
+      if (step === 1) {
+        return {
+          kind: "tool",
+          name: "bot_manage",
+          args: {
+            action: "create",
+            id: "alpha",
+            name: "Alpha",
+            role: "Feature orchestrator",
+            cwd: botCwd,
+            model: `${TEST_PROVIDER}/${ALT_MODEL.id}`,
+            thinking: "high",
+            instructions: "Own feature delivery.",
+          },
+        };
+      }
+      return { kind: "text", text: "Done." };
+    },
+  });
+
+  try {
+    // Non-bot session: no status badge, no bot prompt section.
+    assert.equal(h.statuses.get(STATUS_KEY), undefined);
+    await h.prompt("Create alpha bot");
+    assert.equal(h.calls.length, 2);
+    assert.doesNotMatch(systemText(h.calls[0]!.context), /persistent Pi bot/);
+
+    const store = new BotStore(agentDir);
+    const created = store.getConfig("alpha");
+    assert.ok(created);
+    assert.equal(created.name, "Alpha");
+    assert.equal(created.cwd, botCwd);
+
+    // /resume_bot by name switches into alpha's ongoing session, sets cwd, model, thinking, badge, and prompt.
+    await h.prompt("/resume_bot Alpha");
+    const bp = getSingleBotPaths(agentDir, "alpha");
+    assert.equal(h.session().sessionFile, bp.session);
+    assert.equal(h.session().sessionManager.getCwd(), botCwd);
+    assert.equal(h.session().model?.id, ALT_MODEL.id);
+    assert.equal(h.session().thinkingLevel, "high");
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Alpha");
+
+    // Re-running /resume_bot alpha while already inside alpha is a clean no-op.
+    const noticesBefore = h.notices.length;
+    await h.prompt("/resume_bot alpha");
+    assert.equal(h.session().sessionFile, bp.session);
+    assert.ok(h.notices.slice(noticesBefore).some((n) => n.text.includes("Already in bot")));
+
+    // Two consecutive turns inside alpha receive byte-identical system prompts (cache-safe).
+    const beforeCalls = h.calls.length;
+    await h.prompt("Turn 1");
+    await h.prompt("Turn 2");
+    const sys1 = systemText(h.calls[beforeCalls]!.context);
+    const sys2 = systemText(h.calls[beforeCalls + 1]!.context);
+    assert.match(sys1, /persistent Pi bot \*\*Alpha\*\*/);
+    assert.match(sys1, /Own feature delivery\./);
+    assert.equal(sys1, sys2, "consecutive turns must emit byte-identical system prompt");
+
+    // Updating MEMORY.md on disk does not mutate prompt mid-window until compaction/reload.
+    writeFileSync(bp.memory, "# Alpha Memory\n\nRemembered fact XYZ.\n", "utf8");
+    await h.prompt("Turn 3 before reload");
+    assert.equal(systemText(h.calls[beforeCalls + 2]!.context), sys1, "memory edit mid-window does not churn prompt");
+
+    // Reload refreshes the snapshot cleanly.
+    await h.session().reload();
+    await h.prompt("Turn 4 after reload");
+    assert.match(systemText(h.calls[beforeCalls + 3]!.context), /Remembered fact XYZ\./);
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("/resume_bot picker, live-lock refusal across two sessions, and safe deferred self-deletion", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d1-lock-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "one", name: "One", role: "First bot", cwd: workspace });
+  store.createBot({ id: "two", name: "Two", role: "Second bot", cwd: workspace });
+
+  // Session A picks "Two" from empty-arg /resume_bot picker.
+  const a = await createBotHarness({
+    agentDir,
+    workspace,
+    overrides: { lockDeps: { instanceId: "session-a" } },
+    ui: {
+      onSelect: (_title, options) => options.find((o) => o.startsWith("Two")),
+    },
+  });
+
+  // Session B tries to open "two" while Session A holds it -> refused cleanly.
+  const b = await createBotHarness({
+    agentDir,
+    workspace,
+    overrides: { lockDeps: { instanceId: "session-b" } },
+    replies: (_ctx, idx) =>
+      idx === 0
+        ? { kind: "tool", name: "bot_manage", args: { action: "delete", id: "one" } }
+        : { kind: "text", text: "Deleted myself." },
+  });
+
+  try {
+    await a.prompt("/resume_bot");
+    assert.equal(a.selectCalls.length, 1);
+    assert.equal(a.session().sessionFile, getSingleBotPaths(agentDir, "two").session);
+
+    const bInitialFile = b.session().sessionFile;
+    await b.prompt("/resume_bot two");
+    assert.equal(b.session().sessionFile, bInitialFile, "must not switch into locked bot");
+    assert.ok(b.notices.some((n) => n.level === "error" && n.text.includes("already open")));
+
+    // Session B switches into "one", deletes itself via bot_manage, executes ANOTHER tool call
+    // in the same session (must NOT throw "Bot does not exist"!), then runs /new + prompts cleanly!
+    await b.prompt("/resume_bot one");
+    const oneDir = getSingleBotPaths(agentDir, "one").dir;
+    assert.equal(b.session().sessionFile, getSingleBotPaths(agentDir, "one").session);
+
+    await b.prompt("Delete yourself");
+    assert.equal(existsSync(oneDir), true);
+    assert.equal(b.statuses.get(STATUS_KEY), undefined, "status badge cleared immediately on self-delete");
+
+    // Follow-up prompt with tool call inside tombstoned session works cleanly (CB-3 regression test).
+    await b.prompt("Follow-up turn after self-delete");
+
+    // Running /new after deferred self-delete removes bot files while letting new session persist cleanly (INV-G15 regression test).
+    await b.runtime.newSession();
+    assert.equal(store.getConfig("one"), undefined, "bot config removed on /new");
+    assert.equal(existsSync(getSingleBotPaths(agentDir, "one").config), false);
+    await b.prompt("Prompt inside fresh /new session must not throw ENOENT");
+
+    await b.dispose();
+
+    // Closing session A releases lock on "two" so another session can inspect it as unlocked.
+    const twoLock = getSingleBotPaths(agentDir, "two").lock;
+    assert.equal(existsSync(twoLock), true);
+    await a.dispose();
+    assert.equal(existsSync(twoLock), false);
+    // Verify package.json has zero cross-package dependencies on sibling pi-plugins packages.
+    const pkg = JSON.parse(readFileSync(join(resolve(import.meta.dirname, "../.."), "package.json"), "utf8")) as Record<string, any>;
+    assert.equal(pkg.dependencies, undefined);
+  } finally {
+    await a.dispose().catch(() => {});
+    await b.dispose().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});

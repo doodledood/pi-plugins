@@ -1,0 +1,189 @@
+# @doodledood/pi-bots
+
+Self-contained autonomous local Pi bots: each bot is a local folder under `~/.pi/agent/bots/<id>/` paired with one ongoing Pi session (`session.jsonl`). Open a bot with `/resume_bot` to make it active in that Pi tab — no background daemon, no database, and no dependency on any other extension in `pi-plugins`.
+
+While a bot's Pi tab is open, it runs its own crons and deterministic zero-token triggers (shell commands or `.mjs` scripts calling your `pi-mcp-adapter` MCP tools directly in-process), exchanges two-way messages with peer bots over atomic `inbox/` files, enforces flexible `allow`/`ask`/`deny` rules, and spins up proper persisted Pi worker sessions (`bot_session`) that notify it on `done`, `needs_input`, `problem`, `paused`, and `quiet` events.
+
+## Install
+
+Local clone:
+
+```bash
+pi install /absolute/path/to/pi-plugins/packages/extensions/bots
+```
+
+npm (after publication):
+
+```bash
+pi install npm:@doodledood/pi-bots
+```
+
+Only this extension from the Git bundle, in `~/.pi/agent/settings.json`:
+
+```json
+{
+  "packages": [
+    {
+      "source": "git:github.com/doodledood/pi-plugins@main",
+      "extensions": ["packages/extensions/bots/extensions/bots/index.ts"],
+      "skills": [],
+      "prompts": [],
+      "themes": []
+    }
+  ]
+}
+```
+
+Prime Agent (deliberately ref-less so `prime-agent package update` keeps tracking `main`):
+
+```json
+{
+  "packages": [
+    {
+      "source": "git:github.com/doodledood/pi-plugins",
+      "extensions": ["packages/extensions/bots/extensions/bots/index.ts"],
+      "skills": [],
+      "prompts": [],
+      "themes": []
+    }
+  ]
+}
+```
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `/resume_bot [name\|id]` | Switch the current Pi session into that bot's ongoing `session.jsonl` (and working directory). Opens an interactive picker when called with no argument or an ambiguous query. |
+| `/bots` | Interactive TUI panel to browse all bots, inspect active/offline state, triggers, worker sessions, and rules, create or edit bots, open bot or worker sessions, and delete bots (with target-named confirmation). |
+
+In an active bot session, Pi's status bar shows a quiet badge (`bot:<name>`, plus active worker count `<N>w` and paused-trigger alerts `<N>!` when non-zero). Non-bot Pi sessions are completely untouched: no bot system prompt, no rule checks, no status badge, and no MCP approval interception.
+
+## Tools (full owner/bot parity)
+
+Every setup and lifecycle action available in `/bots` is also exposed to bots through five schema-enforcing tools — so an autonomous `builder` bot can spin up, configure, wire triggers for, message, and delete specialist bots on its own:
+
+- **`bot_manage`** (`list | get | create | update | delete`) — validates schemas and IDs, initializes `bot.json`, `INSTRUCTIONS.md`, `MEMORY.md`, and a valid Pi v3 `session.jsonl` with the configured `cwd`, and refuses to delete a bot locked by another live Pi session.
+- **`bot_trigger`** (`list | add | update | remove | run_now`) — manages 5-field `cron`, `interval`, `once`, deterministic shell `command` (`exit` / `changed` SHA-256), and `.mjs` `script` triggers; reloads live timers immediately (including across sessions when `bot.json` changes on disk).
+- **`bot_rule`** (`list | add | remove | propose | set_policy`) — manages `allow` / `ask` / `deny` rules plus `defaultEffect` and `allowSelfRuleEdit` on both per-bot and `_shared` scopes.
+- **`bot_message`** (`{ to, message, replyTo? }`) — sends atomic messages to any peer bot's `inbox/` (delivered live if open, or queued in chronological order until opened). No artificial hop limit or cooldown; loop etiquette lives in editable `_shared/INSTRUCTIONS.md`.
+- **`bot_session`** (`start | send | respond | list | read | abort | stop | resume`) — spawns and orchestrates real persisted `pi --mode rpc --session` worker sessions stored as sidecar sessions under `<bot>/session/workers/<workerId>.jsonl` (so session-tree cost accounting such as `simple-statusline` counts worker spend automatically). Streams `done`, `needs_input` (including `ask_user_question` dialogs), `problem`, `paused`, and `quiet` events back to the bot; cleanly shuts down child processes on parent exit while preserving `.jsonl` files on disk for later `resume`.
+
+## Local files and environment variables
+
+All state lives under `$PI_CODING_AGENT_DIR/bots/` (default `~/.pi/agent/bots/`):
+
+- **`PI_CODING_AGENT_DIR`** — overrides the base Pi agent directory (default `~/.pi/agent`).
+- **`PI_BOT_WORKER=1`** — set automatically by `bot_session` on spawned child Pi RPC worker processes so workers run as normal Pi sessions without re-registering top-level bot commands, tools, or background loops.
+
+```text
+~/.pi/agent/bots/
+  _shared/
+    INSTRUCTIONS.md          # Editable default shared guidance (seed includes non-exclusive
+                             # bot_session + /figure-out / /auto defaults when manifest-dev exists)
+    rules.json               # Shared baseline policy (defaultEffect, allowSelfRuleEdit, rules[])
+    MEMORY.md                # Durable shared facts across all bots (auto-injected into prompt)
+  <bot-id>/
+    bot.json                 # Schema-validated bot metadata and triggers[] (schemaVersion: 1)
+    INSTRUCTIONS.md          # Bot-specific responsibilities and operating guidance
+    MEMORY.md                # Bot-specific durable memory (auto-injected; optional memory/*.md read on demand)
+    rules.json               # Optional per-bot rule overrides (evaluated before _shared/rules.json)
+    triggers/*.mjs           # Optional custom deterministic JS trigger scripts
+    inbox/*.json             # Atomic message envelopes from peer bots or interactive sessions
+    state/*.json             # Persisted trigger cursors, hashes, bounded history, worker registry
+    .lock                    # Single-owner PID + start-time + instance lock while open
+    session.jsonl            # This bot's one ongoing Pi session
+    session/workers/*.jsonl  # Persisted sidecar Pi sessions spawned via bot_session
+```
+
+The bot's system prompt snapshot is built at `session_start` (including `/reload`) and refreshed on `session_compact` — never carrying per-turn timestamps or volatile counts so provider prompt caches stay intact across turns.
+
+## Rules & autonomy
+
+Rules live solely in `_shared/rules.json` and optional per-bot `<id>/rules.json`, evaluated in order (per-bot rules → `_shared` rules when `inheritSharedRules: true` → `defaultEffect`).
+
+- **Fresh-install defaults:** `defaultEffect: "allow"` and `allowSelfRuleEdit: false`. Bots run autonomously out of the box without constant nagging, while any `ask` or `deny` rule you add holds against silent self-widening (widening rules or disabling `inheritSharedRules` prompts you inline, and direct `write`/`edit` to `rules.json` is blocked).
+- **Full autonomy:** Set `allowSelfRuleEdit: true` on `_shared/rules.json` or a trusted bot (such as a `builder` bot) via `/bots` or `bot_rule` so it can edit rules and policies without prompting.
+- **Strict mode:** Set `defaultEffect: "ask"` or `"deny"` on a bot and add scoped `allow` rules (for example `mcp:slack/slack_read_*` or `bash` with `match: "git status*"`).
+- **Trigger MCP calls (`origin: "script"`):** Background `.mjs` trigger calls to `ctx.mcp.call(...)` respect the exact same rule engine: `allow` runs silently, `deny` fails with the rule reason, and `ask` fails closed with an actionable error naming the rule to allow (never blocking a background timer on an interactive modal).
+
+## Optional integrations
+
+- **[pi-mcp-adapter](https://github.com/nicobailon/pi-mcp-adapter):** Enables zero-token `ctx.mcp.call(tool, args, server?)` inside `.mjs` triggers (through `pi-mcp-adapter:runtime-tool-call:v1`) and single-evaluation MCP rule brokering (`pi-mcp-adapter:tool-approval-request`). Without `pi-mcp-adapter`, everything else — bots, crons, shell triggers, rules on built-in tools, bot-to-bot messaging, and `bot_session` — works standalone.
+- **`manifest-dev`:** Editable `_shared/INSTRUCTIONS.md` recommends starting heavy coding/research `bot_session` runs with `/figure-out` or `/auto` *when `manifest-dev` is available*. This is an editable, non-exclusive default: bots remain free to use other session platforms or tools whenever instructed or appropriate.
+- **Coexistence with `slack-companion`:** `@doodledood/pi-bots` has zero coupling to `slack-companion`. If you install both packages and attach a custom Slack watcher trigger to a bot, avoid watching the same Slack thread in `slack-companion` at the same time so both do not reply to the same message.
+
+## Deterministic trigger recipes
+
+### 1. Shell `changed` watcher (zero tokens while output is unchanged)
+
+Add via `bot_trigger`:
+
+```json
+{
+  "action": "add",
+  "id": "watch-prs",
+  "kind": "command",
+  "intervalMs": 300000,
+  "mode": "changed",
+  "command": "gh pr list --state open --json number,title,reviewDecision",
+  "prompt": "Open PR status changed — check whether any PR needs attention:"
+}
+```
+
+Runs `gh pr list` every 5 minutes, hashes trimmed stdout with SHA-256, and wakes the bot **only** when the output changes.
+
+### 2. Zero-token `.mjs` MCP channel/thread watcher (no webhooks, no Slack App)
+
+Save to `~/.pi/agent/bots/<bot-id>/triggers/watch-channel.mjs` (requires `pi-mcp-adapter` with a Slack MCP server configured; if your bot uses `defaultEffect: "ask"`, add an `allow` rule for `mcp:slack/slack_read_channel`):
+
+```js
+// Polls a Slack channel every minute at zero LLM tokens and wakes the bot only on new messages.
+export default async function (ctx) {
+  const channelId = "C0123456789";
+  const args = { channel_id: channelId, limit: 20 };
+  if (ctx.state.lastCursor) args.oldest = ctx.state.lastCursor;
+
+  const raw = await ctx.mcp.call("slack_read_channel", args, "slack");
+  const timestamps = [...raw.matchAll(/\b(\d{10}\.\d{6})\b/g)].map((m) => m[1]);
+  const newest = timestamps.sort().at(-1);
+  if (!newest || newest === ctx.state.lastCursor) return;
+
+  ctx.saveState({ ...ctx.state, lastCursor: newest });
+  ctx.emit(`New activity in Slack channel ${channelId} (up to ts ${newest}):\n\n${raw}`);
+}
+```
+
+Register it with `bot_trigger`:
+
+```json
+{
+  "action": "add",
+  "id": "slack-channel",
+  "kind": "script",
+  "intervalMs": 60000,
+  "scriptPath": "watch-channel.mjs",
+  "prompt": "Review new channel messages and respond if they belong to your responsibilities."
+}
+```
+
+Edits to `watch-channel.mjs` take effect automatically on the next tick (cache-busted by `mtimeMs`).
+
+## Verify
+
+```bash
+npm run typecheck --workspace @doodledood/pi-bots
+npm run test --workspace @doodledood/pi-bots
+```
+
+Or through the repository verification harness:
+
+```bash
+scripts/verify drive bots
+```
+
+All tests run locally in isolated temporary directories with scripted fake models and fake MCP event listeners — zero network calls and zero API spend.
+
+## Uninstall
+
+Remove the package the way you installed it (`pi remove <source>`, or delete its entry from `~/.pi/agent/settings.json`). Your local bot definitions and sessions remain untouched under `~/.pi/agent/bots/` until you delete that folder explicitly.

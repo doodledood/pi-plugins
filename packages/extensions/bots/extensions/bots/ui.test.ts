@@ -1,0 +1,525 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { executePanelAction, type BotCommandsHandle } from "./commands.ts";
+import { BotLockManager } from "./locks.ts";
+import { escapeAppleScriptString } from "./notify.ts";
+import { createBotHarness } from "./pi-harness.ts";
+import { BotStore, getSingleBotPaths } from "./store.ts";
+import { BotsPanel, type BotsPanelAction, type BotsPanelSnapshot, type Paint } from "./ui.ts";
+
+const plainPaint: Paint = {
+  fg: (_c, text) => text,
+  bold: (text) => text,
+};
+
+/** Real ANSI SGR paint simulating live Pi Theme output so ANSI truncation bugs cannot hide. */
+const ansiPaint: Paint = {
+  fg: (c, text) => {
+    const code = c === "error" ? "31" : c === "success" ? "32" : c === "warning" ? "33" : c === "accent" ? "34" : "90";
+    return `\x1b[${code}m${text}\x1b[39m`;
+  },
+  bold: (text) => `\x1b[1m${text}\x1b[22m`,
+};
+
+function makeRichSnapshot(): BotsPanelSnapshot {
+  const now = "2026-12-07T12:00:00.000Z";
+  return {
+    activeBotId: "feature-checkout-orchestrator",
+    sharedRules: {
+      schemaVersion: 1,
+      defaultEffect: "allow",
+      allowSelfRuleEdit: false,
+      rules: [
+        { id: "r1", tool: "bash", match: "*rm -rf*", effect: "deny", note: "Block destructive rm" },
+        { id: "r2", tool: "mcp:slack/slack_send_message", effect: "ask", note: "Confirm channel sends" },
+      ],
+    },
+    bots: [
+      {
+        config: {
+          schemaVersion: 1,
+          id: "feature-checkout-orchestrator",
+          name: "Checkout Feature Orchestrator",
+          role: "Owns checkout refactor PRs, Slack updates, and child worker sessions",
+          cwd: "/workspace/checkout-service",
+          model: "anthropic/claude-opus-5-5",
+          thinking: "high",
+          inheritSharedRules: true,
+          triggers: [
+            { id: "slack-poll", kind: "script", enabled: true, intervalMs: 60_000, scriptPath: "slack.mjs" },
+            { id: "ci-watch", kind: "command", enabled: true, cron: "*/10 * * * *", command: "gh pr checks" },
+          ],
+          createdAt: now,
+          updatedAt: now,
+        },
+        active: true,
+        isCurrent: true,
+        lockPid: 123456,
+        inboxCount: 2,
+        pausedTriggerCount: 1,
+        triggerStates: {
+          "slack-poll": { schemaVersion: 1, errorStreak: 0, history: [] },
+          "ci-watch": {
+            schemaVersion: 1,
+            errorStreak: 5,
+            pausedForErrors: true,
+            lastError: "gh auth expired; run gh auth login",
+            history: [],
+          },
+        },
+        workers: [
+          {
+            schemaVersion: 1,
+            workerId: "w-a1b2c3d4",
+            label: "checkout-refactor",
+            cwd: "/workspace/checkout-service",
+            sessionFile: "/tmp/w-a1b2c3d4.jsonl",
+            status: "waiting_input",
+            createdAt: now,
+            updatedAt: now,
+            lastActivityAt: now,
+            pendingDialog: {
+              requestId: "dlg-9",
+              method: "select",
+              title: "Choose migration strategy",
+              options: ["Expand/contract", "Single PR"],
+              requestedAt: now,
+            },
+          },
+        ],
+        botRules: [{ id: "b1", tool: "mcp:slack/slack_read_channel", effect: "allow", note: "Zero-token polling" }],
+        effectiveDefaultEffect: "allow",
+        effectiveAllowSelfRuleEdit: false,
+      },
+      {
+        config: {
+          schemaVersion: 1,
+          id: "builder",
+          name: "Builder",
+          role: "Spins up project bots inheriting shared rules",
+          cwd: "/workspace",
+          inheritSharedRules: true,
+          triggers: [],
+          createdAt: now,
+          updatedAt: now,
+        },
+        active: true,
+        isCurrent: false,
+        lockPid: 99999,
+        inboxCount: 0,
+        pausedTriggerCount: 0,
+        triggerStates: {},
+        workers: [],
+        botRules: [],
+        effectiveDefaultEffect: "allow",
+        effectiveAllowSelfRuleEdit: true,
+      },
+      {
+        config: {
+          schemaVersion: 1,
+          id: "digest",
+          name: "Daily Digest",
+          role: "Summarizes overnight PRs and issues",
+          cwd: "/workspace",
+          inheritSharedRules: true,
+          triggers: [],
+          createdAt: now,
+          updatedAt: now,
+        },
+        active: false,
+        isCurrent: false,
+        inboxCount: 1,
+        pausedTriggerCount: 0,
+        triggerStates: {},
+        workers: [],
+        botRules: [],
+        effectiveDefaultEffect: "allow",
+        effectiveAllowSelfRuleEdit: false,
+      },
+    ],
+  };
+}
+
+function assertValidAnsiAndWidth(lines: string[], width: number, label: string): void {
+  for (const line of lines) {
+    assert.ok(visibleWidth(line) <= width, `${label} exceeded ${width} cols (${visibleWidth(line)}): ${line}`);
+    // Verify no split/unterminated CSI escape sequences (e.g. `\x1b[…`).
+    assert.doesNotMatch(line, /\x1b\[[^\x40-\x7e]*…/, `${label} sliced ANSI CSI sequence mid-token: ${JSON.stringify(line)}`);
+  }
+}
+
+test("BotsPanel renders strictly within width with real ANSI paint at 60/100/140 cols, wraps key hints, guards tabs, and requires explicit y on delete", async () => {
+  const widths = [60, 100, 140];
+
+  const emptySnap: BotsPanelSnapshot = {
+    bots: [],
+    sharedRules: { schemaVersion: 1, defaultEffect: "allow", allowSelfRuleEdit: false, rules: [] },
+  };
+  for (const paint of [plainPaint, ansiPaint]) {
+    for (const w of widths) {
+      const panel = new BotsPanel(() => emptySnap, async () => {}, () => {}, paint, () => {});
+      const lines = panel.render(w);
+      assertValidAnsiAndWidth(lines, w, `empty@${w}`);
+      const text = lines.join("\n");
+      assert.match(text, /No local bots configured yet/);
+      assert.match(text, /esc close/);
+      assert.doesNotMatch(text, /Triggers|Workers/);
+    }
+  }
+
+  const snap = makeRichSnapshot();
+  const fired: BotsPanelAction[] = [];
+  for (const paint of [plainPaint, ansiPaint]) {
+    for (const w of widths) {
+      fired.length = 0;
+      const panel = new BotsPanel(
+        () => snap,
+        async (a) => {
+          fired.push(a);
+        },
+        () => {},
+        paint,
+        () => {},
+      );
+
+      // List view: bot names, offline row, needs input, and esc close all visible even at 60 cols!
+      const listLines = panel.render(w);
+      assertValidAnsiAndWidth(listLines, w, `list@${w}`);
+      assert.match(listLines.join("\n"), /Checkout Feature Orchestrator/);
+      assert.match(listLines.join("\n"), /Daily Digest/);
+      assert.match(listLines.join("\n"), /offline/);
+      assert.match(listLines.join("\n"), /needs input/);
+      assert.match(listLines.join("\n"), /esc close/);
+
+      // Detail: triggers — pressing p/a/+ on triggers MUST NOT mutate rules; pressing t on paused trigger sends enabled:true!
+      panel.handleInput("i");
+      panel.handleInput("p");
+      panel.handleInput("a");
+      panel.handleInput("+");
+      assert.equal(fired.length, 0, "rule hotkeys must not fire on triggers tab");
+      panel.handleInput("j"); // select paused ci-watch
+      const trigLines = panel.render(w);
+      assertValidAnsiAndWidth(trigLines, w, `detail:triggers@${w}`);
+      assert.match(trigLines.join("\n"), /t unpause/);
+      assert.match(trigLines.join("\n"), /esc back/);
+      panel.handleInput("t");
+      assert.deepEqual(fired[0], { kind: "toggle_trigger", botId: "feature-checkout-orchestrator", triggerId: "ci-watch", enabled: true });
+      await new Promise((r) => setImmediate(r));
+
+      // Detail: workers
+      panel.handleInput("\t");
+      const workerLines = panel.render(w);
+      assertValidAnsiAndWidth(workerLines, w, `detail:workers@${w}`);
+      assert.match(workerLines.join("\n"), /checkout-refactor/);
+      assert.match(workerLines.join("\n"), /needs input/);
+
+      // Detail: rules — shows bot rule note + inherited shared rules!
+      panel.handleInput("\t");
+      const ruleLines = panel.render(w);
+      assertValidAnsiAndWidth(ruleLines, w, `detail:rules@${w}`);
+      assert.match(ruleLines.join("\n"), w >= 100 ? /Zero-token polling/ : /Zero-token/);
+      assert.match(ruleLines.join("\n"), /Inherited shared rules/);
+
+      // Confirm delete from detail: reflexive Enter must NOT delete; Escape returns to detail!
+      fired.length = 0;
+      panel.handleInput("d");
+      const delLines = panel.render(w);
+      assertValidAnsiAndWidth(delLines, w, `confirm-delete@${w}`);
+      assert.match(delLines.join("\n"), /Checkout Feature Orchestrator/);
+      assert.match(delLines.join("\n"), /feature-checkout-orchestrator/);
+      assert.match(delLines.join("\n"), /y delete/);
+      panel.handleInput("\r"); // Enter ignored
+      assert.equal(fired.length, 0, "reflexive Enter must not confirm permanent deletion");
+      panel.handleInput("n");
+      assert.equal(panel.mode, "detail", "cancelling confirm-delete returns to detail view");
+
+      // Back to list, select locked Builder (PID 99999), press d -> refuses with PID!
+      panel.handleInput("\x1b");
+      panel.handleInput("j");
+      panel.handleInput("d");
+      const lockedLines = panel.render(w);
+      assertValidAnsiAndWidth(lockedLines, w, `locked-delete@${w}`);
+      assert.match(lockedLines.join("\n"), /Cannot delete active bot/);
+      assert.match(lockedLines.join("\n"), /PID 99999/);
+      panel.handleInput("y");
+      assert.equal(fired.length, 0, "locked bot cannot be deleted");
+
+      // Shared rules view
+      panel.handleInput("n");
+      panel.handleInput("s");
+      const sharedLines = panel.render(w);
+      assertValidAnsiAndWidth(sharedLines, w, `shared@${w}`);
+      assert.match(sharedLines.join("\n"), /Shared rules/);
+      assert.match(sharedLines.join("\n"), /esc back/);
+    }
+  }
+});
+
+test("BotsPanel scrolls long bot lists keeping selection and footer visible, and clamps cursor after rule deletion", () => {
+  const now = "2026-12-07T12:00:00.000Z";
+  const sharedRules = {
+    schemaVersion: 1 as const,
+    defaultEffect: "allow" as const,
+    allowSelfRuleEdit: false,
+    rules: [
+      { id: "r1", tool: "bash", effect: "ask" as const },
+      { id: "r2", tool: "write", effect: "deny" as const },
+    ],
+  };
+  const snap: BotsPanelSnapshot = {
+    sharedRules,
+    bots: Array.from({ length: 12 }, (_, i) => ({
+      config: {
+        schemaVersion: 1 as const,
+        id: `bot-${String(i).padStart(2, "0")}`,
+        name: `Bot ${i}`,
+        role: `Role for bot ${i}`,
+        cwd: "/tmp",
+        inheritSharedRules: true,
+        triggers: [],
+        createdAt: now,
+        updatedAt: now,
+      },
+      active: false,
+      isCurrent: false,
+      inboxCount: 0,
+      pausedTriggerCount: 0,
+      triggerStates: {},
+      workers: [],
+      botRules: [],
+      effectiveDefaultEffect: "allow" as const,
+      effectiveAllowSelfRuleEdit: false,
+    })),
+  };
+
+  const panel = new BotsPanel(() => snap, async () => {}, () => {}, plainPaint, () => {}, () => 16);
+  for (let i = 0; i < 10; i++) panel.handleInput("j");
+  const lines = panel.render(80);
+  const text = lines.join("\n");
+  assert.match(text, /Bot 10/, "selected item near end of long list stays scrolled into view");
+  assert.match(text, /↑ \d+ more/, "top overflow marker shown");
+  assert.match(text, /esc close/, "footer stays pinned on screen");
+
+  // Shared rule cursor clamping after deleting last rule.
+  panel.handleInput("s");
+  panel.handleInput("j"); // index 1 (last rule)
+  sharedRules.rules.pop();
+  panel.refresh();
+  assert.equal(panel.sharedRuleIdx, 0, "sharedRuleIdx clamped after deleting last rule");
+
+  // Tight terminal height + wrapped multi-line error feedback still keeps BOTH selected item AND pinned footer (`esc back`) visible and adds truncation ellipsis!
+  const tightSnap: BotsPanelSnapshot = {
+    ...makeRichSnapshot(),
+    notice: {
+      level: "error",
+      text: "Very long multi-line error message explaining why a rule or config file failed to load cleanly across narrow viewports so feedback wraps onto multiple rows without pushing the footer off screen.",
+    },
+  };
+  const tightPanel = new BotsPanel(() => tightSnap, async () => {}, () => {}, plainPaint, () => {}, () => 17);
+  tightPanel.handleInput("i");
+  tightPanel.handleInput("\t");
+  tightPanel.handleInput("\t"); // detail:rules
+  const tightLines = tightPanel.render(60);
+  const tightText = tightLines.join("\n");
+  assert.ok(tightLines.length <= 17);
+  assert.match(tightText, /mcp:slack\/slack_read_channel/, "selected rule must never be displaced by ↑ marker under tight height");
+  assert.match(tightText, /esc back/, "pinned footer never sliced off under tight height + wrapped feedback");
+
+  // Inherited shared rules are scrollable with j/k when exceeding viewport!
+  const manySharedSnap = makeRichSnapshot();
+  manySharedSnap.sharedRules.rules = Array.from({ length: 8 }, (_, idx) => ({
+    id: `sr-${idx}`,
+    tool: `mcp:svc/tool_${idx}`,
+    effect: "ask" as const,
+  }));
+  const scrollRulesPanel = new BotsPanel(() => manySharedSnap, async () => {}, () => {}, plainPaint, () => {}, () => 19);
+  scrollRulesPanel.handleInput("i");
+  scrollRulesPanel.handleInput("\t");
+  scrollRulesPanel.handleInput("\t");
+  for (let i = 0; i < 8; i++) scrollRulesPanel.handleInput("j");
+  assert.match(scrollRulesPanel.render(100).join("\n"), /mcp:svc\/tool_7/, "j scrolls into inherited shared rules");
+
+  // Long worker label at 51/60 cols never clips "needs input", and errored worker shows lastError!
+  const workerEdgeSnap = makeRichSnapshot();
+  workerEdgeSnap.bots[0]!.workers = [
+    {
+      ...workerEdgeSnap.bots[0]!.workers[0]!,
+      label: "checkout-refactor-payment-migration-long-name",
+    },
+    {
+      schemaVersion: 1,
+      workerId: "w-deadbeef",
+      label: "nightly-audit",
+      cwd: "/workspace",
+      sessionFile: "/tmp/w-deadbeef.jsonl",
+      status: "error",
+      createdAt: "2026-12-07T12:00:00.000Z",
+      updatedAt: "2026-12-07T12:00:00.000Z",
+      lastActivityAt: "2026-12-07T12:00:00.000Z",
+      lastError: "Process exited with code 1:\n401 unauthorized\rdetail",
+    },
+  ];
+  const workerEdgePanel = new BotsPanel(() => workerEdgeSnap, async () => {}, () => {}, ansiPaint, () => {});
+  workerEdgePanel.handleInput("i");
+  workerEdgePanel.handleInput("\t"); // detail:workers
+  for (const w of [51, 60]) {
+    const rendered = workerEdgePanel.render(w);
+    assertValidAnsiAndWidth(rendered, w, `workerEdge@${w}`);
+    for (const row of rendered) {
+      assert.doesNotMatch(row, /[\r\n]/, "rendered TUI row must never contain embedded CR/LF");
+    }
+    const txt = rendered.join("\n");
+    assert.match(txt, /needs input/, `worker status must not clip at ${w} cols`);
+    assert.match(txt, w >= 60 ? /401 unauthorized/ : /401 unauth/, `errored worker must show lastError at ${w} cols`);
+  }
+
+  // AppleScript escaping slices BEFORE escaping and normalizes bare CR so trailing quotes never produce a dangling backslash.
+  const tricky = `${"a".repeat(239)}"tail\rbare`;
+  const escaped = escapeAppleScriptString(tricky);
+  assert.equal(escaped.endsWith('\\"'), true, "quote at char 240 stays properly escaped, never dangling backslash");
+  assert.doesNotMatch(escaped, /[\r\n]/);
+
+  // inheritSharedRules=false without bot overrides displays `(default)`, never `(shared)`!
+  const detachedSnap = makeRichSnapshot();
+  detachedSnap.bots[0]!.config.inheritSharedRules = false;
+  const detachedPanel = new BotsPanel(() => detachedSnap, async () => {}, () => {}, plainPaint, () => {});
+  detachedPanel.handleInput("i");
+  detachedPanel.handleInput("\t");
+  detachedPanel.handleInput("\t");
+  const detachedText = detachedPanel.render(100).join("\n");
+  assert.match(detachedText, /Default: allow \(default\) · Self-edit: off \(default\) · Inherit shared: no/);
+  assert.doesNotMatch(detachedText, /\(shared\)/);
+});
+
+test("executePanelAction supports create_bot, edit_bot (incl. thinking + Escape cancel), rules/policy toggles, and trigger toggle", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-actions-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  const locks = new BotLockManager({ instanceId: "act-1" });
+  const handle: BotCommandsHandle = {
+    store,
+    locks,
+    now: Date.now,
+    getActiveBotId: () => undefined,
+    getTriggerScheduler: () => undefined,
+    getWorkerSupervisor: () => undefined,
+    notify: () => {},
+    refreshStatusBadge: () => {},
+  };
+
+  let hiddenCalls = 0;
+  const withHidden = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    hiddenCalls++;
+    return await fn();
+  };
+
+  // 1. Create bot cancelled on step 2 (Escape returns undefined) creates nothing!
+  const cancelCtx = {
+    cwd: workspace,
+    hasUI: true,
+    ui: {
+      input: async (title: string) => (title.includes("New bot id") ? "aborted" : undefined),
+      select: async () => undefined,
+    },
+  } as any;
+  const cancelRes = await executePanelAction(handle, { kind: "create_bot" }, cancelCtx, withHidden);
+  assert.match(cancelRes.feedback?.text ?? "", /cancelled/i);
+  assert.equal(store.getConfig("aborted"), undefined);
+  assert.equal(hiddenCalls, 1);
+
+  // 2. Create bot cleanly, then edit role + model + thinking!
+  const createAnswers = ["ops", "Ops", "Monitors prod", workspace];
+  const createCtx = {
+    cwd: workspace,
+    hasUI: true,
+    ui: { input: async () => createAnswers.shift() },
+  } as any;
+  await executePanelAction(handle, { kind: "create_bot" }, createCtx, withHidden);
+  assert.ok(store.getConfig("ops"));
+
+  const editInputs = ["Incident owner", "anthropic/claude-opus-5-5"];
+  const editCtx = {
+    cwd: workspace,
+    hasUI: true,
+    ui: {
+      input: async () => editInputs.shift(),
+      select: async () => "high",
+    },
+  } as any;
+  await executePanelAction(handle, { kind: "edit_bot", botId: "ops" }, editCtx, withHidden);
+  const afterEdit = store.requireConfig("ops");
+  assert.equal(afterEdit.role, "Incident owner");
+  assert.equal(afterEdit.model, "anthropic/claude-opus-5-5");
+  assert.equal(afterEdit.thinking, "high");
+
+  // 3. Cycle defaultEffect & toggle allowSelfRuleEdit & add/remove rule.
+  await executePanelAction(handle, { kind: "cycle_default_effect", scope: "bot", botId: "ops" }, editCtx, withHidden);
+  assert.equal(store.readBotRules("ops").defaultEffect, "ask");
+  await executePanelAction(handle, { kind: "toggle_self_rule_edit", scope: "bot", botId: "ops" }, editCtx, withHidden);
+  assert.equal(store.readBotRules("ops").allowSelfRuleEdit, true);
+
+  const ruleInputs = ["bash", "*git*"];
+  const ruleCtx = {
+    cwd: workspace,
+    hasUI: true,
+    ui: { input: async () => ruleInputs.shift(), select: async () => "allow" },
+  } as any;
+  await executePanelAction(handle, { kind: "add_rule", scope: "bot", botId: "ops" }, ruleCtx, withHidden);
+  const addedRule = store.readBotRules("ops").rules[0]!;
+  assert.equal(addedRule.tool, "bash");
+  await executePanelAction(handle, { kind: "remove_rule", scope: "bot", botId: "ops", ruleId: addedRule.id }, ruleCtx, withHidden);
+  assert.equal(store.readBotRules("ops").rules.length, 0);
+
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("/bots active-bot self-deletion switches to a detached session outside the deleted bot dir so subsequent prompts never throw ENOENT (INV-G15)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d5-ui-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "selfdel", name: "SelfDel", role: "To be deleted via /bots", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "selfdel");
+
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    ui: {
+      onCustom: async (factory) => {
+        const tui = { terminal: { rows: 30, columns: 100 }, requestRender() {} };
+        const theme = { fg: (_c: any, t: string) => t, bold: (t: string) => t };
+        await new Promise<void>((resolve) => {
+          const comp = factory(tui, theme, {}, () => resolve()) as BotsPanel;
+          comp.handleInput("d");
+          comp.handleInput("y");
+        });
+      },
+    },
+  });
+
+  try {
+    assert.equal(h.session().sessionFile, bp.session);
+    await h.prompt("/bots");
+    assert.notEqual(h.session().sessionFile, bp.session);
+    assert.equal(existsSync(bp.dir), false, "active bot directory deleted cleanly");
+    assert.ok(h.notices.some((n) => n.text.includes('Deleted bot "selfdel"')), "post-switch confirmation delivered via nextCtx");
+    // Critical INV-G15 check: prompting in the replacement session MUST persist cleanly with ZERO ENOENT!
+    await h.prompt("Continue working in fresh session after deleting active bot");
+    assert.equal(h.calls.length, 1);
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
