@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { STATUS_KEY } from "./index.ts";
-import { createBotHarness, systemText, TEST_PROVIDER, ALT_MODEL } from "./pi-harness.ts";
-import { BotStore, getSingleBotPaths } from "./store.ts";
+import { createBotHarness, systemText, TEST_PROVIDER, TEST_MODEL, ALT_MODEL } from "./pi-harness.ts";
+import { BotStore, getBotPaths, getSingleBotPaths } from "./store.ts";
 
 test("standalone Pi session: non-bot sessions get no bot prompt or statusline badge, and bot_manage CRUD works end-to-end", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-bots-d1-"));
@@ -20,7 +20,7 @@ test("standalone Pi session: non-bot sessions get no bot prompt or statusline ba
   const h = await createBotHarness({
     agentDir,
     workspace,
-    replies: () => {
+    replies: (ctx) => {
       step++;
       if (step === 1) {
         return {
@@ -35,6 +35,29 @@ test("standalone Pi session: non-bot sessions get no bot prompt or statusline ba
             model: `${TEST_PROVIDER}/${ALT_MODEL.id}`,
             thinking: "high",
             instructions: "Own feature delivery.",
+          },
+        };
+      }
+      const lastMsg = ctx.messages[ctx.messages.length - 1];
+      const lastText =
+        lastMsg?.role === "user"
+          ? typeof lastMsg.content === "string"
+            ? lastMsg.content
+            : Array.isArray(lastMsg.content)
+              ? lastMsg.content.map((b) => (b.type === "text" ? b.text : "")).join("")
+              : ""
+          : "";
+      if (lastText.includes("Turn 8 self-edit")) {
+        return {
+          kind: "tool",
+          name: "bot_manage",
+          args: {
+            action: "update",
+            id: "alpha",
+            name: "Alpha Self",
+            model: `${TEST_PROVIDER}/${ALT_MODEL.id}`,
+            thinking: "high",
+            instructions: "Self-updated rule 42.",
           },
         };
       }
@@ -80,17 +103,75 @@ test("standalone Pi session: non-bot sessions get no bot prompt or statusline ba
     assert.match(sys1, /Own feature delivery\./);
     assert.equal(sys1, sys2, "consecutive turns must emit byte-identical system prompt");
 
-    // Updating MEMORY.md on disk does not mutate prompt mid-window until compaction/reload.
+    // Updating MEMORY.md, INSTRUCTIONS.md, _shared/INSTRUCTIONS.md, or peer bots on disk
+    // is picked up IMMEDIATELY on the very next turn without /reload — and consecutive unchanged
+    // turns right after stay byte-identical again (cache-safe).
     writeFileSync(bp.memory, "# Alpha Memory\n\nRemembered fact XYZ.\n", "utf8");
-    await h.prompt("Turn 3 before reload");
-    assert.equal(systemText(h.calls[beforeCalls + 2]!.context), sys1, "memory edit mid-window does not churn prompt");
+    await h.prompt("Turn 3 after memory edit");
+    const sys3 = systemText(h.calls[beforeCalls + 2]!.context);
+    assert.match(sys3, /Remembered fact XYZ\./);
 
-    // Reload refreshes the snapshot cleanly.
-    await h.session().reload();
-    await h.prompt("Turn 4 after reload");
-    assert.match(systemText(h.calls[beforeCalls + 3]!.context), /Remembered fact XYZ\./);
+    await h.prompt("Turn 4 unchanged after edit");
+    const sys4 = systemText(h.calls[beforeCalls + 3]!.context);
+    assert.equal(sys4, sys3, "unchanged turns after an edit stay byte-identical");
+
+    // Editing _shared/INSTRUCTIONS.md and adding a peer bot are also picked up immediately.
+    const sharedPaths = getBotPaths(agentDir);
+    writeFileSync(sharedPaths.sharedInstructions, "# Shared\n\nAlways cite sources.\n", "utf8");
+    store.createBot({ id: "beta", name: "Beta", role: "Helper peer", cwd: workspace });
+    await h.prompt("Turn 5 after shared + peer edit");
+    const sys5 = systemText(h.calls[beforeCalls + 4]!.context);
+    assert.match(sys5, /Always cite sources\./);
+    assert.match(sys5, /`beta` \(Beta\): Helper peer/);
+
+    // Updating bot.json (name, thinking, instructions) applies immediately without /reload.
+    store.updateBot("alpha", {
+      name: "Alpha Prime",
+      thinking: "low",
+      instructions: "Own end-to-end delivery.",
+    });
+    await h.prompt("Turn 6 after config edit");
+    const sys6 = systemText(h.calls[beforeCalls + 5]!.context);
+    assert.match(sys6, /persistent Pi bot \*\*Alpha Prime\*\*/);
+    assert.match(sys6, /Own end-to-end delivery\./);
+    assert.equal(h.session().thinkingLevel, "low");
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Alpha Prime");
+
+    // Updating bot.json model switches live model immediately without /reload.
+    store.updateBot("alpha", { model: `${TEST_PROVIDER}/${TEST_MODEL.id}` });
+    await h.prompt("Turn 6b after model edit");
+    assert.equal(h.session().model?.id, TEST_MODEL.id);
+
+    // Manual model/thinking changes by the user (without editing bot.json) are NOT clobbered.
+    await h.session().setModel(ALT_MODEL);
+    h.session().setThinkingLevel("medium");
+    await h.prompt("Turn 7 keeps manual overrides");
+    assert.equal(h.session().model?.id, ALT_MODEL.id);
+    assert.equal(h.session().thinkingLevel, "medium");
+
+    // Bot editing itself via bot_manage update applies immediately without /reload.
+    await h.prompt("Turn 8 self-edit via tool");
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Alpha Self");
+    assert.equal(h.session().model?.id, ALT_MODEL.id);
+    assert.equal(h.session().thinkingLevel, "high");
+    await h.prompt("Turn 9 observes self-edited instructions");
+    assert.match(systemText(h.calls[h.calls.length - 1]!.context), /Self-updated rule 42\./);
   } finally {
     await h.dispose();
+  }
+
+  // Closing and reopening in a brand-new Pi session resumes the exact same continuous session.jsonl.
+  const h2 = await createBotHarness({ agentDir, workspace });
+  try {
+    await h2.prompt("/resume_bot alpha");
+    const bp = getSingleBotPaths(agentDir, "alpha");
+    assert.equal(h2.session().sessionFile, bp.session);
+    const persisted = readFileSync(bp.session, "utf8");
+    assert.match(persisted, /Turn 1/);
+    assert.match(persisted, /Turn 9 observes self-edited instructions/);
+    assert.ok(h2.session().messages.length > 0, "resumed session must load prior continuous conversation history");
+  } finally {
+    await h2.dispose();
     rmSync(root, { recursive: true, force: true });
   }
 });

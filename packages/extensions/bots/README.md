@@ -96,7 +96,9 @@ All state lives under `$PI_CODING_AGENT_DIR/bots/` (default `~/.pi/agent/bots/`)
     session/workers/*.jsonl  # Persisted sidecar Pi sessions spawned via bot_session
 ```
 
-The bot's system prompt snapshot is built at `session_start` (including `/reload`) and refreshed on `session_compact` — never carrying per-turn timestamps or volatile counts so provider prompt caches stay intact across turns.
+Changes to `INSTRUCTIONS.md`, `_shared/INSTRUCTIONS.md`, `MEMORY.md`, `_shared/MEMORY.md`, `bot.json` (`name`, `role`, `model`, `thinking`, `triggers`), `rules.json`, `.mjs` triggers, or the peer bot roster are picked up automatically without `/reload` (including when a bot edits itself). Whenever nothing on disk changed, the system prompt remains byte-identical across consecutive turns — never carrying per-turn timestamps or volatile counts — so provider prompt caches stay intact. Changing `cwd` applies immediately to new `bot_session` workers and triggers, and takes effect for the active tab's built-in file/shell tools on the next `/resume_bot` or `/reload`.
+
+Single-instance guarantee: opening a bot acquires an atomic link-published `<bot-id>/.lock` (`pid` + process start time + instance ID). Only one active Pi session per bot can run at a time on a machine; stale locks from crashed processes are reclaimed automatically, while a second live tab is refused cleanly so two tabs never race on `session.jsonl` or duplicate triggers. Every `/resume_bot <name|id>` always resumes that bot's single continuous `session.jsonl`.
 
 ## Rules & autonomy
 
