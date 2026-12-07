@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "defaultEffect": "allow",
+  "allowSelfRuleEdit": false,
+  "rules": [
+    {
+      "id": "allow-slack-self-dm",
+      "tool": "*slack_send_message",
+      "match": "*\"channel_id\":\"D_YOUR_SELF_DM_CHANNEL_ID\"*",
+      "effect": "allow",
+      "note": "Allow bots to message the owner in their private self-DM (hey bot, alerts)"
+    },
+    {
+      "id": "ask-slack-send-others",
+      "tool": "*slack_send_message*",
+      "effect": "ask",
+      "note": "Hard gate: require owner approval before sending Slack messages outside the owner's self-DM"
+    },
+    {
+      "id": "ask-slack-schedule",
+      "tool": "*slack_schedule_message*",
+      "effect": "ask",
+      "note": "Ask the owner before scheduling any Slack message"
+    },
+    {
+      "id": "ask-slack-react",
+      "tool": "*slack_add_reaction*",
+      "effect": "ask",
+      "note": "Ask the owner before adding Slack reactions"
+    },
+    {
+      "id": "ask-slack-draft",
+      "tool": "*slack_send_message_draft*",
+      "effect": "ask",
+      "note": "Draft in Pi by default; ask the owner before saving a Slack draft"
+    }
+  ]
+}

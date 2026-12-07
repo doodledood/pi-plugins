@@ -6,7 +6,9 @@
   "defaultBotId": "chief-of-staff",
   "minPollIntervalMs": 90000,
   "selfDmMinPollIntervalMs": 18000,
-  "selfDmThreadMaxAgeHours": 72,
+  "selfDmThreadMaxAgeHours": 24,
+  "selfDmBotPostMaxAgeHours": 4,
+  "selfDmMaxActiveThreads": 10,
   "trackedThreadsRefreshMs": 600000,
   "trackedThreadsPollEveryNTicks": 2,
   "maxTrackedThreads": 10,
@@ -21,7 +23,8 @@
     "model": "google/gemini-2.5-flash",
     "thinking": "off",
     "timeoutMs": 35000,
-    "extraExtensions": []
+    "extraExtensions": [],
+    "fallbackModels": []
   },
   "noiseBotUserIds": [],
   "noiseBotNames": [

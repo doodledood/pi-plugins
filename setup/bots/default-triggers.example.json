@@ -40,5 +40,15 @@
     "timeoutMs": 45000,
     "pauseAfterErrors": 5,
     "fleetLease": true
+  },
+  {
+    "id": "pr-watch",
+    "name": "GitHub PR watcher",
+    "kind": "script",
+    "intervalMs": 180000,
+    "scriptPath": "/ABSOLUTE/PATH/TO/.pi/agent/bots/_shared/pr-watch.mjs",
+    "enabled": true,
+    "timeoutMs": 60000,
+    "pauseAfterErrors": 5
   }
 ]
