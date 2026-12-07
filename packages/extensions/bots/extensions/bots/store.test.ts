@@ -161,3 +161,40 @@ test("default _shared/rules.json starts permissive with allowSelfRuleEdit=false 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("optional _shared/default-triggers.json auto-seeds new bots and fails loud without partial dirs on invalid schema", () => {
+  const { root, agentDir, projectDir } = makeTempWorkspace();
+  try {
+    const store = new BotStore(agentDir);
+    store.ensureShared();
+    writeFileSync(
+      store.paths().sharedDefaultTriggers,
+      JSON.stringify([
+        {
+          id: "memory-prune",
+          name: "Weekly memory prune",
+          kind: "cron",
+          cron: "0 18 * * 0",
+          prompt: "Tidy MEMORY.md.",
+          enabled: true,
+        },
+      ]),
+      "utf8",
+    );
+
+    const created = store.createBot({ id: "ops", name: "Ops", role: "Operations", cwd: projectDir });
+    assert.equal(created.triggers.length, 1);
+    assert.equal(created.triggers[0]?.id, "memory-prune");
+    assert.equal(created.triggers[0]?.kind, "cron");
+
+    // Invalid default-triggers.json fails loud and leaves no partial bot folder behind.
+    writeFileSync(store.paths().sharedDefaultTriggers, JSON.stringify([{ id: "bad", kind: "cron" }]), "utf8");
+    assert.throws(
+      () => store.createBot({ id: "broken-seed", name: "Broken", role: "Test", cwd: projectDir }),
+      ValidationError,
+    );
+    assert.equal(existsSync(getSingleBotPaths(agentDir, "broken-seed").dir), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

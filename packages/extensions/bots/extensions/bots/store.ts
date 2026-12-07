@@ -46,6 +46,7 @@ export interface BotPaths {
   sharedInstructions: string;
   sharedRules: string;
   sharedMemory: string;
+  sharedDefaultTriggers: string;
 }
 
 export interface SingleBotPaths {
@@ -113,6 +114,7 @@ export function getBotPaths(agentDir: string): BotPaths {
     sharedInstructions: join(sharedDir, "INSTRUCTIONS.md"),
     sharedRules: join(sharedDir, "rules.json"),
     sharedMemory: join(sharedDir, "MEMORY.md"),
+    sharedDefaultTriggers: join(sharedDir, "default-triggers.json"),
   };
 }
 
@@ -743,6 +745,29 @@ export class BotStore {
     return botRules;
   }
 
+  readSharedDefaultTriggers(): BotTrigger[] {
+    const file = this.paths().sharedDefaultTriggers;
+    if (!existsSync(file)) return [];
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(file, "utf8"));
+    } catch (error) {
+      throw new ValidationError(`Invalid JSON in ${file}: ${(error as Error).message}`);
+    }
+    if (!Array.isArray(raw)) {
+      throw new ValidationError(`${file} must be a JSON array of trigger definitions.`);
+    }
+    const triggers = raw.map(parseTrigger);
+    const seen = new Set<string>();
+    for (const t of triggers) {
+      if (seen.has(t.id)) {
+        throw new ValidationError(`Duplicate trigger id "${t.id}" in ${file}.`);
+      }
+      seen.add(t.id);
+    }
+    return triggers;
+  }
+
   createBot(input: CreateBotInput): BotConfig {
     const id = assertValidBotId(input.id);
     if (this.tombstones.has(id)) {
@@ -761,6 +786,7 @@ export class BotStore {
     const inheritSharedRules = input.inheritSharedRules ?? true;
 
     this.ensureShared();
+    const defaultTriggers = this.readSharedDefaultTriggers();
     const bp = this.botPaths(id);
     if (existsSync(bp.config)) {
       throw new ValidationError(`Bot "${id}" already exists.`);
@@ -781,7 +807,7 @@ export class BotStore {
       ...(model !== undefined ? { model } : {}),
       ...(thinking !== undefined ? { thinking } : {}),
       inheritSharedRules,
-      triggers: [],
+      triggers: defaultTriggers,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
