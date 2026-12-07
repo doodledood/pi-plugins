@@ -100,3 +100,21 @@ export function validateEmbeddedConventions({ agentsText, conventionsText }) {
 export function isRuntimeStateName(name) {
   return name === "sessions" || /^(mcp-oauth|mcp-cache|mcp-npx-cache|pi-debug|pi-crash)/.test(name);
 }
+
+/**
+ * Pattern-based check for real-looking Slack user, channel, DM, group, or enterprise IDs
+ * (e.g. `U0...`, `D0...`, `C0...`, `G0...`, `W0...`, `E0...`, `T0...`) so public setup templates
+ * only ever ship explicit placeholders like `U_YOUR_SLACK_USER_ID` or `D_YOUR_SELF_DM_CHANNEL_ID`.
+ */
+const REAL_LOOKING_SLACK_ID_RE = /(?<![A-Za-z0-9_])[CDGEUTW][0-9][A-Z0-9]{7,11}(?![A-Za-z0-9_])/g;
+
+export function findHardcodedSlackIds(text) {
+  const hits = [];
+  const lines = String(text ?? "").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    for (const match of lines[i].matchAll(REAL_LOOKING_SLACK_ID_RE)) {
+      hits.push({ line: i + 1, id: match[0] });
+    }
+  }
+  return hits;
+}

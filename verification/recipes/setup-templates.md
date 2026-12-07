@@ -15,9 +15,11 @@ secrets left as placeholders.
 ## Scenarios
 
 ### structure
-Run: `node scripts/verify-structure.mjs`
-Proves: the setup templates name the same extensions and themes as the root manifest, and the
-setup agents and skills listed there exist.
+Run: `npm run verify:structure`
+Proves: the script tests (including portable `setup/bots/` trigger template tests) pass, every
+install surface lists the same extensions, themes, skills, and setup files, `setup/bots/*.mjs`
+templates parse cleanly and contain no hardcoded Slack IDs or workplace terms, and the lockfile
+matches the manifests.
 
 ## Gotchas
 

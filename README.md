@@ -100,6 +100,7 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
 | `setup/configs/*.json` | `~/.pi/agent/` | The matching extension/config is selected |
 | `setup/agents/*.md` | `~/.pi/agent/agents/` | The matching agent override is selected |
 | `setup/skills/*` | `~/.agents/skills/` | The matching global skill is selected |
+| `setup/bots/*` | `~/.pi/agent/bots/_shared/` | `@doodledood/pi-bots` triggers, hard-gated Slack rules, or fleet playbook are selected; fill local Slack IDs privately |
 | `setup/install-external-skills.sh` | Shared global skills for Claude Code, Codex, and Pi | The upstream design skill selection is wanted |
 | `setup/AGENTS.md` | `~/.agents/AGENTS.md`, with `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` as symlinks onto it | Aviram's operating posture is selected; an existing file at a symlink path is backed up first |
 | `setup/CODING_CONVENTIONS.md` | `~/.agents/CODING_CONVENTIONS.md` | Always, whenever `AGENTS.md` is copied — it references this file by name |

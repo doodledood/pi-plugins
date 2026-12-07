@@ -1,6 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readlinkSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { isRuntimeStateName, validateEmbeddedConventions, validateLocalSettings } from "./verify-structure-helpers.mjs";
+import { findHardcodedSlackIds, isRuntimeStateName, validateEmbeddedConventions, validateLocalSettings } from "./verify-structure-helpers.mjs";
 
 const root = process.cwd();
 const errors = [];
@@ -269,6 +270,7 @@ const replicationSources = [
   "setup/configs/*.json",
   "setup/agents/*.md",
   "setup/skills/*",
+  "setup/bots/*",
   "setup/AGENTS.md",
   "setup/CODING_CONVENTIONS.md",
   "setup/auth.example.json",
@@ -300,6 +302,31 @@ for (const name of expectedSetupAgents) {
 
 for (const path of walkFiles(join(root, "packages"), (p) => p.endsWith(".json"))) readJson(path);
 for (const path of walkFiles(join(root, "setup"), (p) => p.endsWith(".json"))) readJson(path);
+
+const setupBotsDir = join(root, "setup", "bots");
+if (existsSync(setupBotsDir)) {
+  const botsReadmePath = join(setupBotsDir, "README.md");
+  mustExist(botsReadmePath);
+  const botsReadme = existsSync(botsReadmePath) ? readFileSync(botsReadmePath, "utf8") : "";
+  for (const full of walkFiles(setupBotsDir, () => true).sort()) {
+    const relFromBots = full.slice(setupBotsDir.length + 1);
+    if (relFromBots !== "README.md" && !botsReadme.includes(`\`${relFromBots}\``)) {
+      errors.push(`setup/bots/README.md: missing documentation entry for ${relFromBots}`);
+    }
+    if (relFromBots.endsWith(".mjs")) {
+      try {
+        execFileSync(process.execPath, ["--check", full], { stdio: "pipe" });
+      } catch (error) {
+        const stderr = String(error?.stderr ?? error?.message ?? "").trim();
+        errors.push(`setup/bots/${relFromBots}: syntax check failed (${stderr})`);
+      }
+    }
+    const content = readFileSync(full, "utf8");
+    for (const hit of findHardcodedSlackIds(content)) {
+      errors.push(`setup/bots/${relFromBots}:${hit.line}: looks like a real Slack ID "${hit.id}" — use an explicit placeholder such as U_YOUR_SLACK_USER_ID or D_YOUR_SELF_DM_CHANNEL_ID`);
+    }
+  }
+}
 for (const name of expectedSkills) {
   mustExist(join(root, ".agents", "skills", name, "SKILL.md"));
   const claudeSkillPath = join(root, ".claude", "skills", name);
@@ -349,7 +376,7 @@ for (const contract of recordTypeContracts) {
 // what keeps it out; the rule "don't commit work material" already let a stale test
 // fixture and a bot-specific PR rule through. This file is exempt because it has to
 // contain the terms to look for them.
-const employerTerms = ["lemonade", "lmnd", "lmcp", "cxllm", "devctx", "fibery", "arnica"];
+const employerTerms = ["lemonade", "lmnd", "lmcp", "cxllm", "devctx", "fibery", "arnica", "pi-nexus", "viber-orchestrate"];
 const employerScanExempt = new Set([join(root, "scripts", "verify-structure.mjs")]);
 for (const path of walkFiles(
   root,

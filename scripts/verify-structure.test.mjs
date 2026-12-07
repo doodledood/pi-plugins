@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { embedConventions, isRuntimeStateName, validateEmbeddedConventions, validateLocalSettings } from "./verify-structure-helpers.mjs";
+import { embedConventions, findHardcodedSlackIds, isRuntimeStateName, validateEmbeddedConventions, validateLocalSettings } from "./verify-structure-helpers.mjs";
 
 const rootBundleSource = "git:github.com/doodledood/pi-plugins@main";
 const portablePackage = "git:github.com/doodledood/manifest-dev@main";
@@ -110,4 +110,25 @@ test("an unclosed code fence fails loudly instead of swallowing later sections",
   assert.throws(() => embedConventions({ agentsText, conventionsText: "# Coding Conventions\n\n```sh\n# c\n" }), /setup\/CODING_CONVENTIONS\.md: a code fence opened with ``` never closes/);
   assert.throws(() => embedConventions({ agentsText: "# Repo\n\n~~~\n## Coding Conventions\n", conventionsText }), /AGENTS\.md: a code fence opened with ~~~ never closes/);
   assert.equal(validateEmbeddedConventions({ agentsText, conventionsText: "# Coding Conventions\n\n```\n" }).length, 1);
+});
+
+test("findHardcodedSlackIds catches real-looking Slack IDs while allowing explicit placeholders and timestamps", () => {
+  const clean = [
+    '"ownerUserId": "U_YOUR_SLACK_USER_ID"',
+    '"selfDmChannelId": "D_YOUR_SELF_DM_CHANNEL_ID"',
+    '"expiresAt": "2026-12-08T20:00:00Z"',
+    'const TIMEOUT_MS = 35000;',
+  ].join("\n");
+  assert.deepEqual(findHardcodedSlackIds(clean), []);
+
+  const leaked = [
+    '"ownerUserId": "U09TESTUSER1"',
+    '"selfDmChannelId": "D01TESTDM999"',
+    'channel: C08CHAN12345',
+  ].join("\n");
+  assert.deepEqual(findHardcodedSlackIds(leaked), [
+    { line: 1, id: "U09TESTUSER1" },
+    { line: 2, id: "D01TESTDM999" },
+    { line: 3, id: "C08CHAN12345" },
+  ]);
 });

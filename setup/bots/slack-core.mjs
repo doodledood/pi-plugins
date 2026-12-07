@@ -1,0 +1,622 @@
+// Shared primitives for Pi bot Slack triggers (slack-inbox, slack-self-dm, slack-takeover).
+// One source of truth for paths, atomic JSON I/O, Slack MCP parsers, target-list matching,
+// fleet leases/delivery, and stateless headless Pi triage/routing with fallback models.
+
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+export const DEFAULT_AGENT_DIR = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+export const DEFAULT_BOTS_ROOT = join(DEFAULT_AGENT_DIR, "bots");
+
+const MCP_FOOTER_RE = /\*Sent using\*\s*<@[A-Z0-9]+\|[^>]*>\s*$/i;
+const THREAD_LINE_RE = /^Thread:\s*(\d+)\s+repl(?:y|ies)\s*(?:\(latest:\s*(.+?)\))?\s*$/i;
+
+let inboxSeq = 0;
+
+// ---------------------------------------------------------------------------
+// Paths, config & atomic JSON I/O
+// ---------------------------------------------------------------------------
+
+export function resolveBotsRoot(ctx) {
+  if (typeof ctx?.botsRoot === "string" && ctx.botsRoot.trim()) return ctx.botsRoot;
+  if (typeof ctx?.bot?.dir === "string" && ctx.bot.dir.trim()) return dirname(ctx.bot.dir);
+  return DEFAULT_BOTS_ROOT;
+}
+
+export function expandPath(p) {
+  if (typeof p !== "string") return "";
+  const s = p.trim();
+  if (s.startsWith("~/")) return join(homedir(), s.slice(2));
+  if (s.startsWith("$PI_CODING_AGENT_DIR/")) return join(DEFAULT_AGENT_DIR, s.slice("$PI_CODING_AGENT_DIR/".length));
+  return s;
+}
+
+export function readJsonSafe(filePath, fallback) {
+  if (!existsSync(filePath)) return fallback;
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeJsonAtomic(filePath, data) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  // `.tmp.` matches pi-bots InboxWatcher's ignore filter so watchers never read partial writes.
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  renameSync(tmp, filePath);
+}
+
+export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
+  const defaults = {
+    ownerUserId: "",
+    ownerName: "the owner",
+    workspaceUrl: "",
+    selfDmChannelId: "",
+    defaultBotId: "chief-of-staff",
+    minPollIntervalMs: 90_000,
+    selfDmMinPollIntervalMs: 18_000,
+    selfDmThreadMaxAgeHours: 24,
+    selfDmBotPostMaxAgeHours: 4,
+    selfDmMaxActiveThreads: 10,
+    trackedThreadsPollEveryNTicks: 2,
+    maxTrackedThreads: 10,
+    trackedThreadMaxAgeHours: 48,
+    settleWindowMs: 120_000,
+    maxBurstWaitMs: 300_000,
+    digestIntervalMs: 10_800_000,
+    maxLogLines: 5000,
+    usernotedEnabled: true,
+    triage: {
+      enabled: true,
+      model: "",
+      thinking: "off",
+      timeoutMs: 35_000,
+      extraExtensions: [],
+      fallbackModels: [],
+    },
+    noiseBotUserIds: [],
+    noiseBotNames: [],
+    noiseChannelNames: [],
+    ignoreUsernotedTypes: ["jitcal"],
+    botAlertRegex: "",
+    immediateUrgencyChannelPrefixes: ["#ext-"],
+    immediateUrgencyRegex: "",
+    routingHints: {},
+    ...overrides,
+  };
+  const user = readJsonSafe(join(botsRoot, "_shared", "slack-inbox.config.json"), {});
+  return { ...defaults, ...user, triage: { ...defaults.triage, ...(user.triage || {}) } };
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps, links & bot-author checks
+// ---------------------------------------------------------------------------
+
+export function compareSlackTs(a, b) {
+  const [aSec = "0", aFrac = "0"] = String(a || "0").split(".");
+  const [bSec = "0", bFrac = "0"] = String(b || "0").split(".");
+  return Number(aSec) - Number(bSec) || Number(aFrac.padEnd(6, "0")) - Number(bFrac.padEnd(6, "0"));
+}
+
+export function slackTsToMs(ts) {
+  const n = Number(ts);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n * 1000) : 0;
+}
+
+export function makeConvKey(channelId, threadTs) {
+  return `${channelId}:${threadTs || "root"}`;
+}
+
+export function isRobotPrefixed(text) {
+  return /^\s*(?::robot_face:|🤖)/u.test(String(text || ""));
+}
+
+export function isBotAuthoredText(text) {
+  const s = String(text || "");
+  return isRobotPrefixed(s) || MCP_FOOTER_RE.test(s);
+}
+
+export function hasBotParticipated(messages, ownerUserId) {
+  return Boolean(
+    ownerUserId &&
+      Array.isArray(messages) &&
+      messages.some((m) => m && m.senderId === ownerUserId && isRobotPrefixed(m.text)),
+  );
+}
+
+export function buildSlackPermalink(workspaceUrl, channelId, ts, threadTs = "") {
+  const base = String(workspaceUrl || "").replace(/\/+$/, "");
+  if (!base || !channelId || !ts) return "";
+  const query = threadTs && threadTs !== ts ? `?thread_ts=${threadTs}&cid=${channelId}` : "";
+  return `${base}/archives/${channelId}/p${String(ts).replace(".", "")}${query}`;
+}
+
+export function extractThreadTsFromPermalink(permalink) {
+  if (!permalink) return "";
+  try {
+    const t = new URL(permalink).searchParams.get("thread_ts");
+    if (t && /^\d{10}\.\d{6}$/.test(t)) return t;
+  } catch {
+    const m = String(permalink).match(/thread_ts=(\d{10}\.\d{6})/);
+    if (m) return m[1];
+  }
+  return "";
+}
+
+export function extractSlackLinkTarget(text) {
+  const m = String(text || "").match(
+    /https?:\/\/[a-z0-9.-]*slack\.com\/archives\/([A-Z0-9]+)(?:\/p(\d{10})(\d{6}))?(?:\?[^\s>|)]+)?/i,
+  );
+  if (!m) return null;
+  const link = m[0].replace(/[>.,;!?)]+$/, "");
+  const channelId = m[1].toUpperCase();
+  const messageTs = m[2] && m[3] ? `${m[2]}.${m[3]}` : "";
+  const threadTs = extractThreadTsFromPermalink(link);
+  return { link, channelId, messageTs, threadTs, hasExplicitThreadParam: Boolean(threadTs) };
+}
+
+// ---------------------------------------------------------------------------
+// Slack MCP payload unwrapping & parsers
+// ---------------------------------------------------------------------------
+
+function unquoteLines(lines) {
+  return lines.map((l) => (l.startsWith("> ") ? l.slice(2) : l === ">" ? "" : l)).join("\n").trim();
+}
+
+export function unwrapSlackMcpPayload(raw) {
+  if (typeof raw !== "string") return "";
+  const t = raw.trim();
+  if (t.startsWith("{")) {
+    try {
+      const p = JSON.parse(t);
+      if (typeof p?.results === "string") return p.results;
+      if (typeof p?.messages === "string") return p.messages;
+      if (typeof p?.text === "string") return p.text;
+    } catch {}
+  }
+  return raw;
+}
+
+export function parseSearchResults(raw, workspaceUrl = "") {
+  const unwrapped = unwrapSlackMcpPayload(raw);
+  if (!unwrapped) return [];
+  const items = [];
+  for (const block of unwrapped.split(/^### Result \d+ of \d+\s*$/m).slice(1)) {
+    const lines = (block.split(/\n---\s*(?:\n|$)/)[0] ?? block).split("\n");
+    let channelRaw = "", participants = "", fromRaw = "", time = "", ts = "", permalink = "";
+    const textLines = [];
+    let inText = false;
+    for (const line of lines) {
+      if (inText) { textLines.push(line); continue; }
+      if (line.startsWith("Channel:")) channelRaw = line.slice(8).trim();
+      else if (line.startsWith("Participants:")) participants = line.slice(13).trim();
+      else if (line.startsWith("From:")) fromRaw = line.slice(5).trim();
+      else if (line.startsWith("Time:")) time = line.slice(5).trim();
+      else if (line.startsWith("Message_ts:")) ts = line.slice(11).trim();
+      else if (line.startsWith("Permalink:")) {
+        const lm = line.match(/\((https?:\/\/[^)]+)\)/);
+        permalink = lm ? lm[1] : line.slice(10).trim();
+      } else if (line.startsWith("Text:")) {
+        inText = true;
+        const rest = line.slice(5).trim();
+        if (rest) textLines.push(rest);
+      }
+    }
+    const channelId = channelRaw.match(/\(ID:\s*([A-Z0-9]+)\)/)?.[1] || "";
+    if (!channelId || !ts) continue;
+    const rawChannelName = channelRaw.replace(/\s*\(ID:\s*[A-Z0-9]+\)\s*$/, "").trim();
+    const isDm = channelId.startsWith("D") || /^(?:Group )?DM\b/i.test(rawChannelName);
+    const senderId = fromRaw.match(/\(ID:\s*([A-Z0-9]+)\)/)?.[1] || "";
+    const isBot = /\[BOT\]/i.test(fromRaw);
+    const senderName = fromRaw.replace(/\[BOT\]/gi, "").replace(/\s*\(ID:\s*[A-Z0-9]+\)/g, "").replace(/\s*<[^>]+>/g, "").trim();
+    const threadTs = extractThreadTsFromPermalink(permalink);
+    items.push({
+      channelId,
+      channelName: isDm && participants ? `${rawChannelName} (${participants})` : rawChannelName || channelId,
+      rawChannelName,
+      isDm,
+      participants,
+      senderId,
+      senderName: senderName || senderId || "unknown",
+      isBot,
+      time,
+      ts,
+      threadTs,
+      permalink: permalink || buildSlackPermalink(workspaceUrl, channelId, ts, threadTs),
+      text: unquoteLines(textLines),
+    });
+  }
+  return items;
+}
+
+export function parseThreadMessages(raw) {
+  const unwrapped = unwrapSlackMcpPayload(raw);
+  if (!unwrapped) return [];
+  const sections = unwrapped.split(/^(?:=== THREAD PARENT MESSAGE ===|--- Reply \d+ of \d+ ---)\s*$/m);
+  const messages = [];
+  for (let i = 1; i < sections.length; i++) {
+    let fromRaw = "", time = "", ts = "", pastHeader = false;
+    const textLines = [];
+    for (const line of sections[i].split("\n")) {
+      if (!pastHeader && line.startsWith("From:")) fromRaw = line.slice(5).trim();
+      else if (!pastHeader && line.startsWith("Time:")) time = line.slice(5).trim();
+      else if (!pastHeader && line.startsWith("Message TS:")) { ts = line.slice(11).trim(); pastHeader = true; }
+      else if (pastHeader) {
+        if (/^=== THREAD REPLIES/.test(line)) break;
+        if (/^Reactions:/.test(line)) continue;
+        textLines.push(line);
+      }
+    }
+    if (!ts) continue;
+    const senderId = fromRaw.match(/\(([UW][A-Z0-9]+)\)\s*$/)?.[1] || "";
+    const senderName = fromRaw.replace(/\s*\([UW][A-Z0-9]+\)\s*$/, "").replace(/\s*<[^>]+>/g, "").trim();
+    messages.push({ senderId, senderName: senderName || senderId || "unknown", time, ts, text: unquoteLines(textLines), isParent: i === 1 });
+  }
+  return messages;
+}
+
+export function parseChannelMessages(raw) {
+  const unwrapped = unwrapSlackMcpPayload(raw);
+  if (!unwrapped) return [];
+  const matches = [...unwrapped.matchAll(/^=== Message from (.*?) \(([A-Z0-9]+)\) at (.*?) ===\s*$/gm)];
+  const messages = [];
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    const body = unwrapped.slice((m.index ?? 0) + m[0].length, i + 1 < matches.length ? matches[i + 1].index : unwrapped.length).trim();
+    let ts = "", threadReplyCount = 0, threadLatest = "";
+    const textLines = [];
+    for (const line of body.split("\n")) {
+      if (!ts && line.startsWith("Message TS:")) { ts = line.slice(11).trim(); continue; }
+      const tm = THREAD_LINE_RE.exec(line.trim());
+      if (tm) { threadReplyCount = Number(tm[1] || 0); threadLatest = (tm[2] || "").trim(); continue; }
+      if (/^Reactions:/.test(line)) continue;
+      textLines.push(line);
+    }
+    if (!ts) continue;
+    messages.push({
+      senderId: m[2],
+      senderName: m[1].replace(/\s*<[^>]+>/g, "").trim() || m[2],
+      time: m[3].trim(),
+      ts,
+      text: unquoteLines(textLines),
+      threadReplyCount,
+      threadLatest,
+    });
+  }
+  return messages;
+}
+
+// ---------------------------------------------------------------------------
+// Target sets (slack-watches.json & slack-muted.json)
+// ---------------------------------------------------------------------------
+
+export function addTargetEntriesToSet(entries, targetSet, nowMs = Date.now()) {
+  if (!Array.isArray(entries)) return;
+  for (const e of entries) {
+    if (!e || typeof e !== "object") continue;
+    const expMs = typeof e.expiresAt === "string" ? Date.parse(e.expiresAt) : Number.NaN;
+    if (Number.isFinite(expMs) && expMs <= nowMs) continue;
+    let channelId = typeof e.channel_id === "string" ? e.channel_id.trim() : "";
+    let threadTs = typeof e.thread_ts === "string" ? e.thread_ts.trim() : "";
+    if (typeof e.link === "string" && e.link.trim()) {
+      const lt = extractSlackLinkTarget(e.link);
+      if (lt) {
+        if (!channelId) channelId = lt.channelId;
+        if (!threadTs && lt.threadTs) threadTs = lt.threadTs;
+        if (!threadTs && e.kind !== "channel" && lt.messageTs) threadTs = lt.messageTs;
+      }
+    }
+    if (!channelId) continue;
+    targetSet.add(e.kind === "channel" || !threadTs ? `${channelId}:*` : `${channelId}:${threadTs}`);
+  }
+}
+
+export function eventMatchesTargetSet(event, targetSet) {
+  if (!targetSet || targetSet.size === 0) return false;
+  return targetSet.has(`${event.channelId}:*`) || targetSet.has(`${event.channelId}:${event.threadTs || event.ts}`);
+}
+
+export function loadActiveSlackWatches(botsRoot = DEFAULT_BOTS_ROOT) {
+  const set = new Set();
+  if (!existsSync(botsRoot)) return set;
+  const nowMs = Date.now();
+  for (const entry of readdirSync(botsRoot)) {
+    if (entry.startsWith("_") || entry.startsWith(".")) continue;
+    addTargetEntriesToSet(readJsonSafe(join(botsRoot, entry, "slack-watches.json"), []), set, nowMs);
+  }
+  return set;
+}
+
+export function loadMutedTargets(botsRoot = DEFAULT_BOTS_ROOT) {
+  const set = new Set();
+  addTargetEntriesToSet(readJsonSafe(join(botsRoot, "_shared", "slack-muted.json"), []), set);
+  return set;
+}
+
+// ---------------------------------------------------------------------------
+// Fleet discovery, locking & zero-middleman delivery
+// ---------------------------------------------------------------------------
+
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+export function isBotOnline(lockPath) {
+  return isPidAlive(readJsonSafe(lockPath, null)?.pid);
+}
+
+export function listAllBotIds(botsRoot = DEFAULT_BOTS_ROOT) {
+  if (!existsSync(botsRoot)) return [];
+  return readdirSync(botsRoot)
+    .filter((e) => !e.startsWith("_") && !e.startsWith(".") && existsSync(join(botsRoot, e, "bot.json")))
+    .sort();
+}
+
+export function discoverBots(botsRoot = DEFAULT_BOTS_ROOT) {
+  return listAllBotIds(botsRoot)
+    .map((entry) => {
+      const botDir = join(botsRoot, entry);
+      const cfg = readJsonSafe(join(botDir, "bot.json"), null);
+      if (!cfg?.id) return null;
+      const lockFile = join(botDir, ".lock");
+      return {
+        id: String(cfg.id),
+        name: String(cfg.name || cfg.id),
+        role: String(cfg.role || ""),
+        dir: botDir,
+        inboxDir: join(botDir, "inbox"),
+        lockFile,
+        online: isBotOnline(lockFile),
+      };
+    })
+    .filter(Boolean);
+}
+
+export function listFleetBots(ctx, botsRoot = DEFAULT_BOTS_ROOT) {
+  if (typeof ctx?.listBots === "function") {
+    return ctx.listBots().map((b) => ({
+      ...b,
+      dir: join(botsRoot, b.id),
+      inboxDir: join(botsRoot, b.id, "inbox"),
+      online: Boolean(b.active),
+    }));
+  }
+  return discoverBots(botsRoot);
+}
+
+export function writeInboxEnvelope(inboxDir, message, nowMs = Date.now(), fromName = "slack-inbox") {
+  mkdirSync(inboxDir, { recursive: true });
+  const id = randomUUID().slice(0, 12);
+  const envelope = { schemaVersion: 1, id, ts: new Date(nowMs).toISOString(), fromKind: "session", fromId: null, fromName, message };
+  const filename = `${String(nowMs).padStart(15, "0")}-${String(inboxSeq++).padStart(6, "0")}-${id}.json`;
+  writeJsonAtomic(join(inboxDir, filename), envelope);
+  return { filename, envelope };
+}
+
+export function deliverToBot({
+  targetBotId,
+  runningBotId,
+  bots,
+  emit,
+  sendToBot,
+  message,
+  priority = "now",
+  nowMs = Date.now(),
+  fromName = "slack-inbox",
+}) {
+  const target = bots.find((b) => b.id === targetBotId);
+  if (targetBotId === runningBotId || !target) {
+    emit(message);
+    return { deliveredTo: runningBotId, mode: "emit" };
+  }
+  if (target.online || priority === "digest") {
+    if (typeof sendToBot === "function") {
+      const res = sendToBot(target.id, message);
+      return { deliveredTo: res.botId, mode: res.active ? "inbox_live" : "inbox_queued" };
+    }
+    writeInboxEnvelope(target.inboxDir, message, nowMs, fromName);
+    return { deliveredTo: target.id, mode: target.online ? "inbox_live" : "inbox_queued" };
+  }
+  emit(`[Routed for ${target.name} (${target.id}), which is currently offline — surfacing here instead]\n\n${message}`);
+  return { deliveredTo: runningBotId, mode: "emit_offline_fallback", intendedBot: target.id };
+}
+
+export function acquirePollLease(lockPath, botId, nowMs = Date.now(), staleMs = 180_000) {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const payload = JSON.stringify({ pid: process.pid, botId, acquiredAtMs: nowMs });
+  const tryCreate = () => {
+    const fd = openSync(lockPath, "wx");
+    try { writeFileSync(fd, payload, "utf8"); } finally { closeSync(fd); }
+  };
+  try { tryCreate(); return true; } catch (err) { if (err?.code !== "EEXIST") return false; }
+
+  const existing = readJsonSafe(lockPath, null);
+  try {
+    if (existing && nowMs - Number(existing.acquiredAtMs || 0) < staleMs && isPidAlive(existing.pid)) return false;
+    if (!existing && nowMs - statSync(lockPath).mtimeMs < staleMs) return false;
+    unlinkSync(lockPath);
+    tryCreate();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function releasePollLease(lockPath) {
+  try {
+    if (readJsonSafe(lockPath, null)?.pid === process.pid) unlinkSync(lockPath);
+  } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Stateless headless Pi JSON triage helper (provider-agnostic fallback ladder)
+// ---------------------------------------------------------------------------
+
+/**
+ * Builds deterministic CLI arguments for a stateless headless Pi triage/routing subprocess.
+ * Always passes `--no-extensions` so standard catalog models never pay extension or MCP server
+ * boot overhead on poll ticks, while allowing opt-in `-e` entries via `triage.extraExtensions`.
+ */
+export function buildHeadlessPiArgs({ sysPrompt, userPrompt, model = "", thinking = "off", extraExts = [] }) {
+  return [
+    "-p",
+    "--no-session",
+    "--no-tools",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-context-files",
+    "--no-extensions",
+    ...extraExts.flatMap((e) => ["-e", e]),
+    "--mode",
+    "json",
+    ...(model ? ["--model", model] : []),
+    "--thinking",
+    thinking || "off",
+    "--system-prompt",
+    sysPrompt,
+    userPrompt,
+  ];
+}
+
+export function buildTriageAttempts(triageConfig = {}) {
+  const primary = { model: triageConfig.model || "", thinking: triageConfig.thinking || "off" };
+  const attempts = [primary];
+  const seen = new Set([`${primary.model}|${primary.thinking}`]);
+  for (const fb of Array.isArray(triageConfig.fallbackModels) ? triageConfig.fallbackModels : []) {
+    const norm =
+      typeof fb === "string"
+        ? { model: fb, thinking: primary.thinking }
+        : { model: fb?.model || "", thinking: fb?.thinking ?? primary.thinking };
+    const key = `${norm.model}|${norm.thinking}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      attempts.push(norm);
+    }
+  }
+  return attempts;
+}
+
+export function extractAssistantFromPiJsonLines(stdout) {
+  let text = "";
+  let usage = null;
+  let errorMessage = "";
+  for (const line of String(stdout || "").split("\n")) {
+    if (!line.trim().startsWith("{")) continue;
+    try {
+      const evt = JSON.parse(line);
+      if (evt?.type === "message_end" && evt?.message?.role === "assistant") {
+        if (evt.message.stopReason === "error") {
+          errorMessage = evt.message.errorMessage || "provider returned stopReason=error";
+        }
+        const blocks = (evt.message.content || [])
+          .filter((c) => c?.type === "text" && typeof c.text === "string")
+          .map((c) => c.text);
+        if (blocks.length > 0) text = blocks.join("\n");
+        if (evt.message.usage) usage = evt.message.usage;
+      }
+    } catch {}
+  }
+  if (errorMessage) throw new Error(errorMessage);
+  if (!text.trim()) throw new Error("empty assistant output");
+  return { text, usage };
+}
+
+async function invokePiOnce({ sysPrompt, userPrompt, model, thinking, extraExts, timeoutMs, signal, piBin = "pi" }) {
+  const args = buildHeadlessPiArgs({ sysPrompt, userPrompt, model, thinking, extraExts });
+  const stdout = await new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) return rejectPromise(new Error("aborted"));
+    const child = spawn(piBin, args, { stdio: ["ignore", "pipe", "pipe"], env: process.env });
+    let out = "", err = "", settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      fn(val);
+    };
+    const kill = () => { try { child.kill("SIGTERM"); } catch {} };
+    const timer = setTimeout(() => { kill(); done(rejectPromise, new Error(`timed out after ${timeoutMs}ms`)); }, timeoutMs);
+    timer.unref?.();
+    const onAbort = () => { kill(); done(rejectPromise, new Error("aborted")); };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout.on("data", (d) => { out += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { err += d.toString("utf8"); });
+    child.on("error", (e) => done(rejectPromise, e));
+    child.on("close", (code) => done(code === 0 ? resolvePromise : rejectPromise, code === 0 ? out : new Error(`pi exited ${code}: ${err.trim().slice(0, 200)}`)));
+  });
+
+  const { text, usage } = extractAssistantFromPiJsonLines(stdout);
+  return { text, usage, model };
+}
+
+export async function runPiFlashJson({ sysPrompt, userPrompt, config, signal, maxTimeoutMs = 45_000, invoke = invokePiOnce }) {
+  const t = config.triage || {};
+  const timeoutMs = Math.min(t.timeoutMs || maxTimeoutMs, maxTimeoutMs);
+  const extraExts = [
+    ...(Array.isArray(t.extraExtensions) ? t.extraExtensions : []),
+    ...(typeof t.extensionPath === "string" ? [t.extensionPath] : []),
+  ]
+    .map(expandPath)
+    .filter((p) => p && existsSync(p));
+
+  const attempts = buildTriageAttempts(t);
+  const errors = [];
+  for (const attempt of attempts) {
+    if (signal?.aborted) throw new Error("aborted");
+    try {
+      return await invoke({ sysPrompt, userPrompt, ...attempt, extraExts, timeoutMs, signal });
+    } catch (err) {
+      errors.push(`${attempt.model || "default"}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(errors.join(" -> "));
+}
+
+export async function fetchSlackContext(mcp, channelId, threadTs, limit = 10) {
+  try {
+    if (threadTs) {
+      const raw = await mcp.call("slack_read_thread", { channel_id: channelId, message_ts: threadTs, limit: Math.max(limit, 20), response_format: "detailed" }, "slack");
+      const msgs = parseThreadMessages(raw);
+      return { msgs, text: msgs.slice(-limit).map((m) => `${m.senderName} (${m.time}): ${m.text}`).join("\n\n") };
+    }
+    const raw = await mcp.call("slack_read_channel", { channel_id: channelId, limit, response_format: "detailed" }, "slack");
+    const msgs = parseChannelMessages(raw).reverse();
+    return { msgs, text: msgs.map((m) => `${m.senderName} (${m.time}): ${m.text}`).join("\n\n") };
+  } catch {
+    return { msgs: [], text: "" };
+  }
+}
+
+export async function sendSelfDmMessage(mcp, selfDmChannelId, message, threadTs = "") {
+  if (!selfDmChannelId) return;
+  try {
+    await mcp.call(
+      "slack_send_message",
+      { channel_id: selfDmChannelId, message, ...(threadTs ? { thread_ts: threadTs } : {}) },
+      "slack",
+    );
+  } catch {}
+}
