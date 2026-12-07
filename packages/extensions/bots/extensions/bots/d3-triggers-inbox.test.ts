@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createBotHarness, textOf, waitUntil } from "./pi-harness.ts";
@@ -552,6 +552,34 @@ export async function run(ctx) {
   } finally {
     await a.dispose();
     await b.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("esm-import.mjs hot-reloads .mjs trigger scripts even when invoked from inside a vm.runInThisContext sandbox (jiti runtime)", async () => {
+  const vmMod = await import("node:vm");
+  const modMod = await import("node:module");
+  const urlMod = await import("node:url");
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-vm-import-"));
+  const scriptFile = join(root, "live.mjs");
+  writeFileSync(scriptFile, "export const version = 1;\n", "utf8");
+
+  try {
+    // Simulate jiti evaluating triggers.ts inside vm.runInThisContext (where `new Function("u", "return import(u)")`
+    // throws ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING).
+    const helperPath = join(dirname(urlMod.fileURLToPath(import.meta.url)), "esm-import.mjs");
+    const sandboxLoader = vmMod.runInThisContext(
+      "(createRequire, helperPath) => createRequire(helperPath)('./esm-import.mjs').nativeEsmImport",
+    ) as (cr: typeof modMod.createRequire, hp: string) => (u: string) => Promise<{ version: number }>;
+    const load = sandboxLoader(modMod.createRequire, helperPath);
+
+    const v1 = await load(`${urlMod.pathToFileURL(scriptFile).href}?t=1`);
+    assert.equal(v1.version, 1);
+
+    writeFileSync(scriptFile, "export const version = 2;\n", "utf8");
+    const v2 = await load(`${urlMod.pathToFileURL(scriptFile).href}?t=2`);
+    assert.equal(v2.version, 2, "edited .mjs script reloaded with cache-busting query string inside vm sandbox");
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
