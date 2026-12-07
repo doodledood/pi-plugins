@@ -10,7 +10,7 @@ import {
   policyTargetSnapshot,
   sharedPolicySnapshot,
 } from "./rules.ts";
-import { parsePolicyRule, parseTrigger, readOptionalText, type BotStore } from "./store.ts";
+import { isRuleExpired, parsePolicyRule, parseTrigger, readOptionalText, type BotStore } from "./store.ts";
 import type { TriggerScheduler } from "./triggers.ts";
 import {
   assertRuleEffect,
@@ -261,6 +261,12 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
       ),
       effect: Type.Optional(Type.Union(VALID_RULE_EFFECTS.map((e) => Type.Literal(e)))),
       note: Type.Optional(Type.String({ description: "Human-readable reason for the rule." })),
+      expiresAt: Type.Optional(
+        Type.String({
+          description:
+            'Optional ISO-8601 UTC expiry timestamp (e.g. "2026-12-08T18:00:00Z"); expired rules stop matching and are pruned automatically.',
+        }),
+      ),
       defaultEffect: Type.Optional(Type.Union(VALID_RULE_EFFECTS.map((e) => Type.Literal(e)))),
       allowSelfRuleEdit: Type.Optional(Type.Boolean()),
     }),
@@ -298,11 +304,18 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
         ): boolean => targetPolicySnapshots().some((snap) => isRuleMutationWidening(snap, mutation));
 
         if (params.action === "list") {
+          const nowMs = Date.now();
           if (scope === "shared") {
-            const shared = store.readSharedRules();
+            const raw = store.readSharedRules();
+            const shared = { ...raw, rules: raw.rules.filter((r) => !isRuleExpired(r, nowMs)) };
             return { content: [{ type: "text", text: JSON.stringify(shared, null, 2) }], details: { scope: "shared", policy: shared } };
           }
-          const effective = loadEffectivePolicy(store, targetBotId!);
+          const raw = loadEffectivePolicy(store, targetBotId!);
+          const effective = {
+            ...raw,
+            botRules: { ...raw.botRules, rules: raw.botRules.rules.filter((r) => !isRuleExpired(r, nowMs)) },
+            sharedRules: { ...raw.sharedRules, rules: raw.sharedRules.rules.filter((r) => !isRuleExpired(r, nowMs)) },
+          };
           return { content: [{ type: "text", text: JSON.stringify(effective, null, 2) }], details: { scope: "bot", policy: effective } };
         }
 
@@ -334,8 +347,10 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             effect: params.effect,
             ...(params.match !== undefined ? { match: params.match } : {}),
             ...(params.note !== undefined ? { note: params.note } : {}),
+            ...(params.expiresAt !== undefined ? { expiresAt: params.expiresAt } : {}),
           });
-          const summary = `Add ${scope === "shared" ? "shared" : `bot "${targetBotId}"`} rule: ${rule.tool}${rule.match ? ` [${rule.match}]` : ""} -> ${rule.effect}${rule.note ? ` (${rule.note})` : ""}`;
+          const expPart = rule.expiresAt ? ` [expires ${rule.expiresAt}]` : "";
+          const summary = `Add ${scope === "shared" ? "shared" : `bot "${targetBotId}"`} rule: ${rule.tool}${rule.match ? ` [${rule.match}]` : ""} -> ${rule.effect}${expPart}${rule.note ? ` (${rule.note})` : ""}`;
           const approved = await handle.confirmWideningChange(proposerId, summary, ctx);
           if (!approved) {
             return { content: [{ type: "text", text: `Proposal rejected by owner: ${summary}` }], details: { approved: false, rule } };
@@ -351,9 +366,11 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             effect: params.effect,
             ...(params.match !== undefined ? { match: params.match } : {}),
             ...(params.note !== undefined ? { note: params.note } : {}),
+            ...(params.expiresAt !== undefined ? { expiresAt: params.expiresAt } : {}),
           });
           if (requireOwnerApprovalForWidening && isWidening({ kind: "add", rule })) {
-            const summary = `Widen ${scope === "shared" ? "shared" : `bot "${targetBotId}"`} rules: ${rule.tool}${rule.match ? ` [${rule.match}]` : ""} -> ${rule.effect}`;
+            const expPart = rule.expiresAt ? ` [expires ${rule.expiresAt}]` : "";
+            const summary = `Widen ${scope === "shared" ? "shared" : `bot "${targetBotId}"`} rules: ${rule.tool}${rule.match ? ` [${rule.match}]` : ""} -> ${rule.effect}${expPart}`;
             const approved = await handle.confirmWideningChange(activeBotId, summary, ctx);
             if (!approved) {
               return { content: [{ type: "text", text: `Owner denied widening rule: ${summary}` }], details: { approved: false, rule }, isError: true };

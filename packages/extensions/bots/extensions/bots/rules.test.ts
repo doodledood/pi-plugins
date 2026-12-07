@@ -141,3 +141,72 @@ test("widening classification and protected rules.json path detection", () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("temporary rules with expiresAt stop matching after expiry, reject invalid dates, and auto-prune on write", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-rules-expiry-"));
+  try {
+    const agentDir = join(root, "agent");
+    const cwd = join(root, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const store = new BotStore(agentDir);
+    store.createBot({ id: "ops", name: "Ops", role: "Ops", cwd });
+    store.writeSharedRules({
+      schemaVersion: 1,
+      defaultEffect: "allow",
+      allowSelfRuleEdit: false,
+      rules: [{ id: "ask-slack", tool: "*slack_send_message*", effect: "ask" }],
+    });
+
+    const t0 = Date.parse("2026-12-07T20:00:00Z");
+    const exp = "2026-12-08T20:00:00Z";
+    const tAfter = Date.parse("2026-12-08T20:00:01Z");
+
+    assert.throws(
+      () => store.addRule("bot", "ops", { id: "bad", tool: "*slack_send_message", effect: "allow", expiresAt: "not-a-date" }),
+      /Invalid expiresAt/,
+    );
+
+    store.addRule(
+      "bot",
+      "ops",
+      {
+        id: "opt-in-thread",
+        tool: "*slack_send_message",
+        match: '*"thread_ts":"1796201446.670349"*',
+        effect: "allow",
+        expiresAt: exp,
+        note: "24h thread Q&A opt-in",
+      },
+      t0,
+    );
+
+    const policy = loadEffectivePolicy(store, "ops");
+    const args = { channel_id: "C0CNPRALM26", thread_ts: "1796201446.670349", message: "🤖 answer" };
+
+    // Active before expiry -> matches bot allow rule
+    assert.equal(
+      evaluatePolicy(policy, ["mcp:slack/slack_send_message", "slack_send_message"], args, t0 + 60_000).effect,
+      "allow",
+    );
+    // Other threads still hit shared ask gate
+    assert.equal(
+      evaluatePolicy(policy, ["mcp:slack/slack_send_message"], { channel_id: "C0CNPRALM26", thread_ts: "9999999999.000000" }, t0 + 60_000).effect,
+      "ask",
+    );
+    // Past expiry -> falls through to shared ask gate!
+    assert.equal(
+      evaluatePolicy(policy, ["mcp:slack/slack_send_message", "slack_send_message"], args, tAfter).effect,
+      "ask",
+    );
+
+    // Subsequent addRule prunes expired rules from disk automatically
+    store.addRule("bot", "ops", { id: "newer", tool: "read", effect: "allow" }, tAfter);
+    const remaining = store.readBotRules("ops").rules;
+    assert.deepEqual(
+      remaining.map((r) => r.id),
+      ["newer"],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

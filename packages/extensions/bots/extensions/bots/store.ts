@@ -191,6 +191,12 @@ export function ensureSharedFiles(agentDir: string): BotPaths {
   return paths;
 }
 
+export function isRuleExpired(rule: PolicyRule, nowMs = Date.now()): boolean {
+  if (!rule.expiresAt) return false;
+  const expMs = Date.parse(rule.expiresAt);
+  return !Number.isFinite(expMs) || expMs <= nowMs;
+}
+
 export function parsePolicyRule(raw: unknown): PolicyRule {
   if (!isPlainObject(raw)) throw new ValidationError("Rule must be an object.");
   const id = typeof raw.id === "string" && raw.id.trim().length > 0 ? raw.id.trim() : randomUUID().slice(0, 8);
@@ -198,12 +204,21 @@ export function parsePolicyRule(raw: unknown): PolicyRule {
   const effect = assertRuleEffect(raw.effect, "effect");
   const match = raw.match !== undefined ? assertNonEmptyString(raw.match, "match") : undefined;
   const note = raw.note !== undefined ? String(raw.note) : undefined;
+  let expiresAt: string | undefined;
+  if (raw.expiresAt !== undefined) {
+    const trimmed = assertNonEmptyString(raw.expiresAt, "expiresAt");
+    if (!Number.isFinite(Date.parse(trimmed))) {
+      throw new ValidationError(`Invalid expiresAt timestamp "${trimmed}" (expected ISO-8601 timestamp).`);
+    }
+    expiresAt = trimmed;
+  }
   return {
     id,
     tool,
     effect,
     ...(match !== undefined ? { match } : {}),
     ...(note !== undefined ? { note } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
   };
 }
 
@@ -692,23 +707,25 @@ export class BotStore {
   }
 
   /** Owning rule add helper shared by bot_rule, inline ask prompts, and /bots. */
-  addRule(scope: "bot" | "shared", botId: string | undefined, rule: PolicyRule): PolicyRule {
+  addRule(scope: "bot" | "shared", botId: string | undefined, rule: PolicyRule, nowMs = Date.now()): PolicyRule {
     const parsed = parsePolicyRule(rule);
     if (scope === "shared") {
       const shared = this.readSharedRules();
+      shared.rules = shared.rules.filter((r) => !isRuleExpired(r, nowMs));
       shared.rules.unshift(parsed);
       this.writeSharedRules(shared);
       return parsed;
     }
     if (!botId) throw new ValidationError("botId is required for bot-scoped rules.");
     const botRules = this.readBotRules(botId);
+    botRules.rules = botRules.rules.filter((r) => !isRuleExpired(r, nowMs));
     botRules.rules.unshift(parsed);
     this.writeBotRules(botId, botRules);
     return parsed;
   }
 
   /** Owning rule remove helper shared by bot_rule and /bots. */
-  removeRule(scope: "bot" | "shared", botId: string | undefined, ruleId: string): PolicyRule {
+  removeRule(scope: "bot" | "shared", botId: string | undefined, ruleId: string, nowMs = Date.now()): PolicyRule {
     const trimmed = ruleId.trim();
     if (!trimmed) throw new ValidationError("Rule id is required.");
     if (scope === "shared") {
@@ -716,6 +733,7 @@ export class BotStore {
       const idx = shared.rules.findIndex((r) => r.id === trimmed);
       if (idx < 0) throw new ValidationError(`Rule "${trimmed}" not found in shared rules.`);
       const [removed] = shared.rules.splice(idx, 1);
+      shared.rules = shared.rules.filter((r) => !isRuleExpired(r, nowMs));
       this.writeSharedRules(shared);
       return removed!;
     }
@@ -724,6 +742,7 @@ export class BotStore {
     const idx = botRules.rules.findIndex((r) => r.id === trimmed);
     if (idx < 0) throw new ValidationError(`Rule "${trimmed}" not found in bot "${botId}" rules.`);
     const [removed] = botRules.rules.splice(idx, 1);
+    botRules.rules = botRules.rules.filter((r) => !isRuleExpired(r, nowMs));
     this.writeBotRules(botId, botRules);
     return removed!;
   }
