@@ -1,7 +1,7 @@
 # ADR: Keep BTW read-only, with `send_to_main` as its one path into the main session
 
 ## Status
-Accepted; amended by 20261022-steer-main-with-extension-sent-user-messages (relays steer main's current run instead of queuing as a follow-up)
+Accepted; amended by 20261022-steer-main-with-extension-sent-user-messages (relays steer main's current run instead of queuing as a follow-up) and 20261207-preserve-parent-prompt-cache-on-btw-fork (on providers without native mid-conversation tool changes, withheld tools stay declared as hard-blocked stubs to preserve byte-0 prompt cache and relays use standalone `<btw_send_to_main>` blocks or `/send`)
 
 ## Area
 btw

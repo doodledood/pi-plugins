@@ -30,10 +30,11 @@ import {
 } from "@earendil-works/pi-tui";
 import { assertSupportedPiVersion, BtwController, MINIMUM_PI_VERSION } from "../index.ts";
 import type { QueuedPrompt } from "../src/prompt-coordinator.ts";
-import type { ChildRuntimeHandle, CreateChildRuntimeInput } from "../src/runtime.ts";
+import { SEND_TO_MAIN_PREFIX, type ChildRuntimeHandle, type CreateChildRuntimeInput } from "../src/runtime.ts";
 import {
   boundedText,
   BtwOverlay,
+  formatElapsed,
   projectAssistantMessage,
   projectToolArguments,
   projectToolResult,
@@ -1218,4 +1219,149 @@ test("fullscreen Pi: wheel scrolls BTW, clicks move focus both ways and it stick
     await controller.close();
     tui.stop();
   }
+});
+
+test("overlay shows live activity phase and waiting indicator independent of main, then clears on settle", () => {
+  assert.equal(formatElapsed(0), "0s");
+  assert.equal(formatElapsed(4_900), "4s");
+  assert.equal(formatElapsed(65_000), "1m 5s");
+
+  const overlay = new BtwOverlay(fakeTui(38), plainTheme, testKeybindings, {
+    onDequeue() {},
+    onSubmit() {},
+    onMain() {},
+    onClose() {},
+    onAbort() {},
+  });
+  try {
+    overlay.setParentRunning(true);
+    assert.match(overlay.render(80).join("\n"), /Forking.*0s.*parent running/);
+
+    overlay.attachSession({
+      getToolDefinition: () => undefined,
+      sessionManager: { getCwd: () => "/tmp/btw" },
+    } as unknown as AgentSession);
+    assert.match(overlay.render(80).join("\n"), /child ready.*parent running/);
+
+    overlay.handleSessionEvent({ type: "agent_start" });
+    overlay.handleSessionEvent({
+      type: "message_start",
+      message: { role: "user", content: "why is deploy slow?", timestamp: 1 },
+    });
+    const waitingScreen = overlay.render(92).join("\n");
+    assert.match(waitingScreen, /child waiting for model \d+s/);
+    assert.match(waitingScreen, /Waiting for model… \d+s · independent of main/);
+
+    const baseAssistant = {
+      role: "assistant" as const,
+      content: [{ type: "thinking" as const, thinking: "checking logs" }],
+      api: "openai-completions",
+      provider: "test",
+      model: "deterministic",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "stop" as const,
+      timestamp: 2,
+    };
+    overlay.handleSessionEvent({ type: "message_start", message: baseAssistant });
+    overlay.handleSessionEvent({
+      type: "message_update",
+      message: baseAssistant,
+      assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "checking", partial: baseAssistant },
+    });
+    const thinkingScreen = overlay.render(92).join("\n");
+    assert.match(thinkingScreen, /child thinking \d+s/);
+    assert.doesNotMatch(thinkingScreen, /Waiting for model…/);
+
+    const textAssistant = { ...baseAssistant, content: [{ type: "text" as const, text: "Here is why" }] };
+    overlay.handleSessionEvent({
+      type: "message_update",
+      message: textAssistant,
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Here", partial: textAssistant },
+    });
+    assert.match(overlay.render(92).join("\n"), /child writing \d+s/);
+
+    overlay.handleSessionEvent({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "bash", args: { command: "ls" } });
+    assert.match(overlay.render(92).join("\n"), /child running bash \d+s/);
+
+    overlay.handleSessionEvent({
+      type: "tool_execution_end",
+      toolCallId: "tc-1",
+      toolName: "bash",
+      result: { content: [{ type: "text", text: "ok" }] },
+      isError: false,
+    });
+    assert.match(overlay.render(92).join("\n"), /child waiting for model \d+s/);
+
+    overlay.handleSessionEvent({ type: "agent_settled", aborted: false });
+    const idleScreen = overlay.render(92).join("\n");
+    assert.match(idleScreen, /child ready/);
+    assert.doesNotMatch(idleScreen, /Waiting for model…/);
+  } finally {
+    overlay.dispose();
+  }
+});
+
+test("controller /send relays directly to main without waiting for a child model turn", async () => {
+  const sentToMain: Array<{ text: string; options: unknown }> = [];
+  const childPrompts: string[] = [];
+  const pi = {
+    getThinkingLevel: () => "off",
+    getActiveTools: () => ["read"],
+    sendUserMessage(text: string, options: unknown) {
+      sentToMain.push({ text, options });
+    },
+  } as unknown as ExtensionAPI;
+
+  let panelRef: BtwOverlay | undefined;
+  const ui = {
+    theme: plainTheme,
+    notify() {},
+    custom(factory: any, options?: any) {
+      const panel = factory(fakeTui(38), plainTheme, testKeybindings, () => {});
+      panelRef = panel;
+      options?.onHandle?.({
+        setHidden() {},
+        hide() {},
+        isHidden: () => false,
+        focus() {},
+        unfocus() {},
+        isFocused: () => true,
+      });
+      return new Promise(() => {});
+    },
+  } as unknown as ExtensionUIContext;
+
+  const controller = new BtwController(pi, async () => ({
+    session: {
+      getToolDefinition: () => undefined,
+      sessionManager: { getCwd: () => "/tmp/btw" },
+    } as unknown as AgentSession,
+    childSessionDir: "/tmp/fake",
+    childSessionFile: "/tmp/fake/session.jsonl",
+    async prompt(text) { childPrompts.push(text); },
+    queued: () => [],
+    dequeue: () => [],
+    async announceParentUpdate() { return false; },
+    async abort() {},
+    async close() {},
+  }));
+
+  await controller.open("", makeContext(ui));
+  assert.ok(panelRef);
+
+  typeText(panelRef, "/send");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sentToMain.length, 0);
+  assert.match(panelRef.render(80).join("\n"), /Usage: \/send/);
+
+  typeText(panelRef, "/send switch to option B");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(childPrompts, [], "/send never calls the child model");
+  assert.deepEqual(sentToMain, [{
+    text: `${SEND_TO_MAIN_PREFIX}\n\nswitch to option B`,
+    options: { deliverAs: "steer" },
+  }]);
+  assert.match(panelRef.render(80).join("\n"), /Sent to the main session\./);
+
+  await controller.close();
 });

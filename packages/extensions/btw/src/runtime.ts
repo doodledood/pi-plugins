@@ -4,6 +4,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  declarationsEqual,
+  getCurrentSystemMessage,
+  getCurrentTools,
+  toToolDeclaration,
+  type Tool,
+} from "@earendil-works/pi-ai";
+import {
   createAgentSession,
   CURRENT_SESSION_VERSION,
   DefaultResourceLoader,
@@ -16,11 +23,21 @@ import {
   type AgentSession,
   type AgentSessionEvent,
   type Extension,
+  type ExtensionAPI,
   type ExtensionContext,
   type ExtensionUIContext,
+  type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import { forkEntriesForChild, selectForkBranch, type ForkSnapshot } from "./fork.ts";
+import { Type, type TSchema } from "typebox";
+import {
+  extractInlineRelays,
+  INLINE_RELAY_TAG,
+  pinSystemPromptToSections,
+  selectChildToolMode,
+  withheldToolReason,
+  type ChildToolMode,
+} from "./cache-prefix.ts";
+import { forkEntriesForChild, selectForkBranch, sliceActiveContextEntries, type ForkSnapshot } from "./fork.ts";
 import { deriveChildSessionDir } from "./sidecar.ts";
 import {
   ChildPromptCoordinator,
@@ -42,12 +59,24 @@ export const BTW_WITHHELD_TOOLS: readonly string[] = ["edit", "write", "goal"];
 export const SEND_TO_MAIN_PREFIX = "[Relayed from my BTW side conversation]";
 export const PARENT_UPDATE_AVAILABLE_CUSTOM_TYPE = "btw-parent-update-available";
 export const PARENT_UPDATE_AVAILABLE_MESSAGE = "Newer completed parent context is available. Call check_parent_updates when the answer may depend on parent work completed after this BTW fork.";
+export const BTW_POSTURE_CUSTOM_TYPE = "btw-child-posture";
 
 export const CHILD_APPEND_PROMPT = `You are in BTW, a read-only side conversation forked from the main session, possibly mid-work, so the user can ask questions and think things through while main keeps working.
 
 - Answer, explain, investigate, and discuss, leaving files, repositories, and outside systems exactly as you found them. Read-only inspection — reading, searching, git log/diff/status, read-only queries — is the whole toolbox. When the user wants a change made, it belongs in the main session; offer to relay it.
 - The history may end inside an unfinished task or carry an active goal. Both belong to the main session and continue there; treat the history as context and address only what the user asks in BTW.
 - Nothing said here reaches main on its own. When the user asks you to tell, send, or relay something to main, call ${SEND_TO_MAIN_TOOL} with a self-contained message in the user's voice — usually the verdict you reached together.
+- Main may be changing files as you read them; re-read before relying on details.`;
+
+export const CHILD_POSTURE_PRESERVE_PREFIX = `You are in BTW, a read-only side conversation forked from the main session, possibly mid-work, so the user can ask questions and think things through while main keeps working.
+
+- Answer, explain, investigate, and discuss, leaving files, repositories, and outside systems exactly as you found them. Read-only inspection — reading, searching, git log/diff/status, read-only queries — is the whole toolbox. File-editing and goal tools (${BTW_WITHHELD_TOOLS.join(", ")}) are disabled here and will be blocked if called; when the user wants a change made, it belongs in the main session; offer to relay it.
+- The history may end inside an unfinished task or carry an active goal. Both belong to the main session and continue there; treat the history as context and address only what the user asks in BTW.
+- Nothing said here reaches main on its own. When the user explicitly asks you to tell, send, or relay something to main, include a standalone block at the end of your reply:
+<${INLINE_RELAY_TAG}>
+self-contained message in the user's voice
+</${INLINE_RELAY_TAG}>
+BTW automatically delivers its contents to the main session.
 - Main may be changing files as you read them; re-read before relying on details.`;
 
 export interface ChildRuntimeCallbacks {
@@ -61,6 +90,7 @@ export interface ChildRuntimeCallbacks {
 
 export interface ChildRuntimeHandle {
   readonly session: AgentSession;
+  readonly toolMode?: ChildToolMode;
   /** Directory holding the aside's session file (a sidecar dir, or a private temp dir). */
   readonly childSessionDir: string;
   /** The aside's own session file. Kept after close when it lives in a sidecar dir. */
@@ -111,7 +141,9 @@ export function filterBtwExtensions(
   extensions: readonly Extension[],
   extensionRoot: string,
 ): { extensions: Extension[]; removed: number } {
-  const kept = extensions.filter((extension) => !isWithin(extension.resolvedPath, extensionRoot));
+  const kept = extensions.filter(
+    (extension) => extension.path?.startsWith("<inline:") || !isWithin(extension.resolvedPath, extensionRoot),
+  );
   return { extensions: kept, removed: extensions.length - kept.length };
 }
 
@@ -145,7 +177,7 @@ export function serializeFork(snapshot: ForkSnapshot, identity?: { id: string; t
     cwd: snapshot.cwd,
     ...(snapshot.parentSessionFile ? { parentSession: snapshot.parentSessionFile } : {}),
   };
-  return `${[header, ...forkEntriesForChild(snapshot.entries)].map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+  return `${[header, ...sliceActiveContextEntries(forkEntriesForChild(snapshot.entries))].map((entry) => JSON.stringify(entry)).join("\n")}\n`;
 }
 
 /**
@@ -249,6 +281,39 @@ export function missingInheritedToolsNotice(missingTools: readonly string[]): st
   return `BTW opened without ${missingTools.length} parent tool(s) that are not available in a fresh load: ${missingTools.join(", ")}. Restart or /reload the parent to bring them back in sync.`;
 }
 
+function hasActiveSystemMessage(entries: readonly SessionEntry[]): boolean {
+  let lastCompactIdx = -1;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (entries[index]!.type === "compaction") {
+      lastCompactIdx = index;
+      break;
+    }
+  }
+  if (lastCompactIdx >= 0) {
+    const compaction = entries[lastCompactIdx]!;
+    if (compaction.type === "compaction" && "systemMessage" in compaction && compaction.systemMessage) {
+      return true;
+    }
+    return entries
+      .slice(lastCompactIdx + 1)
+      .some((entry) => entry.type === "message" && entry.message.role === "system");
+  }
+  return entries.some((entry) => entry.type === "message" && entry.message.role === "system");
+}
+
+function stubToolForParentDeclaration(parentTool: Tool, errorMessage: string) {
+  return {
+    name: parentTool.name,
+    label: parentTool.name,
+    description: parentTool.description,
+    parameters: parentTool.parameters as TSchema,
+    ...(parentTool.constrainedSampling === undefined ? {} : { constrainedSampling: parentTool.constrainedSampling }),
+    async execute(): Promise<{ content: Array<{ type: "text"; text: string }>; details: Record<string, never> }> {
+      throw new Error(errorMessage);
+    },
+  };
+}
+
 export async function createChildRuntime(input: CreateChildRuntimeInput): Promise<ChildRuntimeHandle> {
   const { snapshot, callbacks } = input;
   const extensionRoot = input.extensionRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -262,27 +327,102 @@ export async function createChildRuntime(input: CreateChildRuntimeInput): Promis
   let unsubscribe: (() => void) | undefined;
 
   try {
-    await writeFile(childSessionFile, serializeFork(snapshot, location.identity), { encoding: "utf8", mode: 0o600 });
-
     const settingsManager = SettingsManager.create(snapshot.cwd, agentDir);
     settingsManager.setProjectTrusted(snapshot.projectTrusted);
-    // pi >= 0.80.8: a fresh ModelRuntime from the same agentDir auth/models files
-    // (the child loads filtered extensions, so alias providers re-register there).
-    const modelRuntime =
-      input.modelRuntime ??
-      (await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") }));
     const promptOptions = snapshot.systemPromptOptions;
-    const appendSystemPrompt = [promptOptions.appendSystemPrompt, CHILD_APPEND_PROMPT]
-      .filter((value): value is string => Boolean(value?.trim()));
+    const forkEntries = sliceActiveContextEntries(forkEntriesForChild(snapshot.entries));
+    const parentHasSystemMessage = hasActiveSystemMessage(forkEntries);
+    // When the parent already has a leading system message, keep appendSystemPrompt
+    // untouched so Turn 1 never mutates the cached system-prompt head, and deliver
+    // the BTW posture as a tail custom_message instead. On a brand-new session with
+    // no prior system message yet, there is no cached prefix to preserve and putting
+    // the posture in appendSystemPrompt keeps messages[0] as the leading system entry.
+    const appendSystemPrompt = (
+      parentHasSystemMessage
+        ? [promptOptions.appendSystemPrompt]
+        : [promptOptions.appendSystemPrompt, CHILD_APPEND_PROMPT]
+    ).filter((value): value is string => Boolean(value?.trim()));
+
+    let toolMode: ChildToolMode = "native-delta";
+    let toolPinApi: ExtensionAPI | undefined;
+    const reportRelayOutcome = (outcome: RelayOutcome) => {
+      if (outcome.delivered) callbacks.onNotice(SENT_TEXT, "info");
+      else callbacks.onNotice(notDeliveredText(outcome.reason), "error");
+    };
+
+    // Placed first in extension load order so post-bind registerTool() overrides
+    // win Pi's first-registration-wins getAllRegisteredTools() lookup when pinning
+    // drifted schemas or installing hard-blocked stubs in preserve-prefix mode.
+    const btwToolPinExtension = (pinPi: ExtensionAPI) => {
+      toolPinApi = pinPi;
+    };
+
+    // Placed last in extension load order so its hooks run after every inherited
+    // extension:
+    // - hard-blocks withheld tools (edit/write/goal) before execute() can run;
+    // - pins system-prompt sections to the forked transcript's latest system message
+    //   so Turn 1 emits zero system-section churn (preserving prompt cache on every
+    //   provider and eliminating 60 KB+ cache-write bloat);
+    // - in preserve-prefix mode, relays standalone <btw_send_to_main> blocks on turn_end.
+    const btwChildExtension = (childPi: ExtensionAPI) => {
+      childPi.on("tool_call", (event) => {
+        if (BTW_WITHHELD_TOOLS.includes(event.toolName)) {
+          return { block: true, reason: withheldToolReason(event.toolName) };
+        }
+        return undefined;
+      });
+
+      childPi.on("before_agent_start", (event) => {
+        if (session) {
+          const currentSystem = getCurrentSystemMessage(session.messages);
+          if (currentSystem?.sections) {
+            pinSystemPromptToSections(event.systemPromptOptions, currentSystem.sections);
+          }
+        }
+        return undefined;
+      });
+
+      childPi.on("turn_end", async (event, ctx) => {
+        if (toolMode !== "preserve-prefix") return;
+        const message = event.message;
+        if (message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") {
+          return;
+        }
+        const text = message.content
+          .filter((block): block is { type: "text"; text: string } => block.type === "text")
+          .map((block) => block.text)
+          .join("\n");
+        const relays = extractInlineRelays(text);
+        for (const body of relays) {
+          const relayed = `${SEND_TO_MAIN_PREFIX}\n\n${body}`;
+          const outcome = await input.sendToParent(relayed, ctx.signal);
+          reportRelayOutcome(outcome);
+        }
+      });
+    };
 
     const loader = new DefaultResourceLoader({
       cwd: snapshot.cwd,
       agentDir,
       settingsManager,
       ...(promptOptions.customPrompt ? { systemPrompt: promptOptions.customPrompt } : {}),
-      appendSystemPrompt,
+      ...(appendSystemPrompt.length > 0 ? { appendSystemPrompt } : {}),
+      // BTW borrows the parent's theme, does not embed slash-template menus, and
+      // already inherits skills/context files from the parent snapshot when present.
+      noThemes: true,
+      noPromptTemplates: true,
+      ...(promptOptions.skills ? { noSkills: true } : {}),
+      ...(promptOptions.contextFiles ? { noContextFiles: true } : {}),
+      extensionFactories: [btwToolPinExtension, btwChildExtension],
       extensionsOverride(base) {
         const filtered = filterBtwExtensions(base.extensions, extensionRoot);
+        const firstInlineIdx = filtered.extensions.findIndex((ext) => ext.path?.startsWith("<inline:"));
+        if (firstInlineIdx > 0) {
+          const reordered = [...filtered.extensions];
+          const [pinExt] = reordered.splice(firstInlineIdx, 1);
+          reordered.unshift(pinExt!);
+          return { ...base, extensions: reordered };
+        }
         return { ...base, extensions: filtered.extensions };
       },
       skillsOverride(base) {
@@ -296,26 +436,51 @@ export async function createChildRuntime(input: CreateChildRuntimeInput): Promis
           : base;
       },
     });
-    await loader.reload();
+
+    // Run independent startup I/O concurrently: fork serialization/write, model
+    // runtime initialization, and extension resource loading.
+    const forkHeader = {
+      type: "session" as const,
+      version: CURRENT_SESSION_VERSION,
+      id: location.identity.id,
+      timestamp: location.identity.timestamp,
+      cwd: snapshot.cwd,
+      ...(snapshot.parentSessionFile ? { parentSession: snapshot.parentSessionFile } : {}),
+    };
+    const serializedFork = `${[forkHeader, ...forkEntries].map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+    const [, modelRuntime] = await Promise.all([
+      writeFile(childSessionFile, serializedFork, { encoding: "utf8", mode: 0o600 }),
+      // pi >= 0.80.8: a fresh ModelRuntime from the same agentDir auth/models files
+      // (the child loads filtered extensions, so alias providers re-register there).
+      input.modelRuntime
+        ? Promise.resolve(input.modelRuntime)
+        : ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") }),
+      loader.reload(),
+    ]);
 
     const tracker = new ParentUpdateTracker(snapshot.entryIds, {}, input.parentIsIdle);
     let observedCompletedParentIds = [...snapshot.entryIds];
     const announcedParentHeads = new Set(snapshot.forkLeafId ? [snapshot.forkLeafId] : []);
     const updateTool = createParentUpdateTool(tracker, input.parentSessionManager);
-    const sendToMainTool = createSendToMainTool(input.sendToParent, (outcome) => {
-      if (outcome.delivered) callbacks.onNotice(SENT_TEXT, "info");
-      else callbacks.onNotice(notDeliveredText(outcome.reason), "error");
-    });
+    const sendToMainTool = createSendToMainTool(input.sendToParent, reportRelayOutcome);
     const inherited = inheritedRuntimeSpec(snapshot);
-    const activeToolNames = inherited.activeToolNames;
     const sessionManager = SessionManager.open(childSessionFile, childSessionDir, inherited.cwd);
+    const forkedMessages = sessionManager.buildSessionContext().messages;
+    const parentTranscriptTools = getCurrentTools(forkedMessages);
+    const parentToolByName = new Map(parentTranscriptTools.map((tool) => [tool.name, tool]));
+    toolMode = selectChildToolMode(snapshot.model, parentTranscriptTools);
+    const targetToolNames = toolMode === "preserve-prefix"
+      ? parentTranscriptTools.map((tool) => tool.name)
+      : inherited.activeToolNames;
+    const customTools = toolMode === "preserve-prefix" ? [] : [updateTool, sendToMainTool];
+
     const created = await createAgentSession({
       cwd: inherited.cwd,
       agentDir,
       model: inherited.model,
       thinkingLevel: inherited.thinkingLevel,
-      tools: activeToolNames,
-      customTools: [updateTool, sendToMainTool],
+      tools: targetToolNames,
+      customTools,
       sessionManager,
       settingsManager,
       modelRuntime,
@@ -371,12 +536,81 @@ export async function createChildRuntime(input: CreateChildRuntimeInput): Promis
 
     // A child extension's session_start (e.g. mcp-tool-loadout) can recompute its own
     // budgeted active set and deactivate part of the inherited set while binding. Re-assert
-    // the parent's active tools so the fork faithfully inherits them. The check below then
-    // only catches names that are genuinely unregistered in the child, not merely deactivated.
-    session.setActiveToolsByName(activeToolNames);
+    // the target tool set so prepareLoadout runs and active declarations are visible.
+    session.setActiveToolsByName(targetToolNames);
 
-    const actualTools = new Set(session.getActiveToolNames());
-    const missingTools = activeToolNames.filter((name) => !actualTools.has(name));
+    // Reconcile child tool declarations against the parent's transcript so schema drift
+    // from a fresh extension load never triggers redundant tool re-declarations or busts
+    // the provider prompt cache. In preserve-prefix mode, withheld tools stay declared as
+    // hard-blocked stubs and unavailable tools as error stubs so byte-0 params.tools stays
+    // byte-identical to the parent.
+    let missingTools: string[] = [];
+    if (toolPinApi && parentTranscriptTools.length > 0) {
+      const activeDecls = new Map(session.agent.state.tools.map((tool) => [tool.name, toToolDeclaration(tool)]));
+      let registeredOverrides = false;
+
+      if (toolMode === "preserve-prefix") {
+        for (const parentTool of parentTranscriptTools) {
+          if (BTW_WITHHELD_TOOLS.includes(parentTool.name)) {
+            toolPinApi.registerTool(stubToolForParentDeclaration(parentTool, withheldToolReason(parentTool.name)));
+            registeredOverrides = true;
+            continue;
+          }
+          const existing = session.getToolDefinition(parentTool.name);
+          if (!existing) {
+            missingTools.push(parentTool.name);
+            toolPinApi.registerTool(
+              stubToolForParentDeclaration(
+                parentTool,
+                `Tool "${parentTool.name}" is not available in this BTW child session.`,
+              ),
+            );
+            registeredOverrides = true;
+            continue;
+          }
+          const currentDecl = activeDecls.get(parentTool.name);
+          if (!currentDecl || !declarationsEqual(parentTool, currentDecl)) {
+            toolPinApi.registerTool({
+              ...existing,
+              description: parentTool.description,
+              parameters: parentTool.parameters as TSchema,
+              ...(parentTool.constrainedSampling === undefined
+                ? {}
+                : { constrainedSampling: parentTool.constrainedSampling }),
+            });
+            registeredOverrides = true;
+          }
+        }
+      } else {
+        for (const name of targetToolNames) {
+          const parentTool = parentToolByName.get(name);
+          if (!parentTool) continue;
+          const existing = session.getToolDefinition(name);
+          if (!existing) continue;
+          const currentDecl = activeDecls.get(name);
+          if (!currentDecl || !declarationsEqual(parentTool, currentDecl)) {
+            toolPinApi.registerTool({
+              ...existing,
+              description: parentTool.description,
+              parameters: parentTool.parameters as TSchema,
+              ...(parentTool.constrainedSampling === undefined
+                ? {}
+                : { constrainedSampling: parentTool.constrainedSampling }),
+            });
+            registeredOverrides = true;
+          }
+        }
+      }
+
+      if (registeredOverrides) {
+        session.setActiveToolsByName(targetToolNames);
+      }
+    }
+
+    if (toolMode === "native-delta") {
+      const actualTools = new Set(session.getActiveToolNames());
+      missingTools = targetToolNames.filter((name) => !actualTools.has(name));
+    }
     if (missingTools.length > 0) {
       // The parent's tool registry can legitimately drift from what a fresh load produces:
       // config edited since the parent started, runtime-only SDK tools, a server that failed
@@ -399,17 +633,45 @@ export async function createChildRuntime(input: CreateChildRuntimeInput): Promis
     }
 
     let closePromise: Promise<void> | undefined;
-    coordinator = new ChildPromptCoordinator({
-      prompt: (text, mode, onAdmitted) => session!.prompt(text, {
-        streamingBehavior: mode,
-        preflightResult: onAdmitted,
-      }),
-      appendAnnouncement: (announcement, mode) => session!.sendCustomMessage({
-        customType: PARENT_UPDATE_AVAILABLE_CUSTOM_TYPE,
-        content: PARENT_UPDATE_AVAILABLE_MESSAGE,
+    const ensurePostureMessage = async (): Promise<void> => {
+      if (!parentHasSystemMessage || !session || !session.isIdle) return;
+      const hasPosture = session.messages.some(
+        (message) => message.role === "custom" && message.customType === BTW_POSTURE_CUSTOM_TYPE,
+      );
+      if (hasPosture) return;
+      await session.sendCustomMessage({
+        customType: BTW_POSTURE_CUSTOM_TYPE,
+        content: toolMode === "preserve-prefix" ? CHILD_POSTURE_PRESERVE_PREFIX : CHILD_APPEND_PROMPT,
         display: false,
-        details: { parentHeadId: announcement.parentHeadId },
-      }, { deliverAs: mode }),
+      }, { triggerTurn: false });
+    };
+    coordinator = new ChildPromptCoordinator({
+      prompt: async (text, mode, onAdmitted) => {
+        await ensurePostureMessage();
+        return session!.prompt(text, {
+          streamingBehavior: mode,
+          preflightResult: onAdmitted,
+        });
+      },
+      appendAnnouncement: async (announcement, mode) => {
+        if (toolMode === "preserve-prefix") {
+          const pulled = tracker.pull(input.parentSessionManager);
+          if (pulled.status === "no_updates") return;
+          await session!.sendCustomMessage({
+            customType: PARENT_UPDATE_AVAILABLE_CUSTOM_TYPE,
+            content: pulled.text,
+            display: false,
+            details: { parentHeadId: announcement.parentHeadId, ...pulled.details },
+          }, { deliverAs: mode });
+          return;
+        }
+        await session!.sendCustomMessage({
+          customType: PARENT_UPDATE_AVAILABLE_CUSTOM_TYPE,
+          content: PARENT_UPDATE_AVAILABLE_MESSAGE,
+          display: false,
+          details: { parentHeadId: announcement.parentHeadId },
+        }, { deliverAs: mode });
+      },
       isIdle: () => session!.isIdle,
       clearQueue: () => queuedFrom(session!.clearQueue()),
       queuedPrompts: () => queuedFrom({
@@ -431,6 +693,7 @@ export async function createChildRuntime(input: CreateChildRuntimeInput): Promis
 
     const runtime: ChildRuntimeHandle = {
       session,
+      toolMode,
       childSessionDir,
       childSessionFile,
       ...(disposableDir ? { disposableDir } : {}),

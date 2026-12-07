@@ -68,7 +68,7 @@ async function respond(body: any): Promise<string> {
     await summaryGate;
     return sse([text("## Goal\nSummary of the parent conversation.")], "end_turn");
   }
-  const last = body.messages?.at(-1);
+  const last = [...(body.messages ?? [])].reverse().find((message: { role?: string }) => message.role !== "system");
   if (Array.isArray(last?.content) && last.content.some((block: { type?: string }) => block.type === "tool_result")) {
     return sse([text("done relaying")], "end_turn");
   }
@@ -121,7 +121,16 @@ before(async () => {
           baseUrl: server.url,
           apiKey: "test-key",
           api: "anthropic-messages",
-          models: [{ id: MODEL, name: MODEL, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200_000, maxTokens: 1_000 }],
+          models: [{
+            id: MODEL,
+            name: MODEL,
+            reasoning: false,
+            input: ["text"],
+            compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 200_000,
+            maxTokens: 1_000,
+          }],
         },
       },
     }),

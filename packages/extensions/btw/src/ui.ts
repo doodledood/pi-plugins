@@ -68,6 +68,18 @@ const TRANSCRIPT_OMISSION_MARKER = "… older BTW transcript omitted; full child
 const ITEM_OMISSION_MARKER = "… older projected content omitted …";
 /** Queued prompts listed above the editor; the rest collapse into one "+N more" line. */
 const MAX_QUEUE_LINES = 4;
+const BREATHING_FRAMES = ["●", "◉", "○", "◉"] as const;
+const ACTIVITY_TICK_MS = 250;
+
+type ChildActivity = "waiting" | "thinking" | "writing" | "tool";
+
+export function formatElapsed(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1_000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m ${seconds}s`;
+}
 
 function estimateBytes(value: unknown): number {
   try {
@@ -384,6 +396,11 @@ export class BtwOverlay implements Component, Focusable {
   private phaseMessage = "Forking the parent's latest state…";
   private parentRunning = false;
   private childRunning = false;
+  private childActivity: ChildActivity = "waiting";
+  private activeToolName: string | undefined;
+  private activityStartedAt: number | undefined;
+  private spinnerFrame = 0;
+  private activityTimer: ReturnType<typeof setInterval> | undefined;
   private childSession: AgentSession | undefined;
   private forkLeafId: string | null = null;
   private scrollFromBottom = 0;
@@ -409,6 +426,7 @@ export class BtwOverlay implements Component, Focusable {
     };
     this.editor = new Editor(tui, editorTheme, { paddingX: 1, autocompleteMaxVisible: 5 });
     this.editor.onSubmit = (text) => this.submit(text, "steer");
+    this.startActivityTimer();
   }
 
   get focused(): boolean {
@@ -430,6 +448,7 @@ export class BtwOverlay implements Component, Focusable {
     this.childSession = session;
     this.phase = "ready";
     this.phaseMessage = "Independent context · shared workspace";
+    if (!this.childRunning) this.stopActivityTimer();
     this.requestRender();
   }
 
@@ -437,6 +456,7 @@ export class BtwOverlay implements Component, Focusable {
   setOpeningMessage(message: string): void {
     this.phase = "opening";
     this.phaseMessage = message;
+    this.startActivityTimer();
     this.requestRender();
   }
 
@@ -444,6 +464,7 @@ export class BtwOverlay implements Component, Focusable {
     this.phase = "closing";
     this.phaseMessage = message;
     this.editor.disableSubmit = true;
+    this.stopActivityTimer();
     this.requestRender();
   }
 
@@ -509,9 +530,15 @@ export class BtwOverlay implements Component, Focusable {
     switch (event.type) {
       case "agent_start":
         this.childRunning = true;
+        this.childActivity = "waiting";
+        this.activeToolName = undefined;
+        this.startActivityTimer(true);
         break;
       case "agent_settled":
         this.childRunning = false;
+        this.childActivity = "waiting";
+        this.activeToolName = undefined;
+        if (this.phase !== "opening") this.stopActivityTimer();
         break;
       case "message_start":
         if (event.message.role === "user") {
@@ -536,6 +563,18 @@ export class BtwOverlay implements Component, Focusable {
         break;
       case "message_update":
         if (event.message.role === "assistant") {
+          const sub = event.assistantMessageEvent?.type;
+          if (sub === "thinking_start" || sub === "thinking_delta") {
+            this.childActivity = "thinking";
+            this.activeToolName = undefined;
+          } else if (sub === "text_start" || sub === "text_delta") {
+            this.childActivity = "writing";
+            this.activeToolName = undefined;
+          } else if (sub === "toolcall_start" || sub === "toolcall_delta") {
+            this.childActivity = "tool";
+            const lastTool = [...event.message.content].reverse().find((block) => block.type === "toolCall");
+            if (lastTool?.type === "toolCall") this.activeToolName = lastTool.name;
+          }
           const assistant = this.findStreamingAssistant();
           const projected = projectAssistantMessage(event.message);
           assistant?.updateContent(projected);
@@ -568,6 +607,8 @@ export class BtwOverlay implements Component, Focusable {
         }
         break;
       case "tool_execution_start": {
+        this.childActivity = "tool";
+        this.activeToolName = event.toolName;
         const component = this.ensureTool(event.toolName, event.toolCallId, event.args);
         component.markExecutionStarted();
         break;
@@ -585,6 +626,10 @@ export class BtwOverlay implements Component, Focusable {
         component?.updateResult(projected);
         if (component) this.updateToolResultEstimate(component, estimateBytes(projected));
         this.pendingTools.delete(event.toolCallId);
+        if (this.pendingTools.size === 0 && this.childRunning) {
+          this.childActivity = "waiting";
+          this.activeToolName = undefined;
+        }
         break;
       }
       case "compaction_start":
@@ -782,17 +827,23 @@ export class BtwOverlay implements Component, Focusable {
     const border = (value: string) => this.theme.fg(borderColor, value);
     const dimBorder = (value: string) => this.theme.fg("borderMuted", value);
 
-    const childDot = this.childRunning
-      ? this.theme.fg("accent", "●")
-      : this.theme.fg("success", "●");
+    const frame = BREATHING_FRAMES[this.spinnerFrame % BREATHING_FRAMES.length]!;
+    const elapsed = this.activityStartedAt === undefined
+      ? undefined
+      : formatElapsed(Date.now() - this.activityStartedAt);
     const parentDot = this.parentRunning
       ? this.theme.fg("warning", "●")
       : this.theme.fg("dim", "○");
+    const parentStatus = `${parentDot} parent ${this.parentRunning ? "running" : "idle"}`;
     const focusLabel = this._focused ? this.theme.fg("accent", "FOCUSED") : this.theme.fg("dim", "VISIBLE");
     const fork = this.forkLeafId ? this.forkLeafId.slice(0, 8) : "root";
     const statusText = this.phase === "ready"
-      ? `${childDot} child ${this.childRunning ? "running" : "ready"}   ${parentDot} parent ${this.parentRunning ? "running" : "idle"}`
-      : this.theme.fg("warning", this.phaseMessage);
+      ? (this.childRunning
+        ? `${this.theme.fg("accent", frame)} child ${this.activityLabel()}${elapsed ? ` ${this.theme.fg("dim", elapsed)}` : ""}   ${parentStatus}`
+        : `${this.theme.fg("success", "●")} child ready   ${parentStatus}`)
+      : this.phase === "opening"
+        ? `${this.theme.fg("warning", frame)} ${this.theme.fg("warning", this.phaseMessage)}${elapsed ? ` ${this.theme.fg("dim", elapsed)}` : ""}   ${parentStatus}`
+        : this.theme.fg("warning", this.phaseMessage);
 
     // Editor already maintains a cursor-aware viewport. Keep it intact: tail
     // slicing can hide the current line and cursor when editing near the top of
@@ -851,6 +902,14 @@ export class BtwOverlay implements Component, Focusable {
         allTranscriptLines.push(this.theme.fg("muted", "Ask a side question while main keeps working."));
         allTranscriptLines.push(this.theme.fg("dim", "BTW sees main's later work only when it checks for updates."));
       }
+    } else if (this.phase === "ready" && this.childRunning && this.childActivity === "waiting") {
+      const waitParts = [
+        `${this.theme.fg("accent", frame)} ${this.theme.fg("muted", "Waiting for model…")}`,
+        ...(elapsed ? [this.theme.fg("dim", elapsed)] : []),
+        ...(this.parentRunning ? [this.theme.fg("dim", "· independent of main")] : []),
+      ];
+      allTranscriptLines.push("");
+      allTranscriptLines.push(truncateToWidth(waitParts.join(" "), contentWidth, ""));
     }
 
     this.lastMaxScroll = Math.max(0, allTranscriptLines.length - transcriptViewport);
@@ -933,9 +992,50 @@ export class BtwOverlay implements Component, Focusable {
     for (const item of this.transcript) item.component.invalidate();
   }
 
+  private activityLabel(): string {
+    switch (this.childActivity) {
+      case "thinking":
+        return "thinking";
+      case "writing":
+        return "writing";
+      case "tool":
+        return this.activeToolName ? `running ${this.activeToolName}` : "running tool";
+      case "waiting":
+        return "waiting for model";
+    }
+  }
+
+  private startActivityTimer(resetStart = false): void {
+    if (this.disposed) return;
+    if (resetStart || this.activityStartedAt === undefined) {
+      this.activityStartedAt = Date.now();
+      this.spinnerFrame = 0;
+    }
+    if (this.activityTimer) return;
+    this.activityTimer = setInterval(() => {
+      if (this.disposed) {
+        this.stopActivityTimer();
+        return;
+      }
+      this.spinnerFrame = (this.spinnerFrame + 1) % BREATHING_FRAMES.length;
+      this.requestRender();
+    }, ACTIVITY_TICK_MS);
+    this.activityTimer.unref?.();
+  }
+
+  private stopActivityTimer(): void {
+    if (this.activityTimer) {
+      clearInterval(this.activityTimer);
+      this.activityTimer = undefined;
+    }
+    this.activityStartedAt = undefined;
+    this.spinnerFrame = 0;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopActivityTimer();
     this.pendingTools.clear();
     this.transcript.length = 0;
     this.transcriptEstimatedBytes = 0;

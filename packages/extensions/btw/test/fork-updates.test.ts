@@ -11,7 +11,7 @@ import {
   type ExtensionContext,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { forkEntriesForChild, selectForkBranch, snapshotParent, type ForkSnapshot } from "../src/fork.ts";
+import { forkEntriesForChild, selectForkBranch, sliceActiveContextEntries, snapshotParent, type ForkSnapshot } from "../src/fork.ts";
 import {
   CHECK_PARENT_UPDATES_TOOL,
   SEND_TO_MAIN_TOOL,
@@ -277,9 +277,10 @@ test("fork branch trims only a dangling tool-use assistant and anything after it
   );
 });
 
-test("serialized fork restores Pi's compaction-aware context", async () => {
+test("serialized fork restores Pi's compaction-aware context and omits pre-compaction dead entries", async () => {
   const entries: SessionEntry[] = [
-    user("01", null, "old user"),
+    modelEntry("00", null, "pre-compact-model"),
+    user("01", "00", "old user"),
     assistant("02", "01", "old assistant"),
     user("03", "02", "kept user"),
     assistant("04", "03", "kept assistant"),
@@ -293,12 +294,27 @@ test("serialized fork restores Pi's compaction-aware context", async () => {
       tokensBefore: 100,
     },
   ];
+  const sliced = sliceActiveContextEntries(entries);
+  assert.deepEqual(
+    sliced.map((item) => item.id),
+    ["00", "03", "04", "05"],
+    "entries strictly before firstKeptEntryId are dropped except the active model/thinking setting",
+  );
+  assert.deepEqual(sliced.map((item) => item.parentId), [null, "00", "03", "04"]);
+  assert.equal(entries[3]?.parentId, "02", "input entries are not mutated");
+
   const dir = await mkdtemp(join(tmpdir(), "btw-fork-test-"));
   const file = join(dir, "fork.jsonl");
+  const unslicedFile = join(dir, "unsliced.jsonl");
   try {
     await writeFile(file, serializeFork(snapshot(entries)), "utf8");
+    const unslicedHeader = { type: "session", version: 3, id: "unsliced", timestamp: "2026-07-13T00:00:00.000Z", cwd: "/tmp/btw-workspace" };
+    await writeFile(unslicedFile, `${[unslicedHeader, ...forkEntriesForChild(entries)].map((e) => JSON.stringify(e)).join("\n")}\n`, "utf8");
     const restored = SessionManager.open(file, dir, "/tmp/btw-workspace");
+    const unsliced = SessionManager.open(unslicedFile, dir, "/tmp/btw-workspace");
+    assert.deepEqual(restored.getEntries().map((item) => item.id), ["00", "03", "04", "05"]);
     const context = restored.buildSessionContext();
+    assert.deepEqual(context, unsliced.buildSessionContext(), "sliced fork produces the exact same buildSessionContext as full history");
     assert.deepEqual(context.messages.map((message) => message.role), [
       "compactionSummary",
       "user",
