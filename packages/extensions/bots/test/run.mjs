@@ -7,7 +7,9 @@ import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "pi-bots-tests-"));
 const args = [...process.execArgv, "--import", "tsx", "--test", "--test-timeout=60000", ...process.argv.slice(2)];
-const child = spawn(process.execPath, args, { stdio: "inherit", env: { ...process.env, TMPDIR: dir } });
+const env = { ...process.env, TMPDIR: dir };
+delete env.PI_BOT_WORKER;
+const child = spawn(process.execPath, args, { stdio: "inherit", env });
 
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => child.kill(signal));
 child.on("error", (error) => {
