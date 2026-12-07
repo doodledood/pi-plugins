@@ -7,7 +7,17 @@ const errors = [];
 const expectedExtensions = ["advisor-consult", "bots", "btw", "cache-optimization", "goal-controller", "mcp-tool-loadout", "context-breakdown", "gpt-fast-toggle", "herdr-bridge", "model-aliases", "message-stash", "openai-max-output-floor", "openai-tts", "panel", "simple-statusline", "skill-argument-hints", "slack-companion", "tool-activity-renderer", "widget-dock"];
 const directoryEntryExtensions = new Set(["advisor-consult", "bots", "btw", "goal-controller", "herdr-bridge", "mcp-tool-loadout", "model-aliases", "openai-tts", "panel", "slack-companion"]);
 const packageRootEntryExtensions = new Set(["btw"]);
-const expectedSkills = ["sync-pi-setup"];
+const expectedSkills = [
+  "agent-principles",
+  "architecture-principles",
+  "code-principles",
+  "design-principles",
+  "product-principles",
+  "security-principles",
+  "sync-pi-setup",
+  "working-practice-principles",
+  "writing-principles",
+];
 const expectedThemes = ["deep-focus-pi", "graphite"];
 const expectedSetupAgents = ["Explore"];
 const expectedSetupSkills = ["deletion-pass", "telegram"];

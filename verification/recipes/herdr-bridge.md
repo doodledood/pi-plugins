@@ -31,7 +31,6 @@ Proves: against the installed Herdr, in a session of its own with Pis on a scrip
 a start lands a real Pi in the right folder and tab, dialog waits show blocked, every wake-up
 arrives once and in order, wake-ups survive a reload and a resume, a waiting dialog is answered
 through the wake-up's own steps, and a worker on the person's installed packages comes up.
-Workload: varies
 
 ## Gotchas
 

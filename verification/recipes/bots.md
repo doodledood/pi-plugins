@@ -35,12 +35,10 @@ Proves: the package works standalone (zero dependency on other `pi-plugins` pack
   shutdown).
 - `/bots` interactive TUI overlay renders cleanly at 60, 100, and 140 columns with target-named
   delete confirmation.
-Line: 3.1 s on darwin-arm64-12cpu
 
 ### types
 Run: `npm run typecheck --workspace @doodledood/pi-bots`
 Proves: the package compiles with no TypeScript errors.
-Line: 3.1 s on darwin-arm64-12cpu
 
 ## Gotchas
 
