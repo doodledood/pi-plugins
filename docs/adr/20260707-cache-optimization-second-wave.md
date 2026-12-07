@@ -6,11 +6,6 @@ Accepted
 ## Area
 cache-optimization
 
-- **Date:** 2026-07-07
-- **Status:** Accepted
-- **Supersedes/corrects:** part of [20260706-cache-optimization-extension](20260706-cache-optimization-extension.md)
-- **Related:** [20260706-cache-efficiency-observability](20260706-cache-efficiency-observability.md), [20260624-keep-goal-statusline-separate](20260624-keep-goal-statusline-separate.md)
-
 ## Context
 
 The first cache-optimization extension shipped `/cache`, Anthropic cache keeper, and a bounded TTL keepalive. Follow-up forensics over the 14-day pre-activation window found roughly $659 modeled cache-break waste on roughly $5,054 total spend. That investigation also falsified one label in the first ADR: the previously described "$131/14d in-flight TTL waits" class was not mainly foreground tools waiting mid-turn.
@@ -74,3 +69,8 @@ Finally, the same research reaffirmed that Anthropic 1h retention is not the rig
 
 ## Enforced by
 partly — `packages/extensions/cache-optimization/extensions/cache-optimization/keepalive.test.ts` ("generic background-launch flag arms idle background work") and `packages/extensions/mcp-tool-loadout/extensions/mcp-tool-loadout/actions.test.ts` ("performCacheSafeLoadTools returns schemas and proxy examples without changing active tools") pin background arming and cache-safe loading; the deliberate non-actions stay judgment.
+
+## Source
+- Date: 2026-07-07
+- Supersedes/corrects: part of [20260706-cache-optimization-extension](20260706-cache-optimization-extension.md)
+- Related: [20260706-cache-efficiency-observability](20260706-cache-efficiency-observability.md), [20260624-keep-goal-statusline-separate](20260624-keep-goal-statusline-separate.md)

@@ -12,12 +12,7 @@
 | 2026-07-06 | [cache-optimization extension (keeper + keepalive) and head-stable goal reminders](20260706-cache-optimization-extension.md) | Accepted | cache-optimization |
 | 2026-07-06 | [Install from main and publish no release tags](20260706-track-main-for-installs-without-release-tags.md) | Accepted | packaging |
 | 2026-07-07 | [Use captured-provider-payload replay for adaptive-thinking TTL keepalive](20260707-adaptive-thinking-ttl-keepalive.md) | Accepted | cache-optimization |
-| 2026-07-07 | [Cache-optimization second wave](20260707-cache-optimization-second-wave.md) | Accepted | cache-optimization
-
-- **Date:** 2026-07-07
-- **Status:** Accepted
-- **Supersedes/corrects:** part of [20260706-cache-optimization-extension](20260706-cache-optimization-extension.md)
-- **Related:** [20260706-cache-efficiency-observability](20260706-cache-efficiency-observability.md), [20260624-keep-goal-statusline-separate](20260624-keep-goal-statusline-separate.md) |
+| 2026-07-07 | [Cache-optimization second wave](20260707-cache-optimization-second-wave.md) | Accepted | cache-optimization |
 | 2026-07-08 | [openai-max-output-floor extension](20260708-openai-max-output-floor-extension.md) | Accepted | openai-max-output-floor |
 | 2026-07-09 | [Advisor Consult Uses an Independent Subprocess](20260709-advisor-consult-independent-subprocess.md) | Accepted | advisor-consult |
 | 2026-07-28 | [Session-tree cost accounting via persistent parent-linked child sessions](20260728-session-tree-cost-accounting.md) | Accepted; narrowed by [20261104-run-slack-helpers-in-memory](20261104-run-slack-helpers-in-memory.md) (a Slack helper's session file keeps only its own entries, not a copy of its parent's) | cost-accounting |
