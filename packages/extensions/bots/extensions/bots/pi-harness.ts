@@ -279,6 +279,7 @@ export async function createBotHarness(opts: BotHarnessOptions = {}): Promise<Bo
             name: "pi-bots",
             factory: (pi) =>
               activate(pi, {
+                isWorker: false,
                 ...opts.overrides,
                 agentDir,
                 notifier,
