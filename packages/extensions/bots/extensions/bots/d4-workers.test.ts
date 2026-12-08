@@ -395,7 +395,7 @@ test("worker lifecycle: idle auto-stop (timer + 30m default), keeps working/wait
     sessionFile: bp.session,
     overrides: {
       workerQuietMs: 60_000,
-      workerIdleStopMs: 350,
+      workerIdleStopMs: 800,
       workerSpawnConfig: { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1" } },
       onWorkers: (s) => {
         supervisor = s;
@@ -425,6 +425,8 @@ test("worker lifecycle: idle auto-stop (timer + 30m default), keeps working/wait
         supervisor!.getRecord(errRec.workerId)?.status === "error",
       5000,
     );
+    // Drain all pre-stop worker notifications (done / needs_input / problem) before snapshotting LLM calls.
+    await h.session().waitForIdle();
 
     const idleJsonlBefore = readFileSync(idleRec.sessionFile, "utf8");
     const idlePidBefore = readPidsForSession(idleRec.sessionFile)[0]!;
