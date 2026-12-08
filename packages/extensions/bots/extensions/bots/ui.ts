@@ -777,12 +777,21 @@ export class BotsPanel implements Component {
         : this.mode === "shared"
           ? this.buildShared(inner)
           : this.mode === "detail"
-            ? this.buildDetail(inner)
+            ? this.buildDetail(inner, maxBodyRows)
             : this.buildList(inner);
 
-    const footerBlock = layout.footer.length > 0 ? ["", ...layout.footer] : [];
-    // Always reserve header and pinned footer first so esc back/close can never be sliced off.
-    const availableForMiddleAndFeedback = Math.max(0, maxBodyRows - layout.header.length - footerBlock.length);
+    const rawFooter = layout.footer;
+    const footerWithBlank = rawFooter.length > 0 ? ["", ...rawFooter] : [];
+    const useFooterBlank =
+      footerWithBlank.length > 0 && layout.header.length + footerWithBlank.length + 1 <= maxBodyRows;
+    const footerBlock = useFooterBlank ? footerWithBlank : rawFooter;
+
+    // Reserve footer first so esc back/close can never be sliced off even on 18-row split panes,
+    // and keep at least 1 middle row whenever possible.
+    const maxHeaderRows = Math.max(1, maxBodyRows - footerBlock.length - (maxBodyRows - footerBlock.length >= 2 ? 1 : 0));
+    const keptHeader = layout.header.length <= maxHeaderRows ? layout.header : layout.header.slice(0, maxHeaderRows);
+
+    const availableForMiddleAndFeedback = Math.max(0, maxBodyRows - keptHeader.length - footerBlock.length);
     const minMiddleRows = availableForMiddleAndFeedback >= 1 ? 1 : 0;
     const maxFeedbackRows = Math.max(0, availableForMiddleAndFeedback - minMiddleRows);
     let boundedFeedback: string[] = [];
@@ -808,7 +817,7 @@ export class BotsPanel implements Component {
       ? layoutScrollBlocks(layout.blocks, scrollBudget, this.paint, inner)
       : (layout.staticBody ?? []).slice(0, scrollBudget);
 
-    const visibleBody = [...layout.header, ...middleLines, ...boundedFeedback, ...footerBlock].slice(0, maxBodyRows);
+    const visibleBody = [...keptHeader, ...middleLines, ...boundedFeedback, ...footerBlock].slice(0, maxBodyRows);
 
     const top = this.paint.fg("border", `╭${"─".repeat(Math.max(1, width - 2))}╮`);
     const bottom = this.paint.fg("border", `╰${"─".repeat(Math.max(1, width - 2))}╯`);
@@ -953,7 +962,7 @@ export class BotsPanel implements Component {
     };
   }
 
-  private buildDetail(width: number): { header: string[]; blocks?: ScrollBlock[]; staticBody?: string[]; footer: string[] } {
+  private buildDetail(width: number, maxBodyRows = 26): { header: string[]; blocks?: ScrollBlock[]; staticBody?: string[]; footer: string[] } {
     const bot = this.selectedBot();
     if (!bot) return { header: [this.paint.fg("muted", "No bot selected.")], staticBody: [], footer: [] };
 
@@ -1001,18 +1010,27 @@ export class BotsPanel implements Component {
           : `Workers (${wc.total})`;
 
     const resumeHint = bot.isCurrent ? [] : ["o resume"];
-    const baseHeader = [
-      ...titleLines,
-      visibleWidth(statusPrefixRaw) + 12 <= width
-        ? `${statusPrefixStyled}${this.paint.fg("muted", cut(bot.config.role, roleRoom))}`
-        : `${stateStyled}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}`,
-      ...(visibleWidth(statusPrefixRaw) + 12 > width ? [this.paint.fg("muted", cut(bot.config.role, width))] : []),
-      this.paint.fg("dim", cut(`cwd: ${bot.config.cwd}`, width)),
-      ...metaLines,
-      this.paint.fg("borderMuted", "─".repeat(width)),
-      `${tabLabel("triggers", `Triggers (${bot.effectiveTriggers.length})`)}   ${tabLabel("workers", workersTabText)}   ${tabLabel("rules", `Rules (${bot.botRules.length})`)}`,
-    ];
-    const header = [...baseHeader, ""];
+    const compactDetail = maxBodyRows <= 16;
+    const tabsRow = `${tabLabel("triggers", `Triggers (${bot.effectiveTriggers.length})`)}   ${tabLabel("workers", workersTabText)}   ${tabLabel("rules", `Rules (${bot.botRules.length})`)}`;
+    const baseHeader = compactDetail
+      ? [
+          titleLines[0]!,
+          `${stateStyled}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}`,
+          this.paint.fg("borderMuted", "─".repeat(width)),
+          tabsRow,
+        ]
+      : [
+          ...titleLines,
+          visibleWidth(statusPrefixRaw) + 12 <= width
+            ? `${statusPrefixStyled}${this.paint.fg("muted", cut(bot.config.role, roleRoom))}`
+            : `${stateStyled}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}`,
+          ...(visibleWidth(statusPrefixRaw) + 12 > width ? [this.paint.fg("muted", cut(bot.config.role, width))] : []),
+          this.paint.fg("dim", cut(`cwd: ${bot.config.cwd}`, width)),
+          ...metaLines,
+          this.paint.fg("borderMuted", "─".repeat(width)),
+          tabsRow,
+        ];
+    const header = compactDetail ? baseHeader : [...baseHeader, ""];
 
     if (this.detailSection === "triggers") {
       const inheritLine = this.paint.fg(
@@ -1109,12 +1127,11 @@ export class BotsPanel implements Component {
         ...(wc.error > 0 ? [`${wc.error} error`] : []),
         ...(wc.stopped > 0 ? [`${wc.stopped} stopped`] : []),
       ];
-      // Group summary with the Workers tab header, separated from the list by one blank line.
-      const workersHeader = [
-        ...baseHeader,
-        ...wrapKeyHints(summaryParts, width).map((l) => this.paint.fg("muted", l)),
-        "",
-      ];
+      // Group summary with the Workers tab header, separated from the list by one blank line when height permits.
+      const summaryLines = wrapKeyHints(summaryParts, width).map((l) => this.paint.fg("muted", l));
+      const workersHeader = compactDetail
+        ? [...baseHeader, ...summaryLines.slice(0, 1)]
+        : [...baseHeader, ...summaryLines, ""];
 
       const blocks: ScrollBlock[] = ordered.map((w, idx) => {
         const selected = idx === this.detailItemIdx;

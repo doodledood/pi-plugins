@@ -923,5 +923,18 @@ test("AC-2.3/AC-2.4: /bots counts active/needs-input/idle workers consistently a
     assert.match(delIdleOnly.join(" "), /Stops 2 live worker sessions \(2 idle\)/);
     assert.doesNotMatch(delIdleOnly.join(" "), /active worker/, "delete confirm must never label idle workers as active");
   }
+
+  // Short split-pane heights (18x60 & 20x60) must keep selected worker row AND pinned `esc back` visible!
+  for (const termRows of [18, 20]) {
+    const maxRows = Math.max(8, Math.floor((termRows * 80) / 100));
+    const shortPanel = new BotsPanel(() => snap, async () => {}, () => {}, ansiPaint, () => {}, () => maxRows);
+    shortPanel.handleInput("w");
+    const lines = shortPanel.render(60);
+    assertValidAnsiAndWidth(lines, 60, `short-detail-workers-${termRows}x60`);
+    assert.ok(lines.length <= maxRows, `short panel ${lines.length} > maxRows ${maxRows} at ${termRows}x60`);
+    const plain = lines.join("\n");
+    assert.match(plain, /blocked-dialog/, `selected worker stays visible on ${termRows}x60`);
+    assert.match(plain, /esc back/, `pinned esc back footer stays visible on ${termRows}x60`);
+  }
 });
 

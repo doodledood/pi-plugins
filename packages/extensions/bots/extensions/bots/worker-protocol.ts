@@ -63,23 +63,23 @@ export function toJsonValue(raw: unknown, seen?: WeakSet<object>): JsonValue | u
   if (typeof raw !== "object") return undefined;
   const visited = seen ?? new WeakSet<object>();
   if (visited.has(raw)) return "[Circular]";
-  visited.add(raw);
-  try {
-    if (Array.isArray(raw)) {
+  if (Array.isArray(raw)) {
+    visited.add(raw);
+    try {
       const out: JsonValue[] = [];
       for (const item of raw) {
         const converted = toJsonValue(item, visited);
         out.push(converted === undefined ? null : converted);
       }
       return out;
+    } finally {
+      visited.delete(raw);
     }
-    if (isPlainObject(raw)) {
-      return toJsonObject(raw, visited);
-    }
-    return undefined;
-  } finally {
-    visited.delete(raw);
   }
+  if (isPlainObject(raw)) {
+    return toJsonObject(raw, visited);
+  }
+  return undefined;
 }
 
 export function toJsonObject(raw: unknown, seen?: WeakSet<object>): JsonObject {
@@ -394,14 +394,14 @@ export function applyRpcMessageUpdate(
 }
 
 /** Reads at most the last `maxBytes` of a file, dropping any partial leading line when sliced mid-file. */
-export function readBoundedTailUtf8(filePath: string, maxBytes = MAX_TAIL_READ_BYTES): { text: string; size: number; ino: number } | undefined {
+export function readBoundedTailBytes(filePath: string, maxBytes = MAX_TAIL_READ_BYTES): { bytes: Buffer; size: number; ino: number } | undefined {
   if (!existsSync(filePath)) return undefined;
   let fd: number | undefined;
   try {
     const st = statSync(filePath);
     const start = Math.max(0, st.size - maxBytes);
     const length = st.size - start;
-    if (length === 0) return { text: "", size: 0, ino: st.ino };
+    if (length === 0) return { bytes: Buffer.alloc(0), size: 0, ino: st.ino };
     fd = openSync(filePath, "r");
     const buf = Buffer.allocUnsafe(length);
     let offset = 0;
@@ -412,11 +412,13 @@ export function readBoundedTailUtf8(filePath: string, maxBytes = MAX_TAIL_READ_B
     }
     let slice = buf.subarray(0, offset);
     if (start > 0) {
-      // Advance past the first newline so we never parse a mid-line UTF-8/JSON fragment.
+      // Advance past the first LF byte so we never parse a mid-line UTF-8/JSON fragment.
       const nl = slice.indexOf(0x0a);
       slice = nl >= 0 ? slice.subarray(nl + 1) : Buffer.alloc(0);
     }
-    return { text: slice.toString("utf8"), size: start + offset, ino: st.ino };
+    return { bytes: Buffer.from(slice), size: start + offset, ino: st.ino };
+  } catch {
+    return undefined;
   } finally {
     if (fd !== undefined) {
       try {
@@ -428,16 +430,51 @@ export function readBoundedTailUtf8(filePath: string, maxBytes = MAX_TAIL_READ_B
   }
 }
 
+export function readBoundedTailUtf8(filePath: string, maxBytes = MAX_TAIL_READ_BYTES): { text: string; size: number; ino: number } | undefined {
+  const res = readBoundedTailBytes(filePath, maxBytes);
+  if (!res) return undefined;
+  return { text: res.bytes.toString("utf8"), size: res.size, ino: res.ino };
+}
+
+/** Splits raw UTF-8 bytes strictly on LF (`0x0a`) before decoding, keeping any trailing incomplete line undecoded. */
+function parseCompleteJsonlByteLines(raw: Buffer): { messages: AgentMessage[]; remainder: Buffer } {
+  const messages: AgentMessage[] = [];
+  let start = 0;
+  let idx: number;
+  while ((idx = raw.indexOf(0x0a, start)) !== -1) {
+    let lineEnd = idx;
+    if (lineEnd > start && raw[lineEnd - 1] === 0x0d) lineEnd--;
+    if (lineEnd > start) {
+      const trimmed = raw.subarray(start, lineEnd).toString("utf8").trim();
+      if (trimmed) {
+        try {
+          const entry = JSON.parse(trimmed) as unknown;
+          if (isPlainObject(entry) && entry.type === "message" && isPlainObject(entry.message)) {
+            const parsed = parseAgentMessage(entry.message);
+            if (parsed) messages.push(parsed);
+          }
+        } catch {
+          // Ignore malformed lines while another process appends.
+        }
+      }
+    }
+    start = idx + 1;
+  }
+  const remainder = start < raw.length ? Buffer.from(raw.subarray(start)) : Buffer.alloc(0);
+  return { messages, remainder };
+}
+
 export interface IncrementalJsonlCursor {
   ino: number;
   offset: number;
-  partial: string;
+  partial: Buffer;
 }
 
 /**
  * Incrementally reads newly appended `AgentMessage` records from a `.jsonl` session file.
- * On first call, file truncation, or inode replacement, performs a bounded tail read (`reset: true`);
- * on subsequent appends, reads strictly `[cursor.offset, st.size)` without re-parsing old history.
+ * On first call, file truncation, inode replacement, or a >`MAX_TAIL_READ_BYTES` burst, performs a
+ * bounded tail read (`reset: true`) so large bursts never drop the final tail when polling stops.
+ * Splits strictly on LF bytes before UTF-8 decoding so multi-byte codepoints spanning reads never corrupt.
  */
 export function readSessionMessagesIncremental(
   sessionFile: string,
@@ -454,53 +491,45 @@ export function readSessionMessagesIncremental(
     return { reset: true, messages: [], cursor: undefined, missing: true };
   }
 
-  const canAdvance = cursor !== undefined && cursor.ino === st.ino && st.size >= cursor.offset;
-  if (canAdvance && st.size === cursor.offset) {
+  const deltaBytes = cursor !== undefined ? st.size - cursor.offset : 0;
+  const canAdvance =
+    cursor !== undefined &&
+    cursor.ino === st.ino &&
+    deltaBytes >= 0 &&
+    deltaBytes <= MAX_TAIL_READ_BYTES;
+
+  if (canAdvance && deltaBytes === 0) {
     return { reset: false, messages: [], cursor, missing: false };
   }
 
   if (!canAdvance) {
-    const tail = readBoundedTailUtf8(sessionFile, MAX_TAIL_READ_BYTES);
+    const tail = readBoundedTailBytes(sessionFile, MAX_TAIL_READ_BYTES);
     if (!tail) return { reset: true, messages: [], cursor: undefined, missing: true };
-    const endsWithNewline = tail.text.endsWith("\n");
-    const lines = tail.text.split("\n");
-    const partial = endsWithNewline ? "" : (lines.pop() ?? "");
-    const messages: AgentMessage[] = [];
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const entry = JSON.parse(trimmed) as unknown;
-        if (!isPlainObject(entry) || entry.type !== "message" || !isPlainObject(entry.message)) continue;
-        const parsed = parseAgentMessage(entry.message);
-        if (parsed) messages.push(parsed);
-      } catch {
-        // Ignore malformed lines while another process appends.
-      }
-    }
+    const { messages, remainder } = parseCompleteJsonlByteLines(tail.bytes);
     return {
       reset: true,
       messages: messages.slice(-Math.max(1, maxInitialMessages)),
-      cursor: { ino: tail.ino, offset: tail.size, partial },
+      cursor: { ino: tail.ino, offset: tail.size, partial: remainder },
       missing: false,
     };
   }
 
-  const deltaLen = Math.min(st.size - cursor.offset, MAX_TAIL_READ_BYTES);
   let fd: number | undefined;
-  let chunkText = "";
+  let chunkBytes: Buffer;
   let readEnd = cursor.offset;
   try {
     fd = openSync(sessionFile, "r");
-    const buf = Buffer.allocUnsafe(deltaLen);
+    const buf = Buffer.allocUnsafe(deltaBytes);
     let read = 0;
-    while (read < deltaLen) {
-      const n = readSync(fd, buf, read, deltaLen - read, cursor.offset + read);
+    while (read < deltaBytes) {
+      const n = readSync(fd, buf, read, deltaBytes - read, cursor.offset + read);
       if (n <= 0) break;
       read += n;
     }
     readEnd = cursor.offset + read;
-    chunkText = buf.subarray(0, read).toString("utf8");
+    chunkBytes = buf.subarray(0, read);
+  } catch {
+    return { reset: true, messages: [], cursor: undefined, missing: !existsSync(sessionFile) };
   } finally {
     if (fd !== undefined) {
       try {
@@ -511,27 +540,12 @@ export function readSessionMessagesIncremental(
     }
   }
 
-  const combined = cursor.partial + chunkText;
-  const endsWithNewline = combined.endsWith("\n");
-  const lines = combined.split("\n");
-  const partial = endsWithNewline ? "" : (lines.pop() ?? "");
-  const messages: AgentMessage[] = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const entry = JSON.parse(trimmed) as unknown;
-      if (!isPlainObject(entry) || entry.type !== "message" || !isPlainObject(entry.message)) continue;
-      const parsed = parseAgentMessage(entry.message);
-      if (parsed) messages.push(parsed);
-    } catch {
-      // Ignore partial/malformed lines.
-    }
-  }
+  const combined = cursor.partial.length > 0 ? Buffer.concat([cursor.partial, chunkBytes]) : chunkBytes;
+  const { messages, remainder } = parseCompleteJsonlByteLines(combined);
   return {
     reset: false,
     messages,
-    cursor: { ino: st.ino, offset: readEnd, partial },
+    cursor: { ino: st.ino, offset: readEnd, partial: remainder },
     missing: false,
   };
 }
