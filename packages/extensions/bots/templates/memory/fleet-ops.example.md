@@ -68,6 +68,7 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
 - **Direct routing, no coordinator hop:** Route wakes directly to the owning bot via `ctx.sendToBot` (for shared `fleetLease: true` pollers) or per-bot watch files (`slack-watches.json`, `pr-watches.json`) instead of waking `chief-of-staff` just to forward them.
 - **Cheap stateless routing when needed:** When a fleet trigger needs semantic triage, call a fast stateless model (`triage.model` + optional `triage.serviceTier` and `triage.fallbackModels`, zero session history) inside the script rather than waking a full reasoning bot.
 - **Bounded lifecycle:** Every temporary watch or trigger carries a stop condition and `expiresAt`, and auto-unsubscribes once done.
+- **Post-merge soak monitors (when observability tools are connected):** Clamp metric/log lookback windows and error-tracker `firstSeen` filters to the deploy `startAt` timestamp (eliminating pre-deploy false positives), deduplicate alerts per cooldown window, auto-remove at `expiresAt`, and gate any fix PR on verified attribution to the landed change.
 
 ## Project channel & review handoff hygiene
 
