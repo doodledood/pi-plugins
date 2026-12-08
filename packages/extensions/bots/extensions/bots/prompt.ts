@@ -3,7 +3,7 @@
 // consecutive unchanged turns stay byte-identical (preserving provider prompt caches) while edits
 // to instructions, memory, config, or the peer roster take effect immediately without /reload.
 import { getBotPaths, getSingleBotPaths, readOptionalText, type BotStore } from "./store.ts";
-import type { BotConfig } from "./types.ts";
+import { stripControlChars, type BotConfig, type EffectiveTrigger } from "./types.ts";
 
 export const BOT_PROMPT_SECTION = "pi_bots";
 
@@ -50,6 +50,16 @@ export interface BotPromptSnapshot {
   sectionText: string;
 }
 
+function formatActiveTriggers(effectiveTriggers: readonly EffectiveTrigger[]): string[] {
+  const enabled = effectiveTriggers.filter((entry) => entry.trigger.enabled);
+  if (enabled.length === 0) return [];
+  return enabled.map((entry) => {
+    const rawDesc = entry.trigger.usage ?? entry.trigger.name;
+    const desc = rawDesc ? stripControlChars(rawDesc).replace(/\s+/g, " ").trim() : "";
+    return desc ? `- \`${entry.trigger.id}\` (${entry.source}): ${desc}` : `- \`${entry.trigger.id}\` (${entry.source})`;
+  });
+}
+
 function formatFleetRoster(currentBotId: string, allBots: readonly BotConfig[]): string {
   const peers = allBots.filter((b) => b.id !== currentBotId);
   if (peers.length === 0) {
@@ -60,8 +70,9 @@ function formatFleetRoster(currentBotId: string, allBots: readonly BotConfig[]):
 
 /**
  * Builds the static system-prompt section for an active bot session.
- * Deliberately excludes volatile per-turn values (timestamps, inbox counts, live active/offline status)
- * so consecutive turns inside a compaction window stay byte-identical.
+ * Deliberately excludes volatile per-turn values (timestamps, inbox counts, live active/offline status,
+ * trigger run history, next-run times, PIDs, error counts) so consecutive turns inside a compaction
+ * window stay byte-identical whenever config, instructions, memory, triggers, and roster are unchanged.
  * Wraps injected Markdown files in XML delimiters so nested headings inside user files never invert
  * the outer section hierarchy.
  */
@@ -69,6 +80,7 @@ export function buildBotPromptSnapshot(store: BotStore, bot: BotConfig): BotProm
   const sharedPaths = getBotPaths(store.agentDir);
   const botPaths = getSingleBotPaths(store.agentDir, bot.id);
   const allBots = store.listConfigs();
+  const activeTriggerLines = formatActiveTriggers(store.getEffectiveTriggers(bot.id));
 
   const sharedInstructions = readOptionalText(sharedPaths.sharedInstructions).trim();
   const botInstructions = readOptionalText(botPaths.instructions).trim();
@@ -89,10 +101,13 @@ export function buildBotPromptSnapshot(store: BotStore, bot: BotConfig): BotProm
     "- Manage bots with `bot_manage`, schedules and deterministic triggers with `bot_trigger`, policy rules with `bot_rule`, peer messaging with `bot_message`, and persisted child Pi sessions with `bot_session`.",
     "- Persist durable facts, decisions, and preferences directly to `MEMORY.md` (or `_shared/MEMORY.md` when shared across bots) with file tools so they survive compaction and restarts.",
     "- Inspect live fleet active/offline status with `bot_manage` (`list`).",
-    "",
-    "### Fleet Roster",
-    formatFleetRoster(bot.id, allBots),
   ];
+
+  if (activeTriggerLines.length > 0) {
+    lines.push("", "### Active Triggers", ...activeTriggerLines);
+  }
+
+  lines.push("", "### Fleet Roster", formatFleetRoster(bot.id, allBots));
 
   if (sharedInstructions) {
     lines.push("", "<shared_instructions>", sharedInstructions, "</shared_instructions>");

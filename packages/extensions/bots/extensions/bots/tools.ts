@@ -48,6 +48,7 @@ function buildMergedTriggerUpdate(
   params: {
     id?: string;
     name?: string;
+    usage?: string;
     kind?: BotTrigger["kind"];
     enabled?: boolean;
     cron?: string;
@@ -70,6 +71,7 @@ function buildMergedTriggerUpdate(
     ...prev,
     kind: nextKind,
     ...(params.name !== undefined ? { name: params.name } : {}),
+    ...(params.usage !== undefined ? { usage: params.usage } : {}),
     ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
     ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
     ...(params.command !== undefined ? { command: params.command } : {}),
@@ -562,6 +564,12 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
       ),
       id: Type.Optional(Type.String({ description: "Trigger id." })),
       name: Type.Optional(Type.String({ description: "Optional display name." })),
+      usage: Type.Optional(
+        Type.String({
+          description:
+            "Optional concise single-line description of how a bot arms, configures, or uses this trigger (shown in <pi_bots> Active Triggers and /bots). Pass empty string on update to clear.",
+        }),
+      ),
       kind: Type.Optional(
         Type.Union([
           Type.Literal("cron"),
@@ -647,7 +655,8 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
                       const sched = formatTriggerSchedule(t);
                       const status = t.enabled ? "enabled" : "disabled";
                       const lease = t.fleetLease ? " · fleet-lease" : "";
-                      return `- ${t.id} (shared) [${t.kind} · ${sched}${lease} · ${status}]`;
+                      const usagePart = t.usage ? ` — ${t.usage}` : "";
+                      return `- ${t.id} (shared) [${t.kind} · ${sched}${lease} · ${status}]${usagePart}`;
                     })
                     .join("\n");
             return { content: [{ type: "text", text }], details: { scope: "shared", triggers: shared } };
@@ -657,6 +666,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             const trigger = parseTrigger({
               id: params.id,
               name: params.name,
+              ...(params.usage !== undefined ? { usage: params.usage } : {}),
               kind: params.kind,
               enabled: params.enabled ?? true,
               cron: params.cron,
@@ -764,7 +774,8 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
                     const lease = t.fleetLease ? " · fleet-lease" : "";
                     const originTag =
                       t.source === "shared" ? "(shared)" : t.overridesShared ? "(bot) (override)" : "(bot)";
-                    return `- ${t.id} ${originTag} [${t.kind} · ${sched}${lease} · ${status}]`;
+                    const usagePart = t.usage ? ` — ${t.usage}` : "";
+                    return `- ${t.id} ${originTag} [${t.kind} · ${sched}${lease} · ${status}]${usagePart}`;
                   })
                   .join("\n");
           return {
@@ -782,6 +793,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
           const trigger = parseTrigger({
             id: params.id,
             name: params.name,
+            ...(params.usage !== undefined ? { usage: params.usage } : {}),
             kind: params.kind,
             enabled: params.enabled ?? true,
             cron: params.cron,
@@ -954,7 +966,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
     name: "bot_session",
     label: "bot_session",
     description:
-      "Active bot sessions only. Start, message, respond to input dialogs, inspect, pause (abort), stop, resume, or delete (unlink from workers.json while preserving the .jsonl file on disk) persisted child Pi worker sessions. Workers notify this bot automatically on done, needs_input, problem, paused, and quiet events; idle worker processes auto-stop after 30 minutes and stopped/error records auto-unlink after 3 days (.jsonl files are never deleted).",
+      "Active bot sessions only. Start, message, respond to input dialogs, inspect, pause (abort), stop, resume, or delete (unlink from workers.json while preserving the .jsonl file on disk) persisted child Pi worker sessions. Workers notify this bot automatically on done, needs_input, problem, paused, and quiet events; workers actively running during /reload or shutdown are marked interrupted and surfaced once on restart (clear via resume, stop, or delete); idle worker processes auto-stop after 30 minutes and non-live records auto-unlink after 3 days (.jsonl files are never deleted).",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("start"),
@@ -1041,10 +1053,13 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
               workers.length === 0
                 ? "No worker sessions recorded for this bot."
                 : workers
-                    .map(
-                      (w) =>
-                        `- ${w.workerId}${w.label ? ` (${w.label})` : ""} [${w.status}] cwd=${w.cwd}${w.pendingDialog ? ` · waiting:${w.pendingDialog.method}(${w.pendingDialog.requestId})` : ""}`,
-                    )
+                    .map((w) => {
+                      const statusLabel =
+                        w.status === "interrupted" && w.interruptedFrom
+                          ? `interrupted; was ${w.interruptedFrom}`
+                          : w.status;
+                      return `- ${w.workerId}${w.label ? ` (${w.label})` : ""} [${statusLabel}] cwd=${w.cwd}${w.pendingDialog ? ` · waiting:${w.pendingDialog.method}(${w.pendingDialog.requestId})` : ""}`;
+                    })
                     .join("\n");
             return { content: [{ type: "text", text }], details: { workers } };
           }

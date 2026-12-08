@@ -26,6 +26,7 @@ import {
   WORKER_ENV_FLAG,
   type BotThinkingLevel,
   type PendingWorkerDialog,
+  type WorkerInterruptedFrom,
   type WorkerRecord,
   type WorkerStatus,
 } from "./types.ts";
@@ -45,14 +46,15 @@ export { applyRpcMessageUpdate, parseAgentMessage, toJsonObject } from "./worker
 const MAX_STORED_STOPPED_WORKERS = 50;
 const MAX_TRACKED_ACTIVE_TOOLS = 64;
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
-const VALID_WORKER_STATUSES = new Set<WorkerStatus>(["working", "waiting_input", "idle", "stopped", "error"]);
+const VALID_WORKER_STATUSES = new Set<WorkerStatus>(["working", "waiting_input", "idle", "interrupted", "stopped", "error"]);
 
 const WORKER_SORT_RANK: Record<WorkerStatus, number> = {
   waiting_input: 0,
   working: 1,
   idle: 2,
-  error: 3,
-  stopped: 4,
+  interrupted: 3,
+  error: 4,
+  stopped: 5,
 };
 
 export interface WorkerCounts {
@@ -63,6 +65,8 @@ export interface WorkerCounts {
   active: number;
   /** All currently running RPC child processes (`working + waitingInput + idle`). */
   live: number;
+  /** Sessions that were actively `working` or `waiting_input` when interrupted by reload, shutdown, or crash. */
+  interrupted: number;
   stopped: number;
   error: number;
   total: number;
@@ -73,6 +77,7 @@ export function summarizeWorkerCounts(workers: readonly WorkerRecord[]): WorkerC
   let working = 0;
   let waitingInput = 0;
   let idle = 0;
+  let interrupted = 0;
   let stopped = 0;
   let error = 0;
   for (const w of workers) {
@@ -85,6 +90,9 @@ export function summarizeWorkerCounts(workers: readonly WorkerRecord[]): WorkerC
         break;
       case "idle":
         idle++;
+        break;
+      case "interrupted":
+        interrupted++;
         break;
       case "error":
         error++;
@@ -100,10 +108,26 @@ export function summarizeWorkerCounts(workers: readonly WorkerRecord[]): WorkerC
   }
   const active = working + waitingInput;
   const live = active + idle;
-  return { working, waitingInput, idle, active, live, stopped, error, total: workers.length };
+  return { working, waitingInput, idle, active, live, interrupted, stopped, error, total: workers.length };
 }
 
-/** Sorts workers active-first (`waiting_input` -> `working` -> `idle` -> `error` -> `stopped`), newest `updatedAt` within tier. */
+/**
+ * Single owning offline-status normalization shared by `readWorkerRecords`, `commands.ts`, and
+ * `worker-console.ts`: preserves `error`, maps active (`working`/`waiting_input`) or already
+ * `interrupted` records to `"interrupted"`, and normalizes `idle`/`stopped` to `"stopped"`.
+ */
+export function normalizeOfflineWorkerStatus(status: WorkerStatus): WorkerStatus {
+  if (status === "error") return "error";
+  if (status === "working" || status === "waiting_input" || status === "interrupted") return "interrupted";
+  return "stopped";
+}
+
+function clearInterruptedMeta(rec: WorkerRecord): void {
+  delete rec.interruptedFrom;
+  delete rec.interruptedNotified;
+}
+
+/** Sorts workers active-first (`waiting_input` -> `working` -> `idle` -> `interrupted` -> `error` -> `stopped`), newest `updatedAt` within tier. */
 export function sortWorkersActiveFirst(workers: readonly WorkerRecord[]): WorkerRecord[] {
   return [...workers].sort((a, b) => {
     const rankDiff = WORKER_SORT_RANK[a.status] - WORKER_SORT_RANK[b.status];
@@ -125,7 +149,7 @@ export interface WorkerSupervisorDeps {
   store: BotStore;
   botId: string;
   notifier: DesktopNotifier;
-  deliver: (text: string) => void;
+  deliver: (text: string) => boolean | void | Promise<boolean | void>;
   onNotify?: (level: "info" | "warning" | "error", text: string) => void;
   onStateChange?: () => void;
   now?: () => number;
@@ -253,28 +277,25 @@ function parseWorkerTimestampMs(record: Pick<WorkerRecord, "updatedAt" | "lastAc
 
 /**
  * Pure staleness predicate for `workers.json` auto-unlinking.
- * Only `stopped` and `error` records ever become stale; live records (`working`, `waiting_input`, `idle`) never do.
+ * Only non-live records (`stopped`, `error`, `interrupted`) ever become stale; live records (`working`, `waiting_input`, `idle`) never do.
  */
 export function isWorkerRecordStale(
   record: Pick<WorkerRecord, "status" | "updatedAt" | "lastActivityAt">,
   nowMs: number,
   staleUnlinkMs: number = DEFAULT_WORKER_STALE_UNLINK_MS,
 ): boolean {
-  if (record.status !== "stopped" && record.status !== "error") return false;
+  if (record.status !== "stopped" && record.status !== "error" && record.status !== "interrupted") return false;
   if (!Number.isFinite(staleUnlinkMs) || staleUnlinkMs <= 0) return false;
   const refMs = parseWorkerTimestampMs(record);
   if (!Number.isFinite(refMs)) return false;
   return nowMs - refMs >= staleUnlinkMs;
 }
 
-/**
- * Stateless read of `<bot>/state/workers.json`. When `isBotLive` is true (the bot is actively open
- * in another tab), preserves persisted live statuses (`working`, `waiting_input`, `idle`) and any
- * `pendingDialog`; when `isBotLive` is false, normalizes non-error statuses to `"stopped"`.
- * Filters out stale `stopped`/`error` records (`>= staleUnlinkMs`) unless `includeStale` is true.
- * Returned records are sorted active-first.
- */
-export function readWorkerRecords(
+function parseInterruptedFrom(value: unknown): WorkerInterruptedFrom | undefined {
+  return value === "working" || value === "waiting_input" ? value : undefined;
+}
+
+function readWorkerRecordsInternal(
   store: BotStore,
   botId: string,
   options: {
@@ -284,9 +305,9 @@ export function readWorkerRecords(
     includeStale?: boolean;
     onCorrupt?: (message: string) => void;
   },
-): WorkerRecord[] {
+): { records: WorkerRecord[]; normalizedFromCrash: boolean } {
   const bp = store.botPaths(botId);
-  if (!existsSync(bp.workersRegistry)) return [];
+  if (!existsSync(bp.workersRegistry)) return { records: [], normalizedFromCrash: false };
   const nowFn = options.now ?? Date.now;
   const nowMs = nowFn();
   const staleUnlinkMs = options.staleUnlinkMs ?? DEFAULT_WORKER_STALE_UNLINK_MS;
@@ -301,16 +322,29 @@ export function readWorkerRecords(
     const parsed: unknown = JSON.parse(readFileSync(bp.workersRegistry, "utf8"));
     if (!isPlainObject(parsed) || !Array.isArray(parsed.workers)) {
       options.onCorrupt?.(`Invalid worker registry at ${bp.workersRegistry}.`);
-      return [];
+      return { records: [], normalizedFromCrash: false };
     }
     const out: WorkerRecord[] = [];
+    let normalizedFromCrash = false;
     for (const item of parsed.workers) {
       if (!isPlainObject(item) || typeof item.workerId !== "string" || typeof item.sessionFile !== "string") continue;
       const rawStatus =
         typeof item.status === "string" && VALID_WORKER_STATUSES.has(item.status as WorkerStatus)
           ? (item.status as WorkerStatus)
           : "stopped";
-      const status: WorkerStatus = options.isBotLive ? rawStatus : rawStatus === "error" ? "error" : "stopped";
+      const status: WorkerStatus = options.isBotLive ? rawStatus : normalizeOfflineWorkerStatus(rawStatus);
+      const crashedActive = !options.isBotLive && (rawStatus === "working" || rawStatus === "waiting_input");
+      if (crashedActive) normalizedFromCrash = true;
+
+      const interruptedFrom: WorkerInterruptedFrom | undefined =
+        status === "interrupted"
+          ? crashedActive
+            ? (rawStatus as WorkerInterruptedFrom)
+            : parseInterruptedFrom(item.interruptedFrom)
+          : undefined;
+      const interruptedNotified: true | undefined =
+        status === "interrupted" && !crashedActive && item.interruptedNotified === true ? true : undefined;
+
       const thinking =
         typeof item.thinking === "string" && (VALID_THINKING_LEVELS as readonly string[]).includes(item.thinking)
           ? (item.thinking as BotThinkingLevel)
@@ -340,15 +374,39 @@ export function readWorkerRecords(
         ...(typeof item.lastAssistantText === "string" ? { lastAssistantText: item.lastAssistantText } : {}),
         ...(typeof item.lastError === "string" ? { lastError: item.lastError } : {}),
         ...(pendingDialog ? { pendingDialog } : {}),
+        ...(interruptedFrom !== undefined ? { interruptedFrom } : {}),
+        ...(interruptedNotified === true ? { interruptedNotified: true } : {}),
       };
       if (!includeStale && isWorkerRecordStale(record, nowMs, staleUnlinkMs)) continue;
       out.push(record);
     }
-    return sortWorkersActiveFirst(out);
+    return { records: sortWorkersActiveFirst(out), normalizedFromCrash };
   } catch (error) {
     options.onCorrupt?.(`Corrupt worker registry at ${bp.workersRegistry}: ${(error as Error).message}`);
-    return [];
+    return { records: [], normalizedFromCrash: false };
   }
+}
+
+/**
+ * Stateless read of `<bot>/state/workers.json`. When `isBotLive` is true (the bot is actively open
+ * in another tab), preserves persisted statuses and any `pendingDialog`; when `isBotLive` is false,
+ * normalizes via `normalizeOfflineWorkerStatus` (preserving `error`/`interrupted`, upgrading
+ * crashed `working`/`waiting_input` to `interrupted`, and normalizing `idle` to `stopped`).
+ * Filters out stale non-live records (`>= staleUnlinkMs`) unless `includeStale` is true.
+ * Returned records are sorted active-first.
+ */
+export function readWorkerRecords(
+  store: BotStore,
+  botId: string,
+  options: {
+    isBotLive: boolean;
+    now?: () => number;
+    staleUnlinkMs?: number;
+    includeStale?: boolean;
+    onCorrupt?: (message: string) => void;
+  },
+): WorkerRecord[] {
+  return readWorkerRecordsInternal(store, botId, options).records;
 }
 
 /**
@@ -486,6 +544,34 @@ function formatDialogDelivery(rec: WorkerRecord, dialog: PendingWorkerDialog): s
   return details.join("\n");
 }
 
+function formatInterruptedWorkerBrief(rec: WorkerRecord): string {
+  const namePart = rec.label ? `${stripControlChars(rec.label)} (${rec.workerId})` : rec.workerId;
+  return rec.interruptedFrom ? `${namePart}, was ${rec.interruptedFrom}` : namePart;
+}
+
+function formatInterruptedUiNotice(workers: readonly WorkerRecord[]): string {
+  const count = workers.length;
+  const noun = count === 1 ? "worker was" : "workers were";
+  const listed = workers.map(formatInterruptedWorkerBrief).join("; ");
+  return `${count} ${noun} interrupted by reload/shutdown: ${listed}. Inspect via /bots or bot_session.`;
+}
+
+function formatInterruptedStartupMessage(workers: readonly WorkerRecord[]): string {
+  const lines: string[] = [
+    "[Workers interrupted by reload/shutdown]",
+    "These worker sessions were active when this bot reloaded or shut down and are now stopped (not auto-resumed; transcripts are intact):",
+  ];
+  for (const rec of workers) {
+    const labelPart = rec.label ? ` (${stripControlChars(rec.label)})` : "";
+    const prevPart = rec.interruptedFrom ? `; was ${rec.interruptedFrom}` : "";
+    lines.push(`- ${rec.workerId}${labelPart} [interrupted${prevPart}]`);
+  }
+  lines.push(
+    'Inspect with bot_session({ action: "read", workerId: "..." }), resume with bot_session({ action: "resume", workerId: "...", prompt: "..." }), dismiss with bot_session({ action: "stop", workerId: "..." }), or ask the owner before resuming risky work.',
+  );
+  return lines.join("\n");
+}
+
 function setActiveTool(worker: LiveWorker, snap: ActiveToolSnapshot): void {
   if (!worker.activeTools.has(snap.toolCallId) && worker.activeTools.size >= MAX_TRACKED_ACTIVE_TOOLS) {
     const oldest = worker.activeTools.keys().next().value;
@@ -498,7 +584,7 @@ export class WorkerSupervisor {
   private readonly store: BotStore;
   private readonly botId: string;
   private readonly notifier: DesktopNotifier;
-  private readonly deliver: (text: string) => void;
+  private readonly deliver: (text: string) => boolean | void | Promise<boolean | void>;
   private readonly onNotify?: (level: "info" | "warning" | "error", text: string) => void;
   private readonly onStateChange?: () => void;
   private readonly now: () => number;
@@ -514,6 +600,9 @@ export class WorkerSupervisor {
   private readonly userAttachments = new Map<string, UserAttachment>();
   private streamSeq = 0;
   private quietTimer: ReturnType<typeof setInterval> | undefined;
+  private startupNotifyTimer: ReturnType<typeof setTimeout> | undefined;
+  private pendingStartupDelivery: { rollback: () => void; settled: boolean } | undefined;
+  private surfacedInterruptedOnBoot = false;
   private closed = false;
 
   constructor(deps: WorkerSupervisorDeps) {
@@ -533,26 +622,91 @@ export class WorkerSupervisor {
     const fastestWindow = positiveWindows.length > 0 ? Math.min(...positiveWindows) : DEFAULT_WORKER_QUIET_MS;
     this.quietCheckMs = deps.quietCheckMs ?? Math.min(30_000, Math.max(25, Math.floor(fastestWindow / 2)));
     this.spawnConfig = deps.spawnConfig ?? {};
-    for (const rec of readWorkerRecords(this.store, this.botId, {
+    const loaded = readWorkerRecordsInternal(this.store, this.botId, {
       isBotLive: false,
       now: this.now,
       includeStale: true,
       onCorrupt: (msg) => this.onNotify?.("warning", msg),
-    })) {
+    });
+    for (const rec of loaded.records) {
       this.records.set(rec.workerId, rec);
     }
-    if (this.pruneStaleInMemory()) {
+    if (this.pruneStaleInMemory() || loaded.normalizedFromCrash) {
       this.saveRegistry();
     }
   }
 
   startMonitoring(): void {
-    if (this.quietTimer || this.closed) return;
-    this.quietTimer = setInterval(() => {
-      this.checkQuietStalls();
-      void this.sweepLifecycle();
-    }, this.quietCheckMs);
-    this.quietTimer.unref?.();
+    if (this.closed) return;
+    if (!this.quietTimer) {
+      this.quietTimer = setInterval(() => {
+        this.checkQuietStalls();
+        void this.sweepLifecycle();
+      }, this.quietCheckMs);
+      this.quietTimer.unref?.();
+    }
+    this.surfaceInterruptedWorkersOnce();
+  }
+
+  private surfaceInterruptedWorkersOnce(): void {
+    if (this.surfacedInterruptedOnBoot || this.closed) return;
+    this.surfacedInterruptedOnBoot = true;
+    const pending = this.sortedRecords().filter((r) => r.status === "interrupted" && !r.interruptedNotified);
+    if (pending.length === 0) return;
+
+    this.onNotify?.("warning", formatInterruptedUiNotice(pending));
+
+    // Defer bot-session follow-up to the next macrotask so Pi's session_start / bindExtensions
+    // finishes cleanly before sendUserMessage triggers a bot turn.
+    this.startupNotifyTimer = setTimeout(() => {
+      this.startupNotifyTimer = undefined;
+      if (this.closed) return;
+      const stillPending = this.sortedRecords().filter((r) => r.status === "interrupted" && !r.interruptedNotified);
+      if (stillPending.length === 0) return;
+
+      for (const rec of stillPending) {
+        rec.interruptedNotified = true;
+      }
+      this.saveRegistry();
+
+      const rollback = () => {
+        let changed = false;
+        for (const rec of stillPending) {
+          if (this.records.get(rec.workerId) === rec && rec.status === "interrupted" && rec.interruptedNotified === true) {
+            delete rec.interruptedNotified;
+            changed = true;
+          }
+        }
+        if (changed) this.saveRegistry();
+      };
+
+      try {
+        const result = this.deliver(formatInterruptedStartupMessage(stillPending));
+        if (result === false) {
+          rollback();
+        } else if (result && typeof (result as Promise<unknown>).then === "function") {
+          const inflight = { rollback, settled: false };
+          this.pendingStartupDelivery = inflight;
+          void (result as Promise<unknown>).then(
+            (resolved) => {
+              if (inflight.settled) return;
+              inflight.settled = true;
+              if (this.pendingStartupDelivery === inflight) this.pendingStartupDelivery = undefined;
+              if (this.closed || resolved === false) rollback();
+            },
+            () => {
+              if (inflight.settled) return;
+              inflight.settled = true;
+              if (this.pendingStartupDelivery === inflight) this.pendingStartupDelivery = undefined;
+              rollback();
+            },
+          );
+        }
+      } catch {
+        rollback();
+      }
+    }, 0);
+    this.startupNotifyTimer.unref?.();
   }
 
   workerCounts(): WorkerCounts {
@@ -797,7 +951,14 @@ export class WorkerSupervisor {
     });
   }
 
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new ValidationError("Worker supervisor is shut down.");
+    }
+  }
+
   private spawnForRecord(record: WorkerRecord): LiveWorker {
+    this.assertOpen();
     const bp = this.store.botPaths(this.botId);
     mkdirSync(bp.workersDir, { recursive: true });
     initPiSessionFile(record.sessionFile, record.cwd, bp.session);
@@ -842,6 +1003,7 @@ export class WorkerSupervisor {
     this.live.set(record.workerId, worker);
     record.pendingDialog = undefined;
     record.lastError = undefined;
+    clearInterruptedMeta(record);
     record.status = "idle";
     this.touch(record);
 
@@ -902,13 +1064,23 @@ export class WorkerSupervisor {
       if (this.live.get(record.workerId) !== worker) return;
       const hadDialog = Boolean(record.pendingDialog);
       this.live.delete(record.workerId);
-      const wasWorking = record.status === "working" || record.status === "waiting_input";
+      const priorStatus = record.status;
+      const wasWorking = priorStatus === "working" || priorStatus === "waiting_input";
       record.pendingDialog = undefined;
       const att = this.userAttachments.get(record.workerId);
       if (att) att.heldDialogRequestId = undefined;
       if (this.records.get(record.workerId) !== record) return;
       if (worker.stopping || this.closed) {
-        record.status = "stopped";
+        if (this.closed && !worker.stopping && wasWorking) {
+          record.status = "interrupted";
+          record.interruptedFrom = priorStatus as WorkerInterruptedFrom;
+          delete record.interruptedNotified;
+        } else if (this.closed && priorStatus === "error") {
+          clearInterruptedMeta(record);
+        } else {
+          clearInterruptedMeta(record);
+          record.status = "stopped";
+        }
         record.updatedAt = new Date(this.now()).toISOString();
         this.saveRegistry();
         this.onStateChange?.();
@@ -1375,6 +1547,7 @@ export class WorkerSupervisor {
     model?: string;
     thinking?: BotThinkingLevel;
   }): Promise<WorkerRecord> {
+    this.assertOpen();
     const prompt = assertNonEmptyString(input.prompt, "prompt");
     const cfg = this.store.requireConfig(this.botId);
     const cwd = resolve(input.cwd ? assertNonEmptyString(input.cwd, "cwd") : cfg.cwd);
@@ -1423,6 +1596,7 @@ export class WorkerSupervisor {
     deliverAs: "followUp" | "steer" = "followUp",
     caller: WorkerMutationCaller = "bot",
   ): Promise<WorkerRecord> {
+    this.assertOpen();
     this.assertNotOwnerDriving(workerId, caller);
     const text = assertNonEmptyString(message, "message");
     if (!this.records.has(workerId)) throw new ValidationError(`Worker "${workerId}" not found.`);
@@ -1431,6 +1605,7 @@ export class WorkerSupervisor {
       await worker.stopPromise;
       worker = this.live.get(workerId);
     }
+    this.assertOpen();
     this.assertNotOwnerDriving(workerId, caller);
     const record = this.records.get(workerId);
     if (!record) throw new ValidationError(`Worker "${workerId}" not found.`);
@@ -1546,6 +1721,7 @@ export class WorkerSupervisor {
     if (!record) throw new ValidationError(`Worker "${workerId}" not found.`);
     const worker = this.live.get(workerId);
     if (!worker) {
+      clearInterruptedMeta(record);
       record.status = "stopped";
       record.updatedAt = new Date(this.now()).toISOString();
       this.saveRegistry();
@@ -1554,7 +1730,8 @@ export class WorkerSupervisor {
       return record;
     }
     await this.terminateWorker(worker);
-    if (this.records.get(workerId) === record && record.status !== "stopped") {
+    if (this.records.get(workerId) === record && (record.status !== "stopped" || record.interruptedFrom || record.interruptedNotified)) {
+      clearInterruptedMeta(record);
       record.status = "stopped";
       record.updatedAt = new Date(this.now()).toISOString();
       this.saveRegistry();
@@ -1598,6 +1775,7 @@ export class WorkerSupervisor {
   }
 
   async resumeWorker(workerId: string, prompt?: string, caller: WorkerMutationCaller = "bot"): Promise<WorkerRecord> {
+    this.assertOpen();
     this.assertNotOwnerDriving(workerId, caller);
     if (!this.records.has(workerId)) throw new ValidationError(`Worker "${workerId}" not found.`);
     let worker = this.live.get(workerId);
@@ -1605,6 +1783,7 @@ export class WorkerSupervisor {
       await worker.stopPromise;
       worker = this.live.get(workerId);
     }
+    this.assertOpen();
     this.assertNotOwnerDriving(workerId, caller);
     const record = this.records.get(workerId);
     if (!record) throw new ValidationError(`Worker "${workerId}" not found.`);
@@ -1623,7 +1802,7 @@ export class WorkerSupervisor {
 
   private terminateWorker(
     worker: LiveWorker,
-    options: { skipRecordSave?: boolean; preserveErrorStatus?: boolean } = {},
+    options: { skipRecordSave?: boolean; preserveErrorStatus?: boolean; markInterruptedIfActive?: boolean } = {},
   ): Promise<void> {
     if (worker.settled) return worker.stopPromise ?? Promise.resolve();
     worker.stopping = true;
@@ -1645,7 +1824,16 @@ export class WorkerSupervisor {
       const hadDialog = Boolean(worker.record.pendingDialog);
       worker.record.pendingDialog = undefined;
       if (isCurrentLive && this.records.get(worker.record.workerId) === worker.record) {
-        if (!(options.preserveErrorStatus && worker.record.status === "error")) {
+        const priorStatus = worker.record.status;
+        if (options.markInterruptedIfActive && (priorStatus === "working" || priorStatus === "waiting_input")) {
+          worker.record.status = "interrupted";
+          worker.record.interruptedFrom = priorStatus;
+          delete worker.record.interruptedNotified;
+          worker.record.updatedAt = new Date(this.now()).toISOString();
+        } else if (options.preserveErrorStatus && priorStatus === "error") {
+          clearInterruptedMeta(worker.record);
+        } else {
+          clearInterruptedMeta(worker.record);
           worker.record.status = "stopped";
           worker.record.updatedAt = new Date(this.now()).toISOString();
         }
@@ -1702,6 +1890,16 @@ export class WorkerSupervisor {
   async stopAll(): Promise<void> {
     this.closed = true;
     this.userAttachments.clear();
+    if (this.startupNotifyTimer) {
+      clearTimeout(this.startupNotifyTimer);
+      this.startupNotifyTimer = undefined;
+    }
+    if (this.pendingStartupDelivery && !this.pendingStartupDelivery.settled) {
+      const inflight = this.pendingStartupDelivery;
+      inflight.settled = true;
+      this.pendingStartupDelivery = undefined;
+      inflight.rollback();
+    }
     if (this.quietTimer) {
       clearInterval(this.quietTimer);
       this.quietTimer = undefined;
@@ -1711,6 +1909,6 @@ export class WorkerSupervisor {
     }
     this.listeners.clear();
     const running = [...this.live.values()];
-    await Promise.all(running.map((w) => this.terminateWorker(w)));
+    await Promise.all(running.map((w) => this.terminateWorker(w, { markInterruptedIfActive: true, preserveErrorStatus: true })));
   }
 }

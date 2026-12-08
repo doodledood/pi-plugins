@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createBotHarness, textOf, waitUntil } from "./pi-harness.ts";
+import { createBotHarness, systemText, textOf, waitUntil } from "./pi-harness.ts";
 import { MCP_RUNTIME_TOOL_CALL_EVENT, MCP_TOOL_APPROVAL_REQUEST_EVENT } from "./rules.ts";
 import { BotStore, getSingleBotPaths } from "./store.ts";
 import type { TriggerScheduler } from "./triggers.ts";
@@ -959,6 +959,124 @@ test("once trigger completion uses compare-and-set so replacing a same-id once t
     assert.equal(sharedAfter?.kind === "once" ? sharedAfter.runAt : undefined, newRunAt);
   } finally {
     scheduler.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bot_trigger add/update/list manages optional usage on bot and shared scopes and refreshes <pi_bots> ### Active Triggers live without /reload", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-usage-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "ops", name: "Ops", role: "Operations", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "ops");
+
+  const toolOutputs: string[] = [];
+  let step = 0;
+
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: { triggerTickMs: 60_000 },
+    replies: (ctx) => {
+      const lastMsg = (ctx.messages as any[]).at(-1);
+      if (lastMsg?.role === "toolResult") toolOutputs.push(textOf(lastMsg.content));
+      const lastUser = [...(ctx.messages as any[])].reverse().find((m) => m.role === "user");
+      const userTxt = lastUser ? textOf(lastUser.content) : "";
+      if (userTxt === "Manage trigger usage") {
+        step++;
+        if (step === 1) {
+          return {
+            kind: "tool",
+            name: "bot_trigger",
+            args: {
+              action: "add",
+              scope: "shared",
+              id: "shared-watch",
+              kind: "interval",
+              intervalMs: 60_000,
+              prompt: "check",
+              usage: "  Edit watch.json\n  to subscribe  ",
+            },
+          };
+        }
+        if (step === 2) {
+          return {
+            kind: "tool",
+            name: "bot_trigger",
+            args: {
+              action: "add",
+              id: "local-check",
+              kind: "interval",
+              intervalMs: 60_000,
+              prompt: "check",
+              usage: "Runs local health check.",
+            },
+          };
+        }
+        if (step === 3) return { kind: "tool", name: "bot_trigger", args: { action: "list" } };
+        if (step === 4) return { kind: "tool", name: "bot_trigger", args: { action: "list", scope: "shared" } };
+        if (step === 5) {
+          // Unrelated update must preserve existing usage!
+          return { kind: "tool", name: "bot_trigger", args: { action: "update", id: "local-check", intervalMs: 120_000 } };
+        }
+        if (step === 6) {
+          // Explicit update changes shared usage; empty string clears bot usage!
+          return {
+            kind: "tool",
+            name: "bot_trigger",
+            args: { action: "update", scope: "shared", id: "shared-watch", usage: "Updated shared usage." },
+          };
+        }
+        if (step === 7) {
+          return { kind: "tool", name: "bot_trigger", args: { action: "update", id: "local-check", usage: "" } };
+        }
+        if (step === 8) return { kind: "tool", name: "bot_trigger", args: { action: "list" } };
+      }
+      return { kind: "text", text: "ok" };
+    },
+  });
+
+  try {
+    // Turn 1: zero triggers initially -> no ### Active Triggers in <pi_bots>.
+    await h.prompt("Initial check");
+    assert.doesNotMatch(systemText(h.calls[0]!.context), /### Active Triggers/);
+
+    // Turn 2: add/list/update/clear usage through bot_trigger.
+    await h.prompt("Manage trigger usage");
+    assert.match(toolOutputs[2] ?? "", /shared-watch \(shared\).*Edit watch\.json to subscribe/);
+    assert.match(toolOutputs[2] ?? "", /local-check \(bot\).*Runs local health check\./);
+    assert.match(toolOutputs[3] ?? "", /shared-watch \(shared\).*Edit watch\.json to subscribe/);
+    assert.equal(store.requireConfig("ops").triggers.find((t) => t.id === "local-check")?.usage, undefined, "empty usage clears field");
+    assert.equal(store.readSharedTriggers().find((t) => t.id === "shared-watch")?.usage, "Updated shared usage.");
+    assert.doesNotMatch(toolOutputs[7] ?? "", /Runs local health check\./);
+
+    // Turn 3: next turn picks up updated ### Active Triggers live without /reload, and Turn 4 stays byte-identical!
+    const callIdxTurn3 = h.calls.length;
+    await h.prompt("Check prompt 1");
+    const sysTurn3 = systemText(h.calls[callIdxTurn3]!.context);
+    assert.match(sysTurn3, /### Active Triggers\n- `local-check` \(bot\)\n- `shared-watch` \(shared\): Updated shared usage\./);
+
+    const callIdxTurn4 = h.calls.length;
+    await h.prompt("Check prompt 2");
+    assert.equal(systemText(h.calls[callIdxTurn4]!.context), sysTurn3, "consecutive turns keep byte-identical system prompt");
+
+    // Malformed _shared/triggers.json warns loudly on before_agent_start without crashing turn or silently dropping previous snapshot!
+    writeFileSync(store.paths().sharedTriggers, "{broken", "utf8");
+    const callIdxBroken = h.calls.length;
+    await h.prompt("Check malformed resilience");
+    assert.ok(h.notices.some((n) => n.level === "warning" && /shared.*trigger|triggers\.json/i.test(n.text)));
+    assert.equal(
+      systemText(h.calls[callIdxBroken]!.context),
+      sysTurn3,
+      "malformed _shared/triggers.json warns loudly and keeps prior valid prompt snapshot",
+    );
+  } finally {
+    await h.dispose();
     rmSync(root, { recursive: true, force: true });
   }
 });

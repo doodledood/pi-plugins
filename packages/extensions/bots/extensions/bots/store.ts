@@ -29,6 +29,7 @@ import {
   MAX_TRIGGER_HISTORY,
   SCHEMA_VERSION,
   SHARED_DIR,
+  stripControlChars,
   ValidationError,
   type BotConfig,
   type BotRulesFile,
@@ -267,6 +268,14 @@ export function parseTrigger(raw: unknown): BotTrigger {
   }
   const enabled = assertOptionalBoolean(raw.enabled, `triggers[${id}].enabled`) ?? true;
   const name = raw.name !== undefined ? String(raw.name).trim() || undefined : undefined;
+  let usage: string | undefined;
+  if (raw.usage !== undefined) {
+    if (typeof raw.usage !== "string") {
+      throw new ValidationError(`Trigger "${id}": usage must be a string.`);
+    }
+    const normalizedUsage = stripControlChars(raw.usage).replace(/\s+/g, " ").trim();
+    usage = normalizedUsage || undefined;
+  }
   const cronRaw = raw.cron !== undefined ? String(raw.cron).trim() || undefined : undefined;
   const intervalMs = raw.intervalMs !== undefined ? Number(raw.intervalMs) : undefined;
   const runAt = raw.runAt !== undefined ? String(raw.runAt).trim() || undefined : undefined;
@@ -295,6 +304,7 @@ export function parseTrigger(raw: unknown): BotTrigger {
   const base = {
     id,
     ...(name ? { name } : {}),
+    ...(usage ? { usage } : {}),
     enabled,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(pauseAfterErrors !== undefined ? { pauseAfterErrors } : {}),

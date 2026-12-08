@@ -899,3 +899,485 @@ test("worker lifecycle edge cases: stale live PROVIDER_ERR auto-unlinks cleanly 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("interrupted workers on stopAll() and unclean crash: durable status, delivery rollback, once-per-interruption startup surfacing, clearing on resume/stop/delete, and .jsonl preservation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-interrupted-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Handles reload recovery", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+
+  const DAY = 24 * 60 * 60 * 1000;
+  let clockMs = Date.parse("2026-12-08T10:00:00.000Z");
+
+  const sup1 = new WorkerSupervisor({
+    store,
+    botId: "orch",
+    notifier: { notify() {} },
+    deliver() {},
+    now: () => clockMs,
+    spawnConfig: { piBin: fakeBin },
+  });
+
+  try {
+    const wWork = await sup1.startWorker({ label: "active-build", prompt: "STAY_QUIET" });
+    await waitUntil(() => sup1.getRecord(wWork.workerId)?.status === "working", 4000);
+
+    const wWait = await sup1.startWorker({ label: "deploy-prompt", prompt: "ASK_SELECT" });
+    await waitUntil(() => sup1.getRecord(wWait.workerId)?.status === "waiting_input", 4000);
+
+    const wIdle = await sup1.startWorker({ label: "done-idle", prompt: "hello" });
+    await waitUntil(() => sup1.getRecord(wIdle.workerId)?.status === "idle", 4000);
+
+    const wStopped = await sup1.startWorker({ label: "manual-stop", prompt: "hello" });
+    await waitUntil(() => sup1.getRecord(wStopped.workerId)?.status === "idle", 4000);
+    await sup1.stopWorker(wStopped.workerId);
+
+    const wErr = await sup1.startWorker({ label: "errored-job", prompt: "PROVIDER_ERR" });
+    await waitUntil(() => sup1.getRecord(wErr.workerId)?.status === "error", 4000);
+
+    const bytesBefore = new Map<string, string>(
+      [wWork, wWait, wIdle, wStopped, wErr].map((w) => [w.sessionFile, readFileSync(w.sessionFile, "utf8")]),
+    );
+
+    // 1. stopAll() marks ONLY working & waiting_input as interrupted; idle/stopped -> stopped, error -> error.
+    await sup1.stopAll();
+    const diskAfterStop = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as {
+      workers: Array<Record<string, unknown>>;
+    };
+    const byId = new Map(diskAfterStop.workers.map((w) => [String(w.workerId), w]));
+    assert.equal(byId.get(wWork.workerId)?.status, "interrupted");
+    assert.equal(byId.get(wWork.workerId)?.interruptedFrom, "working");
+    assert.equal("interruptedNotified" in (byId.get(wWork.workerId) ?? {}), false, "unnotified must be absent on disk");
+    assert.equal(byId.get(wWait.workerId)?.status, "interrupted");
+    assert.equal(byId.get(wWait.workerId)?.interruptedFrom, "waiting_input");
+    assert.equal("pendingDialog" in (byId.get(wWait.workerId) ?? {}), false);
+    assert.equal("interruptedNotified" in (byId.get(wWait.workerId) ?? {}), false);
+    assert.equal(byId.get(wIdle.workerId)?.status, "stopped");
+    assert.equal("interruptedFrom" in (byId.get(wIdle.workerId) ?? {}), false);
+    assert.equal(byId.get(wStopped.workerId)?.status, "stopped");
+    assert.equal("interruptedFrom" in (byId.get(wStopped.workerId) ?? {}), false);
+    assert.equal(byId.get(wErr.workerId)?.status, "error");
+    assert.equal("interruptedFrom" in (byId.get(wErr.workerId) ?? {}), false);
+
+    // 2. Delivery failure (false or synchronous throw) rolls back interruptedNotified so recovery is never lost!
+    const supFalse = new WorkerSupervisor({
+      store,
+      botId: "orch",
+      notifier: { notify() {} },
+      deliver: () => false,
+      now: () => clockMs,
+      spawnConfig: { piBin: fakeBin },
+    });
+    supFalse.startMonitoring();
+    await new Promise((r) => setTimeout(r, 40));
+    await supFalse.stopAll();
+    const diskAfterFalse = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as {
+      workers: Array<Record<string, unknown>>;
+    };
+    assert.equal(
+      "interruptedNotified" in (diskAfterFalse.workers.find((w) => w.workerId === wWork.workerId) ?? {}),
+      false,
+      "deliver() returning false must roll back interruptedNotified",
+    );
+
+    const supThrow = new WorkerSupervisor({
+      store,
+      botId: "orch",
+      notifier: { notify() {} },
+      deliver: () => {
+        throw new Error("transient delivery boom");
+      },
+      now: () => clockMs,
+      spawnConfig: { piBin: fakeBin },
+    });
+    supThrow.startMonitoring();
+    await new Promise((r) => setTimeout(r, 40));
+    await supThrow.stopAll();
+    const diskAfterThrow = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as {
+      workers: Array<Record<string, unknown>>;
+    };
+    assert.equal(
+      "interruptedNotified" in (diskAfterThrow.workers.find((w) => w.workerId === wWork.workerId) ?? {}),
+      false,
+      "deliver() throwing must roll back interruptedNotified",
+    );
+
+    // 3. Fresh supervisor startup surfaces interrupted workers ONCE (UI warning + single concise message, zero blind resume).
+    const notices2: Array<{ level: string; text: string }> = [];
+    const delivered2: string[] = [];
+    const sup2 = new WorkerSupervisor({
+      store,
+      botId: "orch",
+      notifier: { notify() {} },
+      onNotify: (level, text) => notices2.push({ level, text }),
+      deliver: (text) => {
+        delivered2.push(text);
+        return true;
+      },
+      now: () => clockMs,
+      spawnConfig: { piBin: fakeBin },
+    });
+    sup2.startMonitoring();
+    await waitUntil(() => delivered2.length === 1, 2000);
+    assert.equal(sup2.workerCounts().live, 0, "must never blind-auto-resume interrupted workers");
+    assert.equal(sup2.workerCounts().interrupted, 2);
+    assert.equal(notices2.filter((n) => n.level === "warning").length, 1);
+    assert.match(notices2[0]!.text, new RegExp(wWork.workerId));
+    assert.match(notices2[0]!.text, /active-build/);
+    assert.match(notices2[0]!.text, new RegExp(wWait.workerId));
+    assert.match(notices2[0]!.text, /deploy-prompt/);
+    assert.doesNotMatch(notices2[0]!.text, new RegExp(`${wIdle.workerId}|${wStopped.workerId}|${wErr.workerId}`));
+
+    assert.equal(delivered2.length, 1);
+    assert.match(delivered2[0]!, new RegExp(wWork.workerId));
+    assert.match(delivered2[0]!, /was working/);
+    assert.match(delivered2[0]!, new RegExp(wWait.workerId));
+    assert.match(delivered2[0]!, /was waiting_input/);
+    assert.doesNotMatch(delivered2[0]!, new RegExp(`${wIdle.workerId}|${wStopped.workerId}|${wErr.workerId}`));
+    assert.doesNotMatch(delivered2[0]!, /\.jsonl/, "bot startup message omits raw filesystem paths");
+
+    const diskAfterNotify = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as {
+      workers: Array<Record<string, unknown>>;
+    };
+    assert.equal(diskAfterNotify.workers.find((w) => w.workerId === wWork.workerId)?.interruptedNotified, true);
+    assert.equal(diskAfterNotify.workers.find((w) => w.workerId === wWait.workerId)?.interruptedNotified, true);
+    await sup2.stopAll();
+
+    // 4. Subsequent restart before resume produces ZERO duplicate notices/messages, while keeping status="interrupted".
+    const notices3: Array<{ level: string; text: string }> = [];
+    const delivered3: string[] = [];
+    const sup3 = new WorkerSupervisor({
+      store,
+      botId: "orch",
+      notifier: { notify() {} },
+      onNotify: (level, text) => notices3.push({ level, text }),
+      deliver: (text) => {
+        delivered3.push(text);
+        return true;
+      },
+      now: () => clockMs,
+      spawnConfig: { piBin: fakeBin },
+    });
+    sup3.startMonitoring();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(notices3.length, 0, "already-notified interrupted workers must not re-spam UI notice on 2nd reload");
+    assert.equal(delivered3.length, 0, "already-notified interrupted workers must not re-spam bot on 2nd reload");
+    assert.equal(sup3.getRecord(wWork.workerId)?.status, "interrupted");
+    assert.equal(sup3.getRecord(wWait.workerId)?.status, "interrupted");
+
+    // 5. Clearing interrupted state: manual stop -> stopped, resume -> working, re-interruption surfaces again, delete unlinks.
+    await sup3.stopWorker(wWait.workerId);
+    assert.equal(sup3.getRecord(wWait.workerId)?.status, "stopped");
+    const diskAfterManualStop = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as {
+      workers: Array<Record<string, unknown>>;
+    };
+    const stoppedWait = diskAfterManualStop.workers.find((w) => w.workerId === wWait.workerId)!;
+    assert.equal(stoppedWait.status, "stopped");
+    assert.equal("interruptedFrom" in stoppedWait, false);
+    assert.equal("interruptedNotified" in stoppedWait, false);
+
+    await sup3.resumeWorker(wWork.workerId, "STAY_QUIET");
+    await waitUntil(() => sup3.getRecord(wWork.workerId)?.status === "working", 4000);
+    assert.equal(sup3.getRecord(wWork.workerId)?.interruptedFrom, undefined);
+    assert.equal(sup3.getRecord(wWork.workerId)?.interruptedNotified, undefined);
+
+    // Interrupting the resumed worker a second time MUST surface once on the next startup!
+    await sup3.stopAll();
+    const delivered4: string[] = [];
+    const sup4 = new WorkerSupervisor({
+      store,
+      botId: "orch",
+      notifier: { notify() {} },
+      deliver: (text) => {
+        delivered4.push(text);
+        return true;
+      },
+      now: () => clockMs,
+      spawnConfig: { piBin: fakeBin },
+    });
+    sup4.startMonitoring();
+    await waitUntil(() => delivered4.length === 1, 2000);
+    assert.match(delivered4[0]!, new RegExp(wWork.workerId));
+    assert.doesNotMatch(delivered4[0]!, new RegExp(wWait.workerId));
+
+    // Delete/unlink an interrupted worker cleanly without touching .jsonl!
+    const wWorkBytesBeforeDelete = readFileSync(wWork.sessionFile, "utf8");
+    await sup4.deleteWorker(wWork.workerId);
+    assert.equal(sup4.getRecord(wWork.workerId), undefined);
+    assert.equal(readFileSync(wWork.sessionFile, "utf8"), wWorkBytesBeforeDelete, "deleteWorker must preserve .jsonl");
+    await sup4.stopAll();
+
+    // Every original worker's .jsonl file remains on disk!
+    for (const [file] of bytesBefore) {
+      assert.equal(existsSync(file), true, `${file} must never be deleted (INV-G2)`);
+    }
+
+    // 6. Unclean crash recovery (raw working/waiting_input/idle on disk) + 3d stale interrupted auto-unlink.
+    const crashWorkFile = join(bp.workersDir, "w-crashwork.jsonl");
+    const crashWaitFile = join(bp.workersDir, "w-crashwait.jsonl");
+    const crashIdleFile = join(bp.workersDir, "w-crashidle.jsonl");
+    const staleIntFile = join(bp.workersDir, "w-staleint.jsonl");
+    for (const f of [crashWorkFile, crashWaitFile, crashIdleFile, staleIntFile]) {
+      writeFileSync(f, `{"type":"session","version":3,"id":"${f}"}\n`, "utf8");
+    }
+    const isoNow = new Date(clockMs).toISOString();
+    const iso4dAgo = new Date(clockMs - 4 * DAY).toISOString();
+    writeJsonAtomic(bp.workersRegistry, {
+      schemaVersion: 1,
+      workers: [
+        { schemaVersion: 1, workerId: "w-crashwork", label: "crashed-work", cwd: workspace, sessionFile: crashWorkFile, status: "working", createdAt: isoNow, updatedAt: isoNow, lastActivityAt: isoNow },
+        { schemaVersion: 1, workerId: "w-crashwait", label: "crashed-wait", cwd: workspace, sessionFile: crashWaitFile, status: "waiting_input", createdAt: isoNow, updatedAt: isoNow, lastActivityAt: isoNow },
+        { schemaVersion: 1, workerId: "w-crashidle", label: "crashed-idle", cwd: workspace, sessionFile: crashIdleFile, status: "idle", createdAt: isoNow, updatedAt: isoNow, lastActivityAt: isoNow },
+        { schemaVersion: 1, workerId: "w-staleint", label: "old-interrupted", cwd: workspace, sessionFile: staleIntFile, status: "interrupted", interruptedFrom: "working", createdAt: iso4dAgo, updatedAt: iso4dAgo, lastActivityAt: iso4dAgo },
+      ],
+    });
+
+    const offlineRead = readWorkerRecords(store, "orch", { isBotLive: false, now: () => clockMs });
+    assert.deepEqual(
+      offlineRead.map((w) => ({ id: w.workerId, status: w.status, from: w.interruptedFrom })),
+      [
+        { id: "w-crashwork", status: "interrupted", from: "working" },
+        { id: "w-crashwait", status: "interrupted", from: "waiting_input" },
+        { id: "w-crashidle", status: "stopped", from: undefined },
+      ],
+    );
+    assert.equal(existsSync(staleIntFile), true, "stale interrupted .jsonl preserved on disk");
+  } finally {
+    await sup1.stopAll().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("real-Pi session dispose() -> fresh session_start surfaces interrupted worker once, labels bot_session list & footer badge, and stays silent for stopped-only bots", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-reload-e2e-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "ops", name: "Ops", role: "Coordinator", cwd: workspace });
+  store.createBot({ id: "calm", name: "Calm", role: "Stopped-only bot", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "ops");
+  const calmBp = getSingleBotPaths(agentDir, "calm");
+
+  let sup1: WorkerSupervisor | undefined;
+  const h1 = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      triggerTickMs: 60_000,
+      workerSpawnConfig: { piBin: fakeBin },
+      onWorkers: (s) => {
+        sup1 = s;
+      },
+    },
+  });
+
+  let wActiveId = "";
+  let wStoppedId = "";
+  let activeFile = "";
+  let activeBytes = "";
+  try {
+    assert.ok(sup1);
+    const wActive = await sup1!.startWorker({ label: "migration-job", prompt: "STAY_QUIET" });
+    await waitUntil(() => sup1!.getRecord(wActive.workerId)?.status === "working", 4000);
+    const wStopped = await sup1!.startWorker({ label: "finished-job", prompt: "hello" });
+    await waitUntil(() => sup1!.getRecord(wStopped.workerId)?.status === "idle", 4000);
+    await sup1!.stopWorker(wStopped.workerId);
+    wActiveId = wActive.workerId;
+    wStoppedId = wStopped.workerId;
+    activeFile = wActive.sessionFile;
+    activeBytes = readFileSync(activeFile, "utf8");
+  } finally {
+    // Full real-Pi runtime.dispose() triggers session_shutdown -> teardownActiveBot -> stopAll()!
+    await h1.dispose();
+  }
+
+  let listOutput = "";
+  let askedList = false;
+  let sup2: WorkerSupervisor | undefined;
+  const h2 = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      triggerTickMs: 60_000,
+      workerSpawnConfig: { piBin: fakeBin },
+      onWorkers: (s) => {
+        sup2 = s;
+      },
+    },
+    replies: (ctx) => {
+      const last = (ctx.messages as any[]).at(-1);
+      if (last?.role === "toolResult") {
+        listOutput = textOf(last.content);
+        return { kind: "text", text: "listed" };
+      }
+      if (last?.role === "user" && textOf(last.content) === "List workers" && !askedList) {
+        askedList = true;
+        return { kind: "tool", name: "bot_session", args: { action: "list" } };
+      }
+      return { kind: "text", text: "noted interrupted worker" };
+    },
+  });
+
+  try {
+    // Startup warning notice + footer status badge + single bot follow-up turn!
+    assert.ok(
+      h2.notices.some((n) => n.level === "warning" && n.text.includes(wActiveId) && n.text.includes("migration-job")),
+      "session_start emits warning UI notice naming interrupted worker",
+    );
+    assert.match(h2.statuses.get(STATUS_KEY) ?? "", /1 interrupted/, "footer badge surfaces interrupted count");
+    await waitUntil(() => h2.calls.length >= 1, 3000);
+    await h2.session().waitForIdle();
+    const startupUserText = textOf((h2.calls[0]!.context.messages as any[]).at(-1)?.content);
+    assert.match(startupUserText, new RegExp(wActiveId));
+    assert.match(startupUserText, /migration-job/);
+    assert.doesNotMatch(startupUserText, new RegExp(wStoppedId));
+    assert.equal(sup2!.workerCounts().live, 0, "startup notification never auto-resumes worker");
+
+    // bot_session list clearly labels interrupted ahead of stopped!
+    await h2.prompt("List workers");
+    assert.match(listOutput, new RegExp(`${wActiveId}.*\\[interrupted; was working\\]`));
+    assert.match(listOutput, new RegExp(`${wStoppedId}.*\\[stopped\\]`));
+    assert.ok(listOutput.indexOf(wActiveId) < listOutput.indexOf(wStoppedId), "interrupted sorts ahead of stopped");
+    assert.equal(readFileSync(activeFile, "utf8"), activeBytes, ".jsonl untouched across dispose + restart");
+  } finally {
+    await h2.dispose();
+  }
+
+  // Second restart (h3) without resuming: zero repeat warning notice and zero repeat bot turn!
+  const h3 = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: { triggerTickMs: 60_000, workerSpawnConfig: { piBin: fakeBin } },
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h3.notices.filter((n) => n.level === "warning" && /interrupted/i.test(n.text)).length, 0);
+    assert.equal(h3.calls.length, 0, "no repeat startup turn on 2nd reload for already-notified interruption");
+  } finally {
+    await h3.dispose();
+  }
+
+  // Negative case: stopped-only bot emits zero interruption notices or turns on startup!
+  mkdirSync(calmBp.workersDir, { recursive: true });
+  const calmFile = join(calmBp.workersDir, "w-calm001.jsonl");
+  writeFileSync(calmFile, `{"type":"session","version":3,"id":"calm"}\n`, "utf8");
+  const nowIso = new Date().toISOString();
+  writeJsonAtomic(calmBp.workersRegistry, {
+    schemaVersion: 1,
+    workers: [
+      { schemaVersion: 1, workerId: "w-calm001", label: "done", cwd: workspace, sessionFile: calmFile, status: "stopped", createdAt: nowIso, updatedAt: nowIso, lastActivityAt: nowIso },
+    ],
+  });
+  const hCalm = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: calmBp.session,
+    overrides: { triggerTickMs: 60_000, workerSpawnConfig: { piBin: fakeBin } },
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(hCalm.notices.filter((n) => n.level === "warning").length, 0);
+    assert.equal(hCalm.calls.length, 0);
+    assert.equal(hCalm.statuses.get(STATUS_KEY), "bot:Calm");
+  } finally {
+    await hCalm.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fresh-look repairs: stopAll() rolls back unsettled async startup delivery and rejects concurrent start/send/resume without leaking processes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-fl-repairs-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Race checks", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+
+  // 1. Pending async startup deliver() when stopAll() runs before Promise settles MUST roll back interruptedNotified
+  //    even if the Promise later resolves true after shutdown!
+  const supSetup = new WorkerSupervisor({
+    store,
+    botId: "orch",
+    notifier: { notify() {} },
+    deliver: () => true,
+    spawnConfig: { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1" } },
+  });
+  let workerId = "";
+  let workerSessionFile = "";
+  try {
+    const w = await supSetup.startWorker({ label: "async-race", prompt: "STAY_QUIET" });
+    await waitUntil(() => supSetup.getRecord(w.workerId)?.status === "working", 4000);
+    workerId = w.workerId;
+    workerSessionFile = w.sessionFile;
+
+    // 2. Concurrent resumeWorker / sendToWorker racing with stopAll() MUST reject cleanly and NEVER spawn a new child!
+    const pidsBeforeShutdown = readPidsForSession(workerSessionFile).length;
+    const stopPromise = supSetup.stopAll();
+    await assert.rejects(() => supSetup.resumeWorker(workerId, "late resume"), /shut down/i);
+    await assert.rejects(() => supSetup.sendToWorker(workerId, "late send"), /shut down/i);
+    await assert.rejects(() => supSetup.startWorker({ label: "late-start", prompt: "hi" }), /shut down/i);
+    await stopPromise;
+    assert.equal(
+      readPidsForSession(workerSessionFile).length,
+      pidsBeforeShutdown,
+      "concurrent resume/send during stopAll must never spawn a leaked child process",
+    );
+    const diskAfterRace = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as {
+      workers: Array<Record<string, unknown>>;
+    };
+    assert.equal(diskAfterRace.workers.find((w) => w.workerId === workerId)?.status, "interrupted");
+
+    // Now boot fresh supervisor with an unsettled async deliver() Promise, and call stopAll() before it settles!
+    let resolveDelivery!: (value: boolean) => void;
+    let deliveryStarted = false;
+    const supAsync = new WorkerSupervisor({
+      store,
+      botId: "orch",
+      notifier: { notify() {} },
+      deliver: () => {
+        deliveryStarted = true;
+        return new Promise<boolean>((resolve) => {
+          resolveDelivery = resolve;
+        });
+      },
+      spawnConfig: { piBin: fakeBin },
+    });
+    supAsync.startMonitoring();
+    await waitUntil(() => deliveryStarted, 2000);
+    await supAsync.stopAll();
+    // Late resolution after stopAll() must NOT re-mark or keep interruptedNotified!
+    resolveDelivery(true);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const diskAfterAsyncAbort = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as {
+      workers: Array<Record<string, unknown>>;
+    };
+    const recAfterAsyncAbort = diskAfterAsyncAbort.workers.find((w) => w.workerId === workerId);
+    assert.equal(recAfterAsyncAbort?.status, "interrupted");
+    assert.equal(
+      "interruptedNotified" in (recAfterAsyncAbort ?? {}),
+      false,
+      "stopAll() during unsettled async startup delivery must roll back interruptedNotified",
+    );
+  } finally {
+    await supSetup.stopAll().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});

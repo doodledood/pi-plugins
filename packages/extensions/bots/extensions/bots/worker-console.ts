@@ -38,7 +38,7 @@ import {
   toJsonObject,
   type IncrementalJsonlCursor,
 } from "./worker-protocol.ts";
-import { readSessionMessages, type WorkerStreamEvent, type WorkerSupervisor } from "./workers.ts";
+import { normalizeOfflineWorkerStatus, readSessionMessages, type WorkerStreamEvent, type WorkerSupervisor } from "./workers.ts";
 
 export const WORKER_CONSOLE_OVERLAY_OPTIONS: OverlayOptions = {
   anchor: "center",
@@ -366,8 +366,22 @@ export class WorkerConsoleOverlay implements Component, Focusable {
             this.syncActivityTimer();
             changed = true;
           }
-          if (!this.ownerBotActive && this.record.status !== "error" && this.record.status !== "stopped") {
-            this.record = { ...this.record, status: "stopped", pendingDialog: undefined };
+          if (
+            !this.ownerBotActive &&
+            this.record.status !== "error" &&
+            this.record.status !== "stopped" &&
+            this.record.status !== "interrupted"
+          ) {
+            const prevStatus = this.record.status;
+            const nextStatus = normalizeOfflineWorkerStatus(prevStatus);
+            this.record = {
+              ...this.record,
+              status: nextStatus,
+              ...(nextStatus === "interrupted" && (prevStatus === "working" || prevStatus === "waiting_input")
+                ? { interruptedFrom: prevStatus }
+                : {}),
+              pendingDialog: undefined,
+            };
             this.syncActivityTimer();
             changed = true;
           }
@@ -727,10 +741,12 @@ export class WorkerConsoleOverlay implements Component, Focusable {
         break;
       case "status": {
         this.record = { ...event.record };
-        if (event.record.status === "error" || event.record.status === "stopped") {
+        if (event.record.status === "error" || event.record.status === "stopped" || event.record.status === "interrupted") {
           this.streamingAssistant = undefined;
           if (this.pendingTools.size > 0) {
-            this.settlePendingToolsWith(event.record.lastError ?? "Worker stopped.");
+            this.settlePendingToolsWith(
+              event.record.lastError ?? (event.record.status === "interrupted" ? "Worker interrupted." : "Worker stopped."),
+            );
           }
           // On unexpected crash, restore lost queued prompts into the editor if empty so user input is not lost.
           if (event.record.status === "error" && this.editor && (this.queuedSteering.length > 0 || this.queuedFollowUp.length > 0)) {
@@ -1398,6 +1414,10 @@ export class WorkerConsoleOverlay implements Component, Focusable {
         workerStatusPlain = `● idle${drivingPlain}`;
         workerStatusStyled = `${this.theme.fg("muted", "●")} ${this.theme.fg("muted", "idle")}${drivingStyled}`;
         break;
+      case "interrupted":
+        workerStatusPlain = `○ interrupted${drivingPlain}`;
+        workerStatusStyled = `${this.theme.fg("warning", "○")} ${this.theme.fg("warning", "interrupted")}${drivingStyled}`;
+        break;
       case "error":
         workerStatusPlain = `✕ error${drivingPlain}`;
         workerStatusStyled = `${this.theme.fg("error", "✕")} ${this.theme.fg("error", "error")}${drivingStyled}`;
@@ -1454,6 +1474,11 @@ export class WorkerConsoleOverlay implements Component, Focusable {
         for (const l of wrapPlain(`err: ${this.record.lastError}`, contentWidth).slice(0, 2)) {
           headerLines.push(framedLine(this.theme.fg("error", l)));
         }
+      } else if (this.record.status === "interrupted") {
+        const prevNote = this.record.interruptedFrom ? ` (was ${this.record.interruptedFrom})` : "";
+        headerLines.push(
+          framedLine(this.theme.fg("warning", cut(`Interrupted by reload/shutdown${prevNote} · send a message to resume`, contentWidth))),
+        );
       }
     }
 
