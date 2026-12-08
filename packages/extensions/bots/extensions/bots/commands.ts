@@ -26,6 +26,7 @@ import {
   type Paint,
 } from "./ui.ts";
 import {
+  assertThinkingLevel,
   VALID_THINKING_LEVELS,
   type BotConfig,
   type BotThinkingLevel,
@@ -453,7 +454,7 @@ export async function executePanelAction(
         if (thinkingChoice === clearLabel) {
           patch.thinking = null;
         } else if (thinkingChoice !== keepLabel) {
-          patch.thinking = thinkingChoice as BotThinkingLevel;
+          patch.thinking = assertThinkingLevel(thinkingChoice);
         }
 
         if (Object.keys(patch).length > 0) {
@@ -754,8 +755,7 @@ export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle)
   pi.registerCommand("bots", {
     description: "Manage local Pi bots, triggers, worker sessions, and rules (/bots)",
     handler: async (_args, ctx) => {
-      const ctxMode = (ctx as { mode?: string }).mode;
-      if (!ctx.hasUI || ctxMode === "rpc") {
+      if (!ctx.hasUI || ctx.mode === "rpc") {
         const summaries = store.listSummaries(locks);
         const text =
           summaries.length === 0

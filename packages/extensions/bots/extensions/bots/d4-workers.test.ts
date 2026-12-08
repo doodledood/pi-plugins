@@ -173,21 +173,21 @@ test("bot_session full lifecycle: start, needs_input -> respond (select & confir
     assert.match(supervisor!.getRecord(capturedWorkerId)?.lastAssistantText ?? "", /ANSWERED:.*"value":"staging"/);
     assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch · 1 idle", "status badge shows labelled idle live session count after settling");
 
-    // Verify readWorkerRecords preserves live status when isBotLive=true (CI-4).
+    // Verify readWorkerRecords preserves live status when isBotLive=true.
     const liveRead = readWorkerRecords(store, "orch", { isBotLive: true });
     assert.equal(liveRead[0]?.status, "idle");
 
-    // Verify disposition="handled" sets idle immediately without hanging in "working" (CT-2).
+    // Verify disposition="handled" sets idle immediately without hanging in "working".
     await supervisor!.sendToWorker(capturedWorkerId, "HANDLED_CMD");
     assert.equal(supervisor!.getRecord(capturedWorkerId)?.status, "idle");
 
-    // Verify transient error recovered by auto-retry emits done (not false problem) (CT-2).
+    // Verify transient error recovered by auto-retry emits done (not false problem).
     const alertsBeforeRetry = h.desktopAlerts.length;
     await supervisor!.sendToWorker(capturedWorkerId, "RETRY_RECOVER");
     await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.lastAssistantText === "RECOVERED_OK", 4000);
     assert.equal(h.desktopAlerts.length, alertsBeforeRetry, "transient recovered error must not fire false problem alert");
 
-    // Verify idle abort does not corrupt the next normal turn into paused (CB-9).
+    // Verify idle abort does not corrupt the next normal turn into paused.
     await supervisor!.abortWorker(capturedWorkerId);
     await supervisor!.sendToWorker(capturedWorkerId, "normal after idle abort");
     await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.lastAssistantText === "ECHO:normal after idle abort", 4000);

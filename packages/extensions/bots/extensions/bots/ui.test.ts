@@ -530,7 +530,7 @@ test("executePanelAction supports create_bot, edit_bot (incl. thinking + Escape 
   rmSync(root, { recursive: true, force: true });
 });
 
-test("/bots active-bot self-deletion switches to a detached session outside the deleted bot dir so subsequent prompts never throw ENOENT (INV-G15)", async () => {
+test("/bots active-bot self-deletion switches to a detached session outside the deleted bot dir so subsequent prompts never throw ENOENT", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-bots-d5-ui-"));
   const agentDir = join(root, "agent");
   const workspace = join(root, "proj");
@@ -564,7 +564,7 @@ test("/bots active-bot self-deletion switches to a detached session outside the 
     assert.notEqual(h.session().sessionFile, bp.session);
     assert.equal(existsSync(bp.dir), false, "active bot directory deleted cleanly");
     assert.ok(h.notices.some((n) => n.text.includes('Deleted bot "selfdel"')), "post-switch confirmation delivered via nextCtx");
-    // Critical INV-G15 check: prompting in the replacement session MUST persist cleanly with ZERO ENOENT!
+    // Prompting in the replacement session must persist cleanly with zero ENOENT.
     await h.prompt("Continue working in fresh session after deleting active bot");
     assert.equal(h.calls.length, 1);
   } finally {

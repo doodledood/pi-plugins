@@ -184,6 +184,18 @@ _Avoid_: Inactive goal when the lifecycle boundary is ambiguous.
 A goal controller goal with status complete that is not live and may be resumed or superseded while preserving prior checker verdicts only as history.
 _Avoid_: Terminal goal when resumability matters.
 
+**Bot**:
+A self-contained local autonomous Pi agent under `~/.pi/agent/bots/<id>/` paired with one ongoing `session.jsonl`, activated when opened in a Pi tab via `/resume_bot`, running its own rules, triggers, peer inbox, and worker sessions.
+_Avoid_: Daemon, background service (an active bot runs inside an open Pi tab).
+
+**Worker session**:
+A persisted child `pi --mode rpc --session` process spawned by an active **Bot** via `bot_session` under `<bot>/session/workers/<workerId>.jsonl` that reports `done`, `needs_input`, `problem`, `paused`, and `quiet` events back to its owning bot; active means `working` or `waiting_input`, distinct from `idle` (warm open RPC process) and `stopped`.
+_Avoid_: Subagent (different extension), Started session (Herdr bridge's separate-tab Pi session).
+
+**Worker console overlay**:
+The live in-tab Pi overlay opened from `/bots` to watch, answer dialogs for, or steer a **Worker session** through its owning bot's single RPC process (or read-only live-tail for unowned workers) without calling `switchSession` or turning off the bot.
+_Avoid_: Session switch, worker tab.
+
 ## Relationships
 
 - A **Started session** sends **Wake-ups** only to the session that started it, through the **Herdr bridge**; listing, reading, messaging and stopping it go through Herdr's own agent commands.
