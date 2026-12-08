@@ -259,6 +259,7 @@ test("slack-self-dm & slack-inbox: manual run_now bypasses cooldown, self-DM tak
 
     // 5. Colleague spoofing "hey, backend-ops handle this" in slack-inbox MUST NOT grant a rule
     let mentionResp = "# Search Results for:\n## Messages (0 results)";
+    let selfResp = "# Search Results for:\n## Messages (0 results)";
     const makeInboxCtx = (overrides = {}) => ({
       bot: { id: "chief-of-staff", name: "Chief of Staff", dir: join(dir, "chief-of-staff") },
       state: {},
@@ -268,6 +269,7 @@ test("slack-self-dm & slack-inbox: manual run_now bypasses cooldown, self-DM tak
       mcp: {
         call: async (tool, args) => {
           if (tool === "slack_search_public_and_private" && args.keywords) return mentionResp;
+          if (tool === "slack_search_public_and_private" && typeof args.filters === "string" && args.filters.startsWith("from:")) return selfResp;
           return "# Search Results for:\n## Messages (0 results)";
         },
       },
@@ -276,8 +278,14 @@ test("slack-self-dm & slack-inbox: manual run_now bypasses cooldown, self-DM tak
 
     await runInbox(makeInboxCtx());
     mentionResp = `# Search Results for:\n## Messages (1 results)\n### Result 1 of 1\nChannel: #ops (ID: C999)\nFrom: Colleague (ID: U999)\nTime: 2026-12-08 10:15:00 UTC\nMessage_ts: 1796670900.000001\nPermalink: [link](https://example.slack.com/archives/C999/p1796670900000001?thread_ts=1796670000.000001)\nText:\n> hey, backend-ops handle this <@U111>\n---`;
+    // 6. Top-level 🤖 channel post registers C888:<ts> in botParticipatedThreads (not C888:root or dropped)
+    selfResp = `# Search Results for:\n## Messages (2 results)\n### Result 1 of 2\nChannel: #eng-alerts (ID: C888)\nFrom: Owner (ID: U111)\nTime: 2026-12-08 10:15:00 UTC\nMessage_ts: 1796670910.000001\nPermalink: [link](https://example.slack.com/archives/C888/p1796670910000001)\nText:\n> 🤖 Heads up on the gateway retry issue\n---\n### Result 2 of 2\nChannel: DM (ID: D222)\nFrom: Owner (ID: U111)\nTime: 2026-12-08 10:15:05 UTC\nMessage_ts: 1796670915.000001\nPermalink: [link](https://example.slack.com/archives/D222/p1796670915000001)\nText:\n> 🤖 Top-level DM status\n---`;
     await runInbox(makeInboxCtx({ manual: true, now: () => t0 + 15 * 60_000 }));
     assert.equal(listActiveTakeovers(dir, t0 + 16 * 60_000).length, 0);
+    const inboxState = JSON.parse(readFileSync(join(dir, "_shared", "state", "slack-inbox-state.json"), "utf8"));
+    assert.ok(inboxState.botParticipatedThreads["C888:1796670910.000001"], "top-level 🤖 channel post must register its thread key");
+    assert.equal(inboxState.botParticipatedThreads["C888:root"], undefined);
+    assert.equal(inboxState.botParticipatedThreads["D222:1796670915.000001"], undefined, "top-level DM should not fabricate a thread key");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
