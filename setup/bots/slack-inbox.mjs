@@ -315,7 +315,8 @@ export async function run(ctx) {
         for (const item of parseSearchResults(await search({ filters: `from:<@${ownerId}>`, after: String(nowSec - 24 * 3600), limit: 20 }), workspaceUrl)) {
           const convKey = makeConvKey(item.channelId, item.threadTs);
           if (!state.myLastReplyByConv[convKey] || compareSlackTs(item.ts, state.myLastReplyByConv[convKey]) > 0) state.myLastReplyByConv[convKey] = item.ts;
-          if (item.threadTs && isRobotPrefixed(item.text)) state.botParticipatedThreads[convKey] = nowMs;
+          const botThreadTs = item.threadTs || (!item.isDm ? item.ts : "");
+          if (botThreadTs && isRobotPrefixed(item.text)) state.botParticipatedThreads[makeConvKey(item.channelId, botThreadTs)] = nowMs;
           if (!item.isDm && Object.keys(state.trackedThreads).length < config.maxTrackedThreads) {
             const rootTs = item.threadTs || item.ts;
             const tKey = `${item.channelId}:${rootTs}`;
@@ -362,7 +363,8 @@ export async function run(ctx) {
     for (const item of parseSearchResults(selfRaw, workspaceUrl)) {
       const convKey = makeConvKey(item.channelId, item.threadTs);
       if (!state.myLastReplyByConv[convKey] || compareSlackTs(item.ts, state.myLastReplyByConv[convKey]) > 0) state.myLastReplyByConv[convKey] = item.ts;
-      if (item.threadTs && isRobotPrefixed(item.text)) state.botParticipatedThreads[convKey] = nowMs;
+      const botThreadTs = item.threadTs || (!item.isDm ? item.ts : "");
+      if (botThreadTs && isRobotPrefixed(item.text)) state.botParticipatedThreads[makeConvKey(item.channelId, botThreadTs)] = nowMs;
       registerTracked(item);
 
       if (item.senderId !== ownerId || item.channelId === config.selfDmChannelId || isBotAuthoredText(item.text)) continue;
