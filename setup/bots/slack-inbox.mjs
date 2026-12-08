@@ -466,6 +466,8 @@ export async function run(ctx) {
         .slice(0, config.maxTrackedThreads || 10),
     );
 
+    const logRecords = [];
+
     if (state.tickCount % Math.max(1, Number(config.trackedThreadsPollEveryNTicks || 2)) === 0) {
       for (const [tKey, info] of Object.entries(state.trackedThreads)) {
         if (watchedSet.has(`${info.channelId}:*`) || watchedSet.has(tKey)) continue;
@@ -486,7 +488,14 @@ export async function run(ctx) {
           }
           info.lastTs = newestTs;
           info.updatedAtMs = Math.max(info.updatedAtMs, slackTsToMs(newestTs) || nowMs);
-        } catch {}
+        } catch (err) {
+          logRecords.push({
+            kind: "tracked_thread_error",
+            loggedAt: new Date(nowMs).toISOString(),
+            convKey: tKey,
+            error: String(err instanceof Error ? err.message : err).slice(0, 200),
+          });
+        }
       }
     }
 
@@ -516,7 +525,6 @@ export async function run(ctx) {
     }
 
     // Stage 1 + 2: incoming event JSONL log, deterministic filters & burst coalescing
-    const logRecords = [];
     for (const ev of rawEvents) {
       const convKey = makeConvKey(ev.channelId, ev.threadTs);
       const myReply = state.myLastReplyByConv[convKey];
