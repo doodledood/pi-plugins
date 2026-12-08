@@ -55,14 +55,14 @@ export function parseOwnerWakePhrase(rawText, bots = []) {
     .join("|");
 
   if (aliasPattern) {
-    const m1 = new RegExp(`^hey[,\\s]+(?:bot[,\\s]+)?(${aliasPattern})(?:\\s*[,:\\-–—]\\s*|\\s+|$)([\\s\\S]*)$`, "i").exec(stripped);
+    const m1 = new RegExp(`^hey[,;!\\s]+(?:bot[,;!\\s]+)?(${aliasPattern})(?:\\s*[,;:.!?\\-–—]\\s*|\\s+|$)([\\s\\S]*)$`, "i").exec(stripped);
     if (m1) return { matched: true, explicitBotId: aliases.get(m1[1].toLowerCase()), body: (m1[2] || "").trim() };
 
-    const m2 = new RegExp(`^(${aliasPattern})\\s*:\\s*([\\s\\S]+)$`, "i").exec(stripped);
+    const m2 = new RegExp(`^(${aliasPattern})\\s*[:;]\\s*([\\s\\S]+)$`, "i").exec(stripped);
     if (m2) return { matched: true, explicitBotId: aliases.get(m2[1].toLowerCase()), body: (m2[2] || "").trim() };
   }
 
-  const m3 = /^hey[,\s]+bot(?:\s*[,:\-–—]\s*|\s+|$)([\s\S]*)$/i.exec(stripped);
+  const m3 = /^hey[,;!\s]+bot(?:\s*[,;:.!?\-–—]\s*|\s+|$)([\s\S]*)$/i.exec(stripped);
   return m3 ? { matched: true, explicitBotId: null, body: (m3[1] || "").trim() } : null;
 }
 

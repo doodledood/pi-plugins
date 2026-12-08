@@ -96,7 +96,6 @@ export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
     trackedThreadMaxAgeHours: 48,
     settleWindowMs: 120_000,
     maxBurstWaitMs: 300_000,
-    digestIntervalMs: 10_800_000,
     maxLogLines: 5000,
     usernotedEnabled: true,
     triage: {
@@ -198,6 +197,12 @@ function unquoteLines(lines) {
 }
 
 export function unwrapSlackMcpPayload(raw) {
+  if (raw && typeof raw === "object") {
+    if (typeof raw.results === "string") return raw.results;
+    if (typeof raw.messages === "string") return raw.messages;
+    if (typeof raw.text === "string") return raw.text;
+    return "";
+  }
   if (typeof raw !== "string") return "";
   const t = raw.trim();
   if (t.startsWith("{")) {
@@ -449,7 +454,7 @@ export function deliverToBot({
     emit(message);
     return { deliveredTo: runningBotId, mode: "emit" };
   }
-  if (target.online || priority === "digest") {
+  if (target.online || priority !== "now") {
     if (typeof sendToBot === "function") {
       const res = sendToBot(target.id, message);
       return { deliveredTo: res.botId, mode: res.active ? "inbox_live" : "inbox_queued" };
