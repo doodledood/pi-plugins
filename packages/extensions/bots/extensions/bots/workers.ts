@@ -175,10 +175,6 @@ interface PendingRpcRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
-interface PromptResponseData {
-  disposition?: "started" | "queued" | "handled";
-}
-
 interface LiveWorker {
   record: WorkerRecord;
   child: ChildProcess;
@@ -837,7 +833,7 @@ export class WorkerSupervisor {
     const worker = this.live.get(workerId);
     if (worker) {
       try {
-        const data = await this.sendRpcCommand<{ messages?: unknown[] } | undefined>(worker, { type: "get_messages" }, 5_000);
+        const data = await this.sendRpcCommand(worker, { type: "get_messages" }, 5_000);
         if (isPlainObject(data) && Array.isArray(data.messages)) {
           const parsed: AgentMessage[] = [];
           for (const item of data.messages) {
@@ -856,7 +852,7 @@ export class WorkerSupervisor {
   async clearWorkerQueue(workerId: string): Promise<{ steering: string[]; followUp: string[] }> {
     const worker = this.live.get(workerId);
     if (!worker) return { steering: [], followUp: [] };
-    const data = await this.sendRpcCommand<{ steering?: unknown; followUp?: unknown } | undefined>(
+    const data = await this.sendRpcCommand(
       worker,
       { type: "clear_queue" },
       5_000,
@@ -959,20 +955,20 @@ export class WorkerSupervisor {
     this.emitStream(rec.workerId, { type: "status", record: { ...rec } });
   }
 
-  private sendRpcCommand<T = unknown>(worker: LiveWorker, payload: Record<string, unknown>, timeoutMs = 15_000): Promise<T> {
+  private sendRpcCommand(worker: LiveWorker, payload: Record<string, unknown>, timeoutMs = 15_000): Promise<unknown> {
     if (!worker.child.stdin || worker.child.stdin.destroyed || worker.child.exitCode !== null || worker.child.signalCode !== null) {
       return Promise.reject(new Error(`Worker "${worker.record.workerId}" process is not running.`));
     }
     const id = `rpc-${++worker.reqSeq}`;
     const frame = `${JSON.stringify({ id, ...payload })}\n`;
-    return new Promise<T>((resolvePromise, rejectPromise) => {
+    return new Promise<unknown>((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
         worker.pendingRequests.delete(id);
         rejectPromise(new Error(`RPC command "${String(payload.type)}" timed out on worker "${worker.record.workerId}".`));
       }, timeoutMs);
       timer.unref?.();
       worker.pendingRequests.set(id, {
-        resolve: (data) => resolvePromise(data as T),
+        resolve: resolvePromise,
         reject: rejectPromise,
         timer,
       });
@@ -1117,6 +1113,7 @@ export class WorkerSupervisor {
   }
 
   private handleRpcLine(worker: LiveWorker, line: string): void {
+    if (worker.stopping || worker.settled) return;
     let event: unknown;
     try {
       event = JSON.parse(line);
@@ -1436,16 +1433,21 @@ export class WorkerSupervisor {
     rec.lastError = undefined;
     this.touch(rec);
     try {
-      const data = await this.sendRpcCommand<PromptResponseData | undefined>(worker, {
+      const data = await this.sendRpcCommand(worker, {
         type: "prompt",
         message,
         streamingBehavior,
       });
       if (isPlainObject(data)) {
         if (data.disposition === "handled") {
-          // Restore priorStatus (not forcing "idle", since slash commands can run mid-turn or during waiting_input).
-          rec.status = rec.pendingDialog ? "waiting_input" : priorStatus === "working" ? "working" : "idle";
-          this.touch(rec);
+          // Only revert to "idle" when we weren't already running; never overwrite a settled "idle" back to "working".
+          if (rec.pendingDialog) {
+            rec.status = "waiting_input";
+            this.touch(rec);
+          } else if (priorStatus !== "working" && rec.status === "working") {
+            rec.status = "idle";
+            this.touch(rec);
+          }
         } else if (data.disposition === "queued" && rec.pendingDialog) {
           rec.status = "waiting_input";
           this.touch(rec);
@@ -1563,6 +1565,10 @@ export class WorkerSupervisor {
       });
     });
 
+    if (worker.settled || worker.stopping || this.live.get(workerId) !== worker) {
+      return worker.record;
+    }
+
     const att = this.userAttachments.get(workerId);
     if (att && att.heldDialogRequestId === requestId) {
       att.heldDialogRequestId = undefined;
@@ -1584,10 +1590,14 @@ export class WorkerSupervisor {
     const pending = worker.record.pendingDialog;
     if (pending && worker.child.stdin && !worker.child.stdin.destroyed) {
       worker.record.pendingDialog = undefined;
+      if (worker.record.status === "waiting_input") {
+        worker.record.status = "working";
+      }
       const att = this.userAttachments.get(workerId);
       if (att && att.heldDialogRequestId === pending.requestId) {
         att.heldDialogRequestId = undefined;
       }
+      this.touch(worker.record);
       this.emitStream(workerId, { type: "dialog_cleared" });
       await new Promise<void>((resolvePromise) => {
         worker.child.stdin!.write(`${JSON.stringify({ type: "extension_ui_response", id: pending.requestId, cancelled: true })}\n`, "utf8", () =>
