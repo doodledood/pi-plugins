@@ -435,10 +435,13 @@ export async function executePanelAction(
 
     case "abort_worker": {
       if (activeBotId !== action.botId || !workerSupervisor) {
+        const other = locks.heldByOther(store.botPaths(action.botId).lock);
         return {
           feedback: {
             level: "warning" as const,
-            text: `Open bot "${action.botId}" with o first to abort its workers.`,
+            text: other.held
+              ? `Bot "${action.botId}" is open in another session (PID ${other.holder?.pid ?? "?"}); switch to that tab to abort its workers.`
+              : `Open bot "${action.botId}" with o first to abort its workers.`,
           },
         };
       }
@@ -454,10 +457,13 @@ export async function executePanelAction(
 
     case "stop_worker": {
       if (activeBotId !== action.botId || !workerSupervisor) {
+        const other = locks.heldByOther(store.botPaths(action.botId).lock);
         return {
           feedback: {
             level: "warning" as const,
-            text: `Open bot "${action.botId}" with o first to stop its workers.`,
+            text: other.held
+              ? `Bot "${action.botId}" is open in another session (PID ${other.holder?.pid ?? "?"}); switch to that tab to stop its workers.`
+              : `Open bot "${action.botId}" with o first to stop its workers.`,
           },
         };
       }

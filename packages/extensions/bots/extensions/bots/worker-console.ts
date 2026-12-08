@@ -499,8 +499,9 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   }
 
   private hydrateMessages(messages: readonly AgentMessage[]): void {
+    const trackDedup = this.mode.kind === "owned" && this.hydrating;
     for (const msg of messages) {
-      this.hydratedMessageKeys.add(this.messageDedupKey(msg));
+      if (trackDedup) this.hydratedMessageKeys.add(this.messageDedupKey(msg));
       if (msg.role === "user") {
         const text = boundedText(userMessageText(msg), MAX_ITEM_TEXT_BYTES);
         if (text) {
@@ -591,13 +592,14 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       }
     }
 
-    // 3. Apply strictly post-watermark events in order.
+    // 3. Apply strictly post-watermark events in order, then release hydration dedup memory.
     for (const event of postEvents) {
       if ((event.type === "message_start" || event.type === "message_end") && this.hydratedMessageKeys.has(this.messageDedupKey(event.message))) {
         continue;
       }
       this.applyStreamEvent(event);
     }
+    this.hydratedMessageKeys.clear();
   }
 
   private beginStreamingAssistant(msg: AssistantMessage): void {
@@ -836,8 +838,10 @@ export class WorkerConsoleOverlay implements Component, Focusable {
         if (this.pendingTools.size > 0) {
           this.settlePendingToolsWith(event.aborted ? "Worker turn aborted." : "Worker settled.");
         }
-        this.queuedSteering = [];
-        this.queuedFollowUp = [];
+        if (!event.aborted && event.record.status !== "error") {
+          this.queuedSteering = [];
+          this.queuedFollowUp = [];
+        }
         if (this.inlineNotice && this.inlineNotice.level !== "error") {
           this.inlineNotice = undefined;
         }
@@ -908,8 +912,14 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     return undefined;
   }
 
+  private isEditorActive(): boolean {
+    if (!this.editor || this.mode.kind !== "owned") return false;
+    return !(this.sessionFileMissing && !this.mode.supervisor.isLive(this.record.workerId));
+  }
+
   private async handleSubmit(raw: string, deliverAs: "steer" | "followUp"): Promise<void> {
     if (this.mode.kind !== "owned" || this.disposed) return;
+    if (!this.isEditorActive()) return;
     const text = raw.trim();
     if (this.submitting) {
       // Guard against Editor.submitValue clearing the draft if submit raced an in-flight call.
@@ -981,12 +991,13 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     this.requestRender();
 
     try {
-      supervisor.markUserDriving(workerId);
       if (!supervisor.isLive(workerId)) {
         const rec = await supervisor.resumeWorker(workerId, text, "owner");
+        supervisor.markUserDriving(workerId);
         this.record = { ...rec };
         this.sessionFileMissing = false;
       } else {
+        supervisor.markUserDriving(workerId);
         const rec = await supervisor.sendToWorker(workerId, text, deliverAs, "owner");
         this.record = { ...rec };
       }
@@ -1056,11 +1067,13 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   }
 
   private async handleDequeue(): Promise<void> {
-    if (this.mode.kind !== "owned" || this.disposed || !this.editor) return;
+    if (this.mode.kind !== "owned" || this.disposed || !this.editor || !this.isEditorActive()) return;
     try {
       const cleared = await this.mode.supervisor.clearWorkerQueue(this.record.workerId);
       const restored = [...cleared.steering, ...cleared.followUp];
       if (restored.length === 0) return;
+      // Mutating the worker's queue is an owner intervention: switch to driving so the bot won't race edits.
+      this.mode.supervisor.markUserDriving(this.record.workerId);
       const draft = this.editor.getText();
       const combined = [restored.join("\n\n"), draft].filter((s) => s.trim().length > 0).join("\n\n");
       this.editor.setText(combined);
@@ -1086,6 +1099,20 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     this.requestRender();
     try {
       this.mode.supervisor.markUserDriving(this.record.workerId);
+      // Per Pi RPC contract (docs/rpc-commands.md): clear_queue before abort and restore queued text into editor.
+      if (this.queuedSteering.length > 0 || this.queuedFollowUp.length > 0) {
+        try {
+          const cleared = await this.mode.supervisor.clearWorkerQueue(this.record.workerId);
+          const restored = [...cleared.steering, ...cleared.followUp];
+          if (restored.length > 0 && this.editor) {
+            const draft = this.editor.getText();
+            const combined = [restored.join("\n\n"), draft].filter((s) => s.trim().length > 0).join("\n\n");
+            this.editor.setText(combined);
+          }
+        } catch {
+          // Still proceed to abort even if clear_queue fails on a minimal/unresponsive child.
+        }
+      }
       const updated = await this.mode.supervisor.abortWorker(this.record.workerId, "owner");
       this.record = { ...updated };
       if (updated.status !== "working" && updated.status !== "waiting_input" && this.inlineNotice?.kind === "transient") {
@@ -1156,6 +1183,22 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     }
 
     if (this.mode.kind === "readonly") {
+      if (data === "q") {
+        this.close();
+        return;
+      }
+      if (matchesKey(data, Key.up) || data === "k") {
+        this.scrollBy(1);
+        return;
+      }
+      if (matchesKey(data, Key.down) || data === "j") {
+        this.scrollBy(-1);
+        return;
+      }
+      return;
+    }
+
+    if (!this.isEditorActive()) {
       if (data === "q") {
         this.close();
         return;
@@ -1420,18 +1463,24 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     // maxHeight slice can never crop the editor or exit hint on short terminals (18–24 rows).
     const hintLines = wrapKeyHints(this.footerHints(), contentWidth).map((l) => this.theme.fg("dim", l));
     const maxEditorRows = targetHeight < 20 ? 3 : Math.max(3, Math.min(6, Math.floor(targetHeight * 0.25)));
+    const showEditor = this.isEditorActive();
     let editorLines: string[] = [];
-    if (this.editor) {
+    if (showEditor && this.editor) {
       const rawEditor = this.editor.render(contentWidth);
-      if (rawEditor.length <= maxEditorRows) {
+      if (rawEditor.length <= maxEditorRows || rawEditor.length <= 2) {
         editorLines = rawEditor;
       } else {
-        const cursorIdx = rawEditor.findIndex((l) => l.includes(CURSOR_MARKER));
+        // Keep Editor's top and bottom borders pinned while windowing only interior body lines around CURSOR_MARKER.
+        const topBorder = rawEditor[0]!;
+        const bottomBorder = rawEditor[rawEditor.length - 1]!;
+        const body = rawEditor.slice(1, -1);
+        const maxBody = Math.max(1, maxEditorRows - 2);
+        const cursorIdx = body.findIndex((l) => l.includes(CURSOR_MARKER));
         const startIdx =
           cursorIdx < 0
-            ? Math.max(0, rawEditor.length - maxEditorRows)
-            : Math.max(0, Math.min(cursorIdx, rawEditor.length - maxEditorRows));
-        editorLines = rawEditor.slice(startIdx, startIdx + maxEditorRows);
+            ? Math.max(0, body.length - maxBody)
+            : Math.max(0, Math.min(cursorIdx, body.length - maxBody));
+        editorLines = [topBorder, ...body.slice(startIdx, startIdx + maxBody), bottomBorder];
       }
     }
 
@@ -1442,7 +1491,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
         this.inlineNotice ||
         this.queuedSteering.length > 0 ||
         this.queuedFollowUp.length > 0 ||
-        !this.editor,
+        !showEditor,
     );
     const lowerDividerCount = wantsExtra ? 1 : 0;
     const minTranscriptRows = targetHeight - pinnedChrome - lowerDividerCount >= 3 ? 2 : targetHeight - pinnedChrome - lowerDividerCount >= 1 ? 1 : 0;

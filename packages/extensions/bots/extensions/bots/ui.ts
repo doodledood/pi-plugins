@@ -199,16 +199,17 @@ function formatRuleBlockLines(
   if (options.inherited) {
     const lineBudget = Math.max(8, width - 2);
     const prefix = `${rule.effect.padEnd(5)} `;
+    const sharedTag = " (shared)";
     const textColor: PaintColor = options.selected ? "text" : "dim";
     if (!expText) {
-      return [`${cursor} ${paint.fg(textColor, cut(`${prefix}${core}${noteSuffix}`, lineBudget))}`];
+      return [`${cursor} ${paint.fg(textColor, cut(`${prefix}${core}${sharedTag}${noteSuffix}`, lineBudget))}`];
     }
-    const inlineHead = `${prefix}${core} [${expText}]`;
+    const inlineHead = `${prefix}${core}${sharedTag} [${expText}]`;
     if (visibleWidth(inlineHead) <= lineBudget) {
       return [`${cursor} ${paint.fg(textColor, cut(`${inlineHead}${noteSuffix}`, lineBudget))}`];
     }
     return [
-      `${cursor} ${paint.fg(textColor, cut(`${prefix}${core}${noteSuffix}`, lineBudget))}`,
+      `${cursor} ${paint.fg(textColor, cut(`${prefix}${core}${sharedTag}${noteSuffix}`, lineBudget))}`,
       `  ${paint.fg("dim", cut(`[${expText}]`, lineBudget))}`,
     ];
   }
@@ -283,6 +284,8 @@ export type SharedSection = "rules" | "triggers";
 interface ScrollBlock {
   lines: string[];
   selected: boolean;
+  /** Non-selectable chrome blocks (placeholders, section headings) set `countable: false` so ↑/↓ N more counts only selectable items. */
+  countable?: boolean;
 }
 
 interface PanelLayout {
@@ -318,7 +321,14 @@ function layoutScrollBlocks(blocks: readonly ScrollBlock[], budgetRows: number, 
   let end = selIdx;
   let used = selLines.length;
 
-  const markerRows = (s: number, e: number) => (s > 0 ? 1 : 0) + (e < blocks.length - 1 ? 1 : 0);
+  const countCountable = (from: number, toExclusive: number) => {
+    let n = 0;
+    for (let i = from; i < toExclusive; i++) {
+      if (blocks[i]!.countable !== false) n++;
+    }
+    return n;
+  };
+  const markerRows = (s: number, e: number) => (countCountable(0, s) > 0 ? 1 : 0) + (countCountable(e + 1, blocks.length) > 0 ? 1 : 0);
 
   let grew = true;
   while (grew) {
@@ -341,18 +351,20 @@ function layoutScrollBlocks(blocks: readonly ScrollBlock[], budgetRows: number, 
     }
   }
 
-  const hasAbove = start > 0;
-  const hasBelow = end < blocks.length - 1;
+  const aboveCount = countCountable(0, start);
+  const belowCount = countCountable(end + 1, blocks.length);
+  const hasAbove = aboveCount > 0;
+  const hasBelow = belowCount > 0;
   const remainingForMarkers = budgetRows - used;
   const showAbove = hasAbove && remainingForMarkers >= (hasBelow ? 2 : 1);
   const showBelow = hasBelow && remainingForMarkers >= (showAbove ? 2 : 1);
 
   const out: string[] = [];
-  if (showAbove) out.push(paint.fg("dim", cut(`↑ ${start} more`, width)));
+  if (showAbove) out.push(paint.fg("dim", cut(`↑ ${aboveCount} more`, width)));
   for (let i = start; i <= end; i++) {
     out.push(...blocks[i]!.lines);
   }
-  if (showBelow) out.push(paint.fg("dim", cut(`↓ ${blocks.length - 1 - end} more`, width)));
+  if (showBelow) out.push(paint.fg("dim", cut(`↓ ${belowCount} more`, width)));
   return out.slice(0, budgetRows);
 }
 
@@ -592,7 +604,9 @@ export class BotsPanel implements Component {
           if (!bot.isCurrent) {
             this.inlineFeedback = {
               level: "info",
-              text: `Open bot "${bot.config.id}" with o first to abort its workers.`,
+              text: bot.active
+                ? `Bot "${bot.config.id}" is open in another session (PID ${bot.lockPid ?? "?"}); switch to that tab to abort its workers.`
+                : `Open bot "${bot.config.id}" with o first to abort its workers.`,
             };
             this.requestRender();
             return;
@@ -609,7 +623,9 @@ export class BotsPanel implements Component {
           if (!bot.isCurrent) {
             this.inlineFeedback = {
               level: "info",
-              text: `Open bot "${bot.config.id}" with o first to stop its workers.`,
+              text: bot.active
+                ? `Bot "${bot.config.id}" is open in another session (PID ${bot.lockPid ?? "?"}); switch to that tab to stop its workers.`
+                : `Open bot "${bot.config.id}" with o first to stop its workers.`,
             };
             this.requestRender();
             return;
@@ -1207,6 +1223,7 @@ export class BotsPanel implements Component {
       blocks.push({
         lines: [this.paint.fg("muted", cut("No bot-specific rules yet. Press + to add one.", width))],
         selected: false,
+        countable: false,
       });
     } else {
       bot.botRules.forEach((r, idx) => {
@@ -1219,10 +1236,15 @@ export class BotsPanel implements Component {
     }
 
     if (bot.config.inheritSharedRules && this.snapshot.sharedRules.rules.length > 0) {
-      // Emit the heading as its own non-selected block so layoutScrollBlocks never clips the first selected rule.
+      // Emit the heading as its own non-selected, non-countable block so layoutScrollBlocks never
+      // clips the first selected rule or reports non-selectable chrome in `↑ N more`.
       blocks.push({
-        lines: ["", this.paint.fg("dim", cut(`Inherited shared rules (${this.snapshot.sharedRules.rules.length}):`, width))],
+        lines: [
+          ...(compactDetail ? [] : [""]),
+          this.paint.fg("dim", cut(`Inherited shared rules (${this.snapshot.sharedRules.rules.length}):`, width)),
+        ],
         selected: false,
+        countable: false,
       });
       this.snapshot.sharedRules.rules.forEach((sr, idx) => {
         const absoluteIdx = bot.botRules.length + idx;

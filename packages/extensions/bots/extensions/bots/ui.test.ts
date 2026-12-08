@@ -959,7 +959,47 @@ test("AC-2.3/AC-2.4: /bots counts active/needs-input/idle workers consistently a
     assert.ok(lines.length <= maxRows);
     const plain = lines.join("\n");
     assert.match(plain, /bash \[\*rm -rf\*\]/, `selected inherited rule stays visible with feedback on ${termRows}x${cols}`);
+    assert.match(plain, /\(shared\)/, `FL-G8-4: inherited rule carries (shared) marker on ${termRows}x${cols}`);
     assert.match(plain, /esc back/, `pinned esc back stays visible on ${termRows}x${cols}`);
   }
+
+  // FL-G8-4: 18x60 detail -> Rules with 0 bot rules + 1 inherited rule must NOT display an unreachable `↑ N more` indicator!
+  const singleSharedSnap: BotsPanelSnapshot = {
+    ...makeRichSnapshot(),
+    sharedRules: {
+      schemaVersion: 1,
+      defaultEffect: "allow",
+      allowSelfRuleEdit: false,
+      rules: [{ id: "sr1", tool: "bash", match: "*rm -rf*", effect: "deny", note: "No rm -rf" }],
+    },
+  };
+  singleSharedSnap.bots[0]!.botRules = [];
+  const pRules18 = new BotsPanel(() => singleSharedSnap, async () => {}, () => {}, ansiPaint, () => {}, () => 14);
+  pRules18.handleInput("i");
+  pRules18.handleInput("\t");
+  pRules18.handleInput("\t");
+  const rules18Plain = pRules18.render(60).join("\n");
+  assert.doesNotMatch(rules18Plain, /↑ \d+ more/, "FL-G8-4: non-selectable placeholder/heading blocks must not create unreachable ↑ N more");
+  assert.match(rules18Plain, /\(shared\)/, "FL-G8-4: inherited rule shows (shared) tag on 18x60");
+
+  // FL-G8-2: pressing a/x on a live worker of an unowned ONLINE bot tells user to switch to that tab/PID (never tells them to press `o`!).
+  const otherOnlineSnap = makeRichSnapshot();
+  otherOnlineSnap.bots[1]!.isCurrent = false;
+  otherOnlineSnap.bots[1]!.active = true;
+  otherOnlineSnap.bots[1]!.lockPid = 44444;
+  otherOnlineSnap.bots[1]!.workers = [
+    mkWorker("w-other-1", "other-active", "working", "2026-12-08T12:00:00Z"),
+  ];
+  const pOther = new BotsPanel(() => otherOnlineSnap, async () => {}, () => {}, ansiPaint, () => {});
+  pOther.handleInput("j");
+  pOther.handleInput("w");
+  pOther.handleInput("a");
+  const abortMsg = pOther.render(100).join(" ");
+  assert.match(abortMsg, /PID 44444|another session/, "FL-G8-2: a on online unowned bot points to the other session/PID");
+  assert.doesNotMatch(abortMsg, /with o first/, "FL-G8-2: must not tell user to press o on a bot locked in another tab");
+  pOther.handleInput("x");
+  const stopMsg = pOther.render(100).join(" ");
+  assert.match(stopMsg, /PID 44444|another session/, "FL-G8-2: x on online unowned bot points to the other session/PID");
+  assert.doesNotMatch(stopMsg, /with o first/);
 });
 

@@ -1002,7 +1002,7 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
     assert.equal(pollCalls, pollsAtOffline, "read-only timer stops once owning bot goes offline");
     roConsole.dispose();
 
-    // Missing sessionFile on stopped worker shows honest state, omits resume hint, and restores draft on error.
+    // Missing sessionFile on stopped worker hides interactive editor, ignores submit, stays non-driving, and keeps honest copy.
     await supervisor!.stopWorker(wLive.workerId);
     unlinkSync(wLive.sessionFile);
     const missingConsole = new WorkerConsoleOverlay({
@@ -1024,10 +1024,13 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
     assert.match(missingFrame, /session file missing · cannot resume/i);
     assert.match(missingFrame, /Worker session file not found on disk\./);
     assert.doesNotMatch(missingFrame, /enter resume & send/);
-    // Draft is preserved if user tries to submit against a missing session file.
-    for (const ch of "keep my draft") missingConsole.handleInput(ch);
+    // Typing & pressing Enter on missing-file worker is ignored and does NOT flip into driving mode!
+    for (const ch of "try resume") missingConsole.handleInput(ch);
     missingConsole.handleInput("\r");
-    await waitUntil(() => stripTerminalSequences(missingConsole.render(100).join("\n")).includes("keep my draft"), 1500);
+    assert.equal(supervisor!.isUserDriving(wLive.workerId), false, "missing-file worker must never enter driving mode on ignored input");
+    const afterMissingInput = stripTerminalSequences(missingConsole.render(100).join("\n"));
+    assert.doesNotMatch(afterMissingInput, /try resume/, "missing-file worker hides editor and ignores typed input");
+    assert.doesNotMatch(afterMissingInput, /esc hand back/, "missing-file worker never flips footer to esc hand back");
     missingConsole.dispose();
 
     // 6. Teardown cleanup: supervisor.stopAll() auto-closes open WorkerConsoleOverlay AND aborts active dialog signal!
@@ -1868,6 +1871,216 @@ test("Continued-look regressions: nested toJsonObject/toJsonValue preservation, 
     await waitUntil(() => stripTerminalSequences(roWorking.render(80).join("\n")).includes("stopped"), 1500);
     roWorking.dispose();
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Fresh-look regressions (FL-G6-1..5, FL-G8-1, FL-G8-3): abort clears & restores queues, spawn ENOENT preserves error without 2s stall, dequeue activates driving, wrapped editor preserves borders, and send error restores draft", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-freshlook-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Main", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+  const kb = makeKeybindings();
+
+  // 1. FL-G6-3: startWorker with nonexistent piBin (ENOENT) must stay status="error" (never "stopped") and fail fast (<1000ms, no 2s SIGKILL stall).
+  let enoentSup: WorkerSupervisor | undefined;
+  const hEnoent = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      workerSpawnConfig: { piBin: join(root, "nonexistent-pi-binary") },
+      onWorkers: (s) => {
+        enoentSup = s;
+      },
+    },
+  });
+  try {
+    assert.ok(enoentSup);
+    const t0 = Date.now();
+    await assert.rejects(() => enoentSup!.startWorker({ label: "missing-bin", prompt: "hello" }));
+    const elapsed = Date.now() - t0;
+    const rec = enoentSup!.listRecords().find((w) => w.label === "missing-bin");
+    assert.equal(rec?.status, "error", "FL-G6-3: failed spawn must keep status='error', not be overwritten to 'stopped'");
+    assert.ok(elapsed < 1500, `FL-G6-3: failed spawn must not stall 2s in terminateWorker (took ${elapsed}ms)`);
+  } finally {
+    await hEnoent.dispose();
+  }
+
+  // 2. FL-G6-1 + FL-G6-5 + FL-G8-1: RPC stub matching real Pi semantics (abort does NOT clear queues) + Alt+Up dequeue driving + wrapped multi-line Editor borders + draft restore on send error!
+  const piLikeRpc = join(root, "pi-like-rpc.mjs");
+  writeFileSync(
+    piLikeRpc,
+    `#!/usr/bin/env node
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let streaming = false;
+let steering = [];
+let followUp = [];
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => {
+  buf += c;
+  let idx;
+  while ((idx = buf.indexOf("\\n")) !== -1) {
+    const line = buf.slice(0, idx).replace(/\\r$/, "");
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const cmd = JSON.parse(line);
+    if (cmd.type === "get_messages") {
+      send({ id: cmd.id, type: "response", command: "get_messages", success: true, data: { messages: [] } });
+    } else if (cmd.type === "clear_queue") {
+      const data = { steering: [...steering], followUp: [...followUp] };
+      steering = [];
+      followUp = [];
+      send({ type: "queue_update", steering: [], followUp: [] });
+      send({ id: cmd.id, type: "response", command: "clear_queue", success: true, data });
+    } else if (cmd.type === "prompt") {
+      if (cmd.message.includes("FAIL_SEND")) {
+        send({ id: cmd.id, type: "response", command: "prompt", success: false, error: "simulated send failure" });
+        continue;
+      }
+      if (streaming) {
+        if (cmd.streamingBehavior === "steer") steering.push(cmd.message);
+        else followUp.push(cmd.message);
+        send({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "queued" } });
+        send({ type: "queue_update", steering: [...steering], followUp: [...followUp] });
+      } else {
+        streaming = true;
+        send({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+        send({ type: "agent_start" });
+      }
+    } else if (cmd.type === "abort") {
+      // Real Pi RPC contract: abort does NOT clear steering/followUp queues!
+      streaming = false;
+      send({ id: cmd.id, type: "response", command: "abort", success: true });
+      send({ type: "agent_settled", aborted: true });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+    { mode: 0o755 },
+  );
+
+  let sup: WorkerSupervisor | undefined;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      workerSpawnConfig: { piBin: piLikeRpc },
+      onWorkers: (s) => {
+        sup = s;
+      },
+    },
+  });
+  try {
+    assert.ok(sup);
+    const w = await sup!.startWorker({ label: "queue-test", prompt: "RUN_LONG" });
+    await waitUntil(() => sup!.getRecord(w.workerId)?.status === "working", 3000);
+    // Bot queues a follow-up while console is closed.
+    await sup!.sendToWorker(w.workerId, "bot queued followup", "followUp", "bot");
+    await waitUntil(() => (sup!.getLiveSnapshot(w.workerId)?.queuedFollowUp.length ?? 0) === 1, 3000);
+
+    // Open console in passive watch mode -> press Alt+Up to dequeue -> FL-G6-5: MUST activate userDriving!
+    const c1 = new WorkerConsoleOverlay({
+      worker: sup!.getRecord(w.workerId)!,
+      mode: {
+        kind: "owned",
+        supervisor: sup!,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async () => undefined,
+      },
+      tui: makeFakeTui(20, 60),
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+    });
+    await c1.ready;
+    assert.equal(sup!.isUserDriving(w.workerId), false, "starts in watch mode");
+    c1.handleInput("\x1b[1;3A"); // Alt+Up dequeue
+    await waitUntil(() => sup!.isUserDriving(w.workerId), 3000);
+    assert.match(stripTerminalSequences(c1.render(60).join("\n")), /bot queued followup/);
+    c1.handleInput("\x1b");
+
+    // Re-queue a prompt and test FL-G6-1: Ctrl+X abort clears queue BEFORE abort and restores queued text to editor!
+    await sup!.sendToWorker(w.workerId, "important steer draft", "steer", "bot");
+    await waitUntil(() => (sup!.getLiveSnapshot(w.workerId)?.queuedSteering.length ?? 0) === 1, 3000);
+    const c2 = new WorkerConsoleOverlay({
+      worker: sup!.getRecord(w.workerId)!,
+      mode: {
+        kind: "owned",
+        supervisor: sup!,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async () => undefined,
+      },
+      tui: makeFakeTui(20, 60),
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+    });
+    await c2.ready;
+    c2.handleInput("\x18"); // Ctrl+X abort
+    await waitUntil(() => sup!.getRecord(w.workerId)?.status === "idle", 3000);
+    assert.equal(sup!.getLiveSnapshot(w.workerId)?.queuedSteering.length, 0, "FL-G6-1: queue cleared in child before abort");
+    assert.match(
+      stripTerminalSequences(c2.render(60).join("\n")),
+      /important steer draft/,
+      "FL-G6-1: queued prompt restored to editor on Ctrl+X abort",
+    );
+
+    // FL-G8-1: multi-line / wrapped draft in 20x60 editor MUST preserve BOTH top and bottom horizontal borders (`───`)!
+    // Clear existing text via submit failure draft test first: type a 5-line draft into editor.
+    for (const line of ["line-a", "line-b", "line-c", "line-d", "line-e"]) {
+      for (const ch of line) c2.handleInput(ch);
+      c2.handleInput("\x0a"); // Ctrl+J newline
+    }
+    const multiPlain = stripTerminalSequences(c2.render(60).join("\n"));
+    const editorBorderCount = multiPlain.split("\n").filter((l) => /^│ ─{20,} │$/.test(l)).length;
+    assert.equal(editorBorderCount, 2, `FL-G8-1: both top and bottom editor borders must stay intact on multi-line 20x60 draft (found ${editorBorderCount})`);
+
+    // Also verify send failure on a live worker restores draft text + displays inline error!
+    const c3 = new WorkerConsoleOverlay({
+      worker: sup!.getRecord(w.workerId)!,
+      mode: {
+        kind: "owned",
+        supervisor: sup!,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async () => undefined,
+      },
+      tui: makeFakeTui(20, 60),
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+    });
+    await c3.ready;
+    for (const ch of "FAIL_SEND keep my important prompt") c3.handleInput(ch);
+    c3.handleInput("\r");
+    await waitUntil(() => stripTerminalSequences(c3.render(60).join("\n")).includes("simulated send failure"), 3000);
+    const errPlain = stripTerminalSequences(c3.render(60).join("\n"));
+    assert.match(errPlain, /FAIL_SEND keep my important prompt/, "send failure restores user draft into editor");
+    c2.dispose();
+    c3.dispose();
+
+    // FL-G6-2: rapid stopWorker -> immediate resumeWorker must keep respawned worker live (stale close cannot evict it)!
+    const wSwap = await sup!.startWorker({ label: "respawn", prompt: "RUN_LONG" });
+    await waitUntil(() => sup!.getRecord(wSwap.workerId)?.status === "working", 3000);
+    await sup!.stopWorker(wSwap.workerId);
+    await sup!.resumeWorker(wSwap.workerId, "RUN_LONG_2");
+    await waitUntil(() => sup!.getRecord(wSwap.workerId)?.status === "working", 3000);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(sup!.isLive(wSwap.workerId), true, "FL-G6-2: respawned worker stays live");
+    assert.equal(sup!.getRecord(wSwap.workerId)?.status, "working", "FL-G6-2: stale close must not clobber respawned worker");
+  } finally {
+    await h.dispose();
     rmSync(root, { recursive: true, force: true });
   }
 });
