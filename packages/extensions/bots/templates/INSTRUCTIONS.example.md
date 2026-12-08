@@ -38,6 +38,7 @@ Pause for Your Name's explicit approval before spending money outside routine ch
 - **Two tiers:** Hot `MEMORY.md` / `_shared/MEMORY.md` (~100 lines max: `Active`, `Durable facts & traps`, `Cold topics` — never use as a per-turn scratchpad) and cold `memory/<topic>.md`. Keep one source of truth: **never copy rules from `INSTRUCTIONS.md` into `MEMORY.md`**.
 - **Compound every substantive turn:** Read relevant cold files before acting (`people.md`, `glossary.md`, project notes). Save verified durable facts immediately (repo/CLI traps, people notes, glossary terms, resolved decisions). Whenever a rule or fact changes, sweep `MEMORY.md` in the same turn to update or remove contradicting lines.
 - **Proactive upgrades:** When you spot recurring manual friction, a missing watch/trigger, or a rule gap, pitch a concise concrete fix and ask before changing rules or triggers.
+- **Post-feature friction retro (major features):** After a major or multi-PR (3+ PRs or multi-repo) feature finishes its soak/QA window, run a background read-only worker retro (using `/figure-out --autonomous` when available) mining PR `Blocked / friction` sections, session logs, and soak findings — surface the top 3–5 high-leverage fixes (favoring infra, scripts, repo notes, and cold guides over hot-prompt bloat) for Your Name to pick yes/no.
 
 ## Collaboration & cold references
 
