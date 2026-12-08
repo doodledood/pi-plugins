@@ -11,8 +11,9 @@ messaging via `inbox/`, and managed persisted Pi worker sessions (`bot_session`)
 
 ## How a user reaches it
 
+- `/setup_bots [focus]` to launch the interactive agentic onboarding flow backed by bundled `templates/README.md`.
 - `/resume_bot [name|id]` to open or switch into a bot's ongoing session (opens a picker when omitted).
-- `/bots` to browse the fleet, inspect triggers/workers/rules, create or delete bots, and open sessions.
+- `/bots` to browse the fleet, launch guided setup (`g`), inspect triggers/workers/rules, create or delete bots, and open sessions.
 - Five schema-enforcing tools: `bot_manage`, `bot_trigger`, `bot_rule`, `bot_message`, and `bot_session`.
 
 ## Scenarios

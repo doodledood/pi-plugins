@@ -4,21 +4,21 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { run as runMemoryPrune } from "../setup/bots/memory-prune.mjs";
+import { run as runMemoryPrune } from "../packages/extensions/bots/templates/memory-prune.mjs";
 import {
   buildMorningBriefPrompt,
   loadMorningBriefConfig,
   run as runMorningBrief,
   shouldFireMorningBrief,
-} from "../setup/bots/morning-brief.mjs";
-import serviceTierExtension from "../setup/bots/pi-service-tier.mjs";
+} from "../packages/extensions/bots/templates/morning-brief.mjs";
+import serviceTierExtension from "../packages/extensions/bots/templates/pi-service-tier.mjs";
 import {
   buildSnapshot,
   detectEvents,
   evaluateRequiredChecks,
   parsePrTarget,
   run as runPrWatch,
-} from "../setup/bots/pr-watch.mjs";
+} from "../packages/extensions/bots/templates/pr-watch.mjs";
 import {
   buildHeadlessPiArgs,
   buildTriageAttempts,
@@ -27,7 +27,7 @@ import {
   resolveBotsRoot,
   resolveReplyPolicyMode,
   runPiFlashJson,
-} from "../setup/bots/slack-core.mjs";
+} from "../packages/extensions/bots/templates/slack-core.mjs";
 import {
   buildTriagePrompt,
   formatDigestNotification,
@@ -35,17 +35,17 @@ import {
   isNoiseEvent,
   parseUsernotedIden,
   run as runInbox,
-} from "../setup/bots/slack-inbox.mjs";
-import { run as runSelfDm } from "../setup/bots/slack-self-dm.mjs";
+} from "../packages/extensions/bots/templates/slack-inbox.mjs";
+import { run as runSelfDm } from "../packages/extensions/bots/templates/slack-self-dm.mjs";
 import {
   activateTakeover,
   classifyOwnerCommand,
   listActiveTakeovers,
   parseOwnerWakePhrase,
   stopTakeover,
-} from "../setup/bots/slack-takeover.mjs";
+} from "../packages/extensions/bots/templates/slack-takeover.mjs";
 
-const SETUP_BOTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "setup", "bots");
+const BOT_TEMPLATES_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "extensions", "bots", "templates");
 
 const SYNTHETIC_BOTS = [
   { id: "chief-of-staff", name: "Chief of Staff", role: "General coordination" },
@@ -938,9 +938,9 @@ test("morning-brief: timezone/workdays/catch-up, once-per-day dedup, invalid con
   }
 });
 
-test("setup/bots/ templates inventory, cross-references, and clean-start Slack-enabled & Slack-free scaffold journeys", async () => {
+test("packages/extensions/bots/templates/ inventory, cross-references, and clean-start Slack-enabled & Slack-free scaffold journeys", async () => {
   // 1. Inventory & cross-references
-  const triggersPath = join(SETUP_BOTS_DIR, "triggers.example.json");
+  const triggersPath = join(BOT_TEMPLATES_DIR, "triggers.example.json");
   const entries = JSON.parse(readFileSync(triggersPath, "utf8"));
   assert.ok(Array.isArray(entries) && entries.length >= 5);
   const seen = new Set();
@@ -951,10 +951,10 @@ test("setup/bots/ templates inventory, cross-references, and clean-start Slack-e
     assert.equal(entry.kind, "script");
     assert.equal(typeof entry.scriptPath, "string");
     assert.equal(entry.scriptPath.startsWith("/"), false, "portable shared trigger template uses relative scriptPath");
-    assert.equal(existsSync(join(SETUP_BOTS_DIR, entry.scriptPath)), true, `missing ${entry.scriptPath}`);
+    assert.equal(existsSync(join(BOT_TEMPLATES_DIR, entry.scriptPath)), true, `missing ${entry.scriptPath}`);
   }
 
-  const exampleJsonFiles = readdirSync(SETUP_BOTS_DIR).filter((f) => f.endsWith(".example.json")).sort();
+  const exampleJsonFiles = readdirSync(BOT_TEMPLATES_DIR).filter((f) => f.endsWith(".example.json")).sort();
   assert.deepEqual(exampleJsonFiles, [
     "rules.example.json",
     "slack-inbox.config.example.json",
@@ -971,16 +971,16 @@ test("setup/bots/ templates inventory, cross-references, and clean-start Slack-e
     "memory/people.example.md",
   ];
   for (const rel of expectedMarkdownTemplates) {
-    assert.equal(existsSync(join(SETUP_BOTS_DIR, rel)), true, `missing template ${rel}`);
+    assert.equal(existsSync(join(BOT_TEMPLATES_DIR, rel)), true, `missing template ${rel}`);
   }
-  const memoryTemplate = readFileSync(join(SETUP_BOTS_DIR, "MEMORY.example.md"), "utf8");
+  const memoryTemplate = readFileSync(join(BOT_TEMPLATES_DIR, "MEMORY.example.md"), "utf8");
   for (const pointer of ["memory/fleet-ops.md", "memory/people.md", "memory/glossary.md"]) {
     assert.ok(memoryTemplate.includes(pointer), `MEMORY.example.md must point to ${pointer}`);
-    assert.equal(existsSync(join(SETUP_BOTS_DIR, pointer.replace(/\.md$/, ".example.md"))), true, `cold target missing for ${pointer}`);
+    assert.equal(existsSync(join(BOT_TEMPLATES_DIR, pointer.replace(/\.md$/, ".example.md"))), true, `cold target missing for ${pointer}`);
   }
 
   const instantiateMd = (srcRel, replacements, stripSlack = false) => {
-    let text = readFileSync(join(SETUP_BOTS_DIR, srcRel), "utf8");
+    let text = readFileSync(join(BOT_TEMPLATES_DIR, srcRel), "utf8");
     text = text.replace(/<!--[\s\S]*?-->\n*/g, "");
     text = text
       .split("\n")
@@ -1012,9 +1012,9 @@ test("setup/bots/ templates inventory, cross-references, and clean-start Slack-e
     mkdirSync(join(coordDir, "triggers"), { recursive: true });
 
     for (const f of ["memory-prune.mjs", "pr-watch.mjs", "slack-watch.mjs", "slack-core.mjs", "pi-service-tier.mjs", "slack-takeover.mjs", "slack-inbox.mjs", "slack-self-dm.mjs"]) {
-      cpSync(join(SETUP_BOTS_DIR, f), join(sharedDir, f));
+      cpSync(join(BOT_TEMPLATES_DIR, f), join(sharedDir, f));
     }
-    cpSync(join(SETUP_BOTS_DIR, "morning-brief.mjs"), join(coordDir, "triggers", "morning-brief.mjs"));
+    cpSync(join(BOT_TEMPLATES_DIR, "morning-brief.mjs"), join(coordDir, "triggers", "morning-brief.mjs"));
 
     const replacements = {
       "Your Name": "Sam",
@@ -1033,9 +1033,9 @@ test("setup/bots/ templates inventory, cross-references, and clean-start Slack-e
     writeFileSync(join(coordDir, "INSTRUCTIONS.md"), instantiateMd("chief-of-staff.INSTRUCTIONS.example.md", replacements));
     writeFileSync(join(coordDir, "bot.json"), JSON.stringify({ id: "chief-of-staff", name: "Chief of Staff", role: "Main entrypoint" }));
 
-    const rulesText = readFileSync(join(SETUP_BOTS_DIR, "rules.example.json"), "utf8").replaceAll("D_YOUR_SELF_DM_CHANNEL_ID", "D111");
+    const rulesText = readFileSync(join(BOT_TEMPLATES_DIR, "rules.example.json"), "utf8").replaceAll("D_YOUR_SELF_DM_CHANNEL_ID", "D111");
     writeFileSync(join(sharedDir, "rules.json"), rulesText);
-    const cfg = JSON.parse(readFileSync(join(SETUP_BOTS_DIR, "slack-inbox.config.example.json"), "utf8"));
+    const cfg = JSON.parse(readFileSync(join(BOT_TEMPLATES_DIR, "slack-inbox.config.example.json"), "utf8"));
     Object.assign(cfg, {
       ownerUserId: "U111",
       ownerName: "Sam",
@@ -1046,8 +1046,8 @@ test("setup/bots/ templates inventory, cross-references, and clean-start Slack-e
       morningBrief: { ...cfg.morningBrief, timeZone: "UTC" },
     });
     writeFileSync(join(sharedDir, "slack-inbox.config.json"), JSON.stringify(cfg, null, 2));
-    writeFileSync(join(sharedDir, "slack-muted.json"), readFileSync(join(SETUP_BOTS_DIR, "slack-muted.example.json"), "utf8"));
-    writeFileSync(join(sharedDir, "triggers.json"), readFileSync(join(SETUP_BOTS_DIR, "triggers.example.json"), "utf8"));
+    writeFileSync(join(sharedDir, "slack-muted.json"), readFileSync(join(BOT_TEMPLATES_DIR, "slack-muted.example.json"), "utf8"));
+    writeFileSync(join(sharedDir, "triggers.json"), readFileSync(join(BOT_TEMPLATES_DIR, "triggers.example.json"), "utf8"));
 
     for (const f of [
       join(sharedDir, "INSTRUCTIONS.md"),
@@ -1097,9 +1097,9 @@ test("setup/bots/ templates inventory, cross-references, and clean-start Slack-e
     mkdirSync(join(sharedDir, "memory"), { recursive: true });
     mkdirSync(join(coordDir, "triggers"), { recursive: true });
 
-    cpSync(join(SETUP_BOTS_DIR, "memory-prune.mjs"), join(sharedDir, "memory-prune.mjs"));
-    cpSync(join(SETUP_BOTS_DIR, "pr-watch.mjs"), join(sharedDir, "pr-watch.mjs"));
-    cpSync(join(SETUP_BOTS_DIR, "morning-brief.mjs"), join(coordDir, "triggers", "morning-brief.mjs"));
+    cpSync(join(BOT_TEMPLATES_DIR, "memory-prune.mjs"), join(sharedDir, "memory-prune.mjs"));
+    cpSync(join(BOT_TEMPLATES_DIR, "pr-watch.mjs"), join(sharedDir, "pr-watch.mjs"));
+    cpSync(join(BOT_TEMPLATES_DIR, "morning-brief.mjs"), join(coordDir, "triggers", "morning-brief.mjs"));
 
     const replacements = {
       "Your Name": "Sam",
@@ -1116,7 +1116,7 @@ test("setup/bots/ templates inventory, cross-references, and clean-start Slack-e
     writeFileSync(join(sharedDir, "memory", "glossary.md"), instantiateMd("memory/glossary.example.md", replacements, true));
     writeFileSync(join(coordDir, "INSTRUCTIONS.md"), instantiateMd("chief-of-staff.INSTRUCTIONS.example.md", replacements, true));
 
-    const sharedTriggers = JSON.parse(readFileSync(join(SETUP_BOTS_DIR, "triggers.example.json"), "utf8")).filter(
+    const sharedTriggers = JSON.parse(readFileSync(join(BOT_TEMPLATES_DIR, "triggers.example.json"), "utf8")).filter(
       (t) => t.id === "memory-prune" || t.id === "pr-watch",
     );
     writeFileSync(join(sharedDir, "triggers.json"), JSON.stringify(sharedTriggers, null, 2));

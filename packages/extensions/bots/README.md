@@ -54,8 +54,9 @@ Prime Agent (deliberately ref-less so `prime-agent package update` keeps trackin
 
 | Command | What it does |
 | --- | --- |
+| `/setup_bots [focus]` | Launches an interactive agentic onboarding flow backed by the bundled [`templates/README.md`](templates/README.md) guide: inspects your environment safely, interviews you to whatever depth you want, proposes tailored bots, crons, bundled zero-token triggers, and new custom watchers, and builds only what you approve (works for both first-time setup and expanding an existing fleet). |
 | `/resume_bot [name\|id]` | Switch the current Pi session into that bot's ongoing `session.jsonl` (and working directory). Opens an interactive picker when called with no argument or an ambiguous query. |
-| `/bots` | Interactive TUI panel to browse all bots, inspect online/offline state, active/idle worker sessions, effective triggers (bot + shared), and rules, create or edit bots, open a live in-tab worker console overlay (without turning off the bot), abort/stop owned workers, manage shared rules and triggers, and delete bots (with target-named confirmation). |
+| `/bots` | Interactive TUI panel to browse all bots, launch guided setup (`g`), inspect online/offline state, active/idle worker sessions, effective triggers (bot + shared), and rules, create or edit bots, open a live in-tab worker console overlay (without turning off the bot), abort/stop owned workers, manage shared rules and triggers, and delete bots (with target-named confirmation). |
 
 In an active bot session, Pi's status bar shows a quiet badge (`bot:<name>`, plus clear live worker session counts such as `2 active`, `2 active (1 input)`, or `1 idle`, and paused-trigger alerts `<N> paused` when non-zero — bounded within 42 cells so `simple-statusline` never clips counts). Non-bot Pi sessions are completely untouched: no bot system prompt, no rule checks, no status badge, and no MCP approval interception.
 
@@ -122,7 +123,7 @@ Rules live solely in `_shared/rules.json` and optional per-bot `<id>/rules.json`
 
 ## Optional integrations
 
-- **Portable fleet templates (`setup/bots/`):** For ready-to-fill hot/cold playbooks and memory skeletons, ask-first Slack safety rules, zero-token GitHub PR / Slack / morning-brief / memory-prune triggers, and an agent-guided setup runbook, see [`setup/bots/README.md`](../../../setup/bots/README.md) in the `pi-plugins` repository.
+- **Bundled fleet templates & guided onboarding (`templates/`):** Ships right inside this package with hot/cold playbooks and memory skeletons, ask-first Slack safety rules, zero-token GitHub PR / Slack / morning-brief / memory-prune triggers, and an interactive consultative onboarding runbook. Run `/setup_bots` (or press `g` in `/bots`, or read [`templates/README.md`](templates/README.md)) to adapt a fleet to your stack — as light or deep as you want.
 - **[pi-mcp-adapter](https://github.com/nicobailon/pi-mcp-adapter):** Enables zero-token `ctx.mcp.call(tool, args, server?)` inside `.mjs` triggers (through `pi-mcp-adapter:runtime-tool-call:v1`) and single-evaluation MCP rule brokering (`pi-mcp-adapter:tool-approval-request`). Without `pi-mcp-adapter`, everything else — bots, crons, shell triggers, rules on built-in tools, bot-to-bot messaging, and `bot_session` — works standalone.
 - **`manifest-dev`:** Editable `_shared/INSTRUCTIONS.md` recommends starting heavy coding/research `bot_session` runs with `/figure-out` or `/auto` *when `manifest-dev` is available*. This is an editable, non-exclusive default: bots remain free to use other session platforms or tools whenever instructed or appropriate.
 - **Coexistence with `slack-companion`:** `@doodledood/pi-bots` has zero coupling to `slack-companion`. If you install both packages and attach a custom Slack watcher trigger to a bot, avoid watching the same Slack thread in `slack-companion` at the same time so both do not reply to the same message.
