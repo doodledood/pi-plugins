@@ -31,18 +31,17 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
   {
     "id": "billing-api-42",
     "url": "https://github.com/example-org/billing-api/pull/42",
-    "on": ["approved", "ci_green", "ci_failed", "changes_requested", "conflict", "merged", "closed"],
-    "requiredChecks": ["CI / build-and-test"],
+    "on": ["ready_to_merge", "ci_failed", "changes_requested", "conflict", "merged", "closed"],
     "autoUnsubscribeOn": ["merged", "closed"],
-    "emitIfAlreadyApproved": false,
     "until": "merged",
     "expiresAt": "<ISO-8601 UTC>",
-    "note": "Notify owner once approved and required checks pass"
+    "note": "Notify owner once approved, mergeable, and required checks pass"
   }
   ```
-- `on`, `requiredChecks`, `autoUnsubscribeOn`, `emitIfAlreadyApproved`, `until`, `expiresAt`, and `note` are optional.
-- `requiredChecks` fires `ci_green` as soon as the named checks pass without waiting on slow optional checks.
-- Default `autoUnsubscribeOn` is `["merged", "closed"]`; add `"approved"` for one-shot approval watches.
+- `on`, `requiredChecks`, `autoUnsubscribeOn`, `emitIfAlreadyApproved`, `emitIfAlreadyReady`, `until`, `expiresAt`, and `note` are optional.
+- `pr-watch` automatically discovers each repo's required status checks from GitHub Rulesets (cached 6h per `<repo>:<base>`, with classic branch-protection fallback and optional manual `requiredChecks` override) — so slow optional checks never stall `ci_green` or `ready_to_merge`.
+- `ready_to_merge` fires only when `OPEN` + `APPROVED` + `MERGEABLE` (no conflicts/draft) + required checks green (including on cold start when `on` includes `"ready_to_merge"` or `emitIfAlreadyReady: true`).
+- Default `autoUnsubscribeOn` is `["merged", "closed"]`; add `"ready_to_merge"` or `"approved"` for one-shot watches.
 
 ## Muting Slack, per-thread takeovers & reading Slack history
 
@@ -69,6 +68,10 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
 - **Direct routing, no coordinator hop:** Route wakes directly to the owning bot via `ctx.sendToBot` (for shared `fleetLease: true` pollers) or per-bot watch files (`slack-watches.json`, `pr-watches.json`) instead of waking `chief-of-staff` just to forward them.
 - **Cheap stateless routing when needed:** When a fleet trigger needs semantic triage, call a fast stateless model (`triage.model` + optional `triage.serviceTier` and `triage.fallbackModels`, zero session history) inside the script rather than waking a full reasoning bot.
 - **Bounded lifecycle:** Every temporary watch or trigger carries a stop condition and `expiresAt`, and auto-unsubscribes once done.
+
+## Project channel & review handoff hygiene
+
+- **Separate engineering chatter from stakeholder handoffs:** Keep multi-PR review and merge coordination inside one engineering thread, and post one clean top-level plain-English handoff when ready for QA/PM (working preview/staging URL, exact test steps, single tracking link).
 
 ## Growing & retiring bots
 

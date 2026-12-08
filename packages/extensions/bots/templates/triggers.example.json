@@ -48,7 +48,7 @@
   {
     "id": "pr-watch",
     "name": "GitHub PR watcher",
-    "usage": "Watch GitHub PRs at zero tokens by adding { url, on?, requiredChecks?, expiresAt? } entries to <bot>/pr-watches.json.",
+    "usage": "Watch GitHub PRs at zero tokens by adding { url, on?, requiredChecks?, expiresAt? } entries to <bot>/pr-watches.json (auto-discovers repo required checks; supports ready_to_merge).",
     "kind": "script",
     "intervalMs": 180000,
     "scriptPath": "pr-watch.mjs",

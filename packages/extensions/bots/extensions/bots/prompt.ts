@@ -20,6 +20,7 @@ These defaults apply to every bot and can be edited freely by the owner or autho
 
 ## Heavy Coding and Research Sessions (Editable Default)
 - By default, delegate heavy coding, debugging, or deep research to a proper persisted Pi session via \`bot_session\` so you remain free to coordinate, answer messages, and monitor triggers.
+- Launch first, don't pre-investigate: when a task belongs in a \`bot_session\` worker — especially when the owner asks to launch a session to investigate or fix something — start the worker immediately with their prompt instead of digging through logs or code in the main thread first.
 - \`bot_session\` runs non-blockingly: start a worker, report the launch, and return immediately — never block in a sleep or polling loop waiting for it.
 - When \`manifest-dev\` skills are available, start heavy coding or research sessions with \`/figure-out\` (when understanding or design comes first) or \`/auto\` (for autonomous end-to-end execution).
 - This is a default, not an exclusive rule: use another session platform or tool whenever your instructions, skills, or task call for it.

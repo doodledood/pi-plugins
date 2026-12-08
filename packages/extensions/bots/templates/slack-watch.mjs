@@ -2,11 +2,25 @@
 // Reads <bot.dir>/slack-watches.json:
 //   [{ id, link?, channel_id?, thread_ts?, kind?: "thread"|"channel", until, expiresAt, note?, emitExisting?, notifyOnExpire? }]
 // Polls Slack via ctx.mcp.call at zero LLM tokens, auto-removes expired watches, and wakes the bot
-// only when new messages arrive or a watch expires.
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+// only when new non-bot messages arrive or a watch expires.
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const TS_RE = /\b(\d{10}\.\d{6})\b/g;
+const fresh = (rel) => {
+  const u = new URL(rel, import.meta.url);
+  const bust = new URL(import.meta.url).searchParams.get("t") || String(statSync(u).mtimeMs);
+  return import(`${u.href}?t=${bust}`);
+};
+const {
+  compareSlackTs,
+  isBotAuthoredText,
+  parseChannelMessages,
+  parseThreadMessages,
+  unwrapSlackMcpPayload,
+} = await fresh("./slack-core.mjs");
+
+const MESSAGE_TS_LINE_RE = /^Message TS:\s*(\d{10}\.\d{6})\b/gm;
+const ANY_TS_RE = /\b(\d{10}\.\d{6})\b/g;
 
 export function parseSlackTarget(watch) {
   let channelId = typeof watch.channel_id === "string" ? watch.channel_id.trim() : "";
@@ -38,21 +52,27 @@ export function parseSlackTarget(watch) {
   return { kind, channelId, threadTs };
 }
 
-function compareSlackTs(a, b) {
-  const [aSec = "0", aFrac = "0"] = String(a).split(".");
-  const [bSec = "0", bFrac = "0"] = String(b).split(".");
-  const secDiff = Number(aSec) - Number(bSec);
-  if (secDiff !== 0) return secDiff;
-  return Number(aFrac.padEnd(6, "0")) - Number(bFrac.padEnd(6, "0"));
-}
-
-function extractNewestTs(raw) {
+function extractFallbackNewestTs(text) {
   let newest = "";
-  for (const m of String(raw).matchAll(TS_RE)) {
-    const ts = m[1];
-    if (!newest || compareSlackTs(ts, newest) > 0) newest = ts;
+  for (const m of String(text).matchAll(MESSAGE_TS_LINE_RE)) {
+    if (!newest || compareSlackTs(m[1], newest) > 0) newest = m[1];
+  }
+  if (newest) return newest;
+  for (const m of String(text).matchAll(ANY_TS_RE)) {
+    if (!newest || compareSlackTs(m[1], newest) > 0) newest = m[1];
   }
   return newest;
+}
+
+export function extractWatchMessages(raw, kind) {
+  const text = unwrapSlackMcpPayload(raw);
+  const parsed = kind === "thread" ? parseThreadMessages(text) : parseChannelMessages(text);
+  let newest = "";
+  for (const m of parsed) {
+    if (m.ts && (!newest || compareSlackTs(m.ts, newest) > 0)) newest = m.ts;
+  }
+  if (!newest) newest = extractFallbackNewestTs(text);
+  return { text, parsed, newest };
 }
 
 function writeJsonAtomic(filePath, data) {
@@ -80,7 +100,7 @@ export async function run(ctx) {
     return;
   }
 
-  const nowMs = Date.now();
+  const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
   const active = [];
   const expired = [];
 
@@ -110,39 +130,57 @@ export async function run(ctx) {
     const target = parseSlackTarget(w);
     const prev = typeof prevCursors[id] === "string" ? prevCursors[id] : "";
 
+    // Always request "detailed" format so Slack MCP includes `Message TS:` for every message
+    // ("concise" strips timestamps, which silently broke cursor advancement).
     const args =
       target.kind === "thread"
         ? {
             channel_id: target.channelId,
             message_ts: target.threadTs,
             limit: 30,
-            response_format: "concise",
+            response_format: "detailed",
             ...(prev ? { oldest: prev } : {}),
           }
         : {
             channel_id: target.channelId,
             limit: 20,
-            response_format: "concise",
+            response_format: "detailed",
             ...(prev ? { oldest: prev } : {}),
           };
 
     const toolName = target.kind === "thread" ? "slack_read_thread" : "slack_read_channel";
     const raw = await ctx.mcp.call(toolName, args, "slack");
-    const newest = extractNewestTs(raw);
+    const { text, parsed, newest } = extractWatchMessages(raw, target.kind);
 
     if (!prev) {
       // Cold baseline: record latest existing ts without replaying history unless emitExisting is true.
       const baseline = newest || `${Math.floor(nowMs / 1000)}.000000`;
       nextCursors[id] = baseline;
-      if (w.emitExisting && raw.trim()) {
-        updates.push({ watch: w, id, target, newest: baseline, raw });
+      if (w.emitExisting && text.trim()) {
+        updates.push({ watch: w, id, target, newest: baseline, body: text.trim() });
       }
       continue;
     }
 
     if (newest && compareSlackTs(newest, prev) > 0) {
       nextCursors[id] = newest;
-      updates.push({ watch: w, id, target, newest, raw });
+      const newMsgs = parsed.filter((m) => m.ts && compareSlackTs(m.ts, prev) > 0);
+      const nonBotNew = newMsgs.filter((m) => !isBotAuthoredText(m.text));
+
+      // If we parsed structured messages and every new one is our own 🤖 reply, advance cursor quietly.
+      if (newMsgs.length > 0 && nonBotNew.length === 0) {
+        continue;
+      }
+
+      const body =
+        nonBotNew.length > 0
+          ? nonBotNew
+              .sort((a, b) => compareSlackTs(a.ts, b.ts))
+              .map((m) => `- **${m.senderName || m.senderId || "unknown"}** (${m.time || m.ts}) [ts=${m.ts}]: ${m.text}`)
+              .join("\n\n")
+          : text.trim();
+
+      updates.push({ watch: w, id, target, newest, body });
     } else {
       nextCursors[id] = prev;
     }
@@ -156,7 +194,7 @@ export async function run(ctx) {
   const sections = [];
 
   if (updates.length > 0) {
-    const blocks = updates.map(({ watch, id, target, newest, raw }) => {
+    const blocks = updates.map(({ watch, id, target, newest, body }) => {
       const header = [
         `### Watch "${id}" (${target.kind} ${target.channelId}${target.threadTs ? ` / ${target.threadTs}` : ""})`,
         watch.link ? `Link: ${watch.link}` : "",
@@ -166,7 +204,7 @@ export async function run(ctx) {
       ]
         .filter(Boolean)
         .join("\n");
-      return `${header}\n\n${raw.trim().slice(0, 3500)}`;
+      return `${header}\n\n${body.slice(0, 3500)}`;
     });
     sections.push(
       `New Slack activity on ${updates.length} watch(es):\n\n${blocks.join("\n\n---\n\n")}\n\nDecide whether to act, reply (using the 🤖 Slack voice rules), or stay quiet. If a watch's "Stop when" condition is met, remove its entry from ${watchesFile}.`,

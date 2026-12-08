@@ -181,7 +181,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
     );
   }
   checks.push(
-    "**Peer bots & background work:** Any unread notes from specialist bots, stalled `bot_session` workers waiting on input, or genuinely useful queued digest items.",
+    "**Peer bots & background work:** Any unread notes from specialist bots or stalled `bot_session` workers waiting on input.",
   );
   for (const extra of extraChecks) {
     checks.push(extra);

@@ -15,7 +15,6 @@
   "trackedThreadMaxAgeHours": 48,
   "settleWindowMs": 120000,
   "maxBurstWaitMs": 300000,
-  "digestIntervalMs": 10800000,
   "maxLogLines": 5000,
   "usernotedEnabled": true,
   "triage": {

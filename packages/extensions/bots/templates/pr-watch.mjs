@@ -1,6 +1,6 @@
 // Shared zero-token GitHub PR watcher for Pi bots.
 // Reads <bot.dir>/pr-watches.json:
-//   [{ id?, url?, repo?, number?, on?, requiredChecks?, autoUnsubscribeOn?, emitIfAlreadyApproved?, until?, expiresAt?, note?, notifyOnExpire? }]
+//   [{ id?, url?, repo?, number?, on?, requiredChecks?, autoUnsubscribeOn?, emitIfAlreadyApproved?, emitIfAlreadyReady?, until?, expiresAt?, note?, notifyOnExpire? }]
 // Polls GitHub via `gh pr view` at zero LLM tokens, supports subscribing/unsubscribing by editing
 // pr-watches.json, auto-removes expired or auto-unsubscribed watches atomically, and wakes the bot
 // only when tracked PR state transitions match.
@@ -13,6 +13,49 @@ const execFileAsync = promisify(execFile);
 
 const PR_URL_RE = /github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/i;
 const DEFAULT_AUTO_UNSUBSCRIBE_ON = ["merged", "closed"];
+const RULES_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+export async function defaultFetchRequiredChecks(repo, base, signal) {
+  try {
+    const { stdout } = await execFileAsync("gh", ["api", `repos/${repo}/rules/branches/${encodeURIComponent(base)}`], {
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+      signal,
+    });
+    const rules = JSON.parse(stdout || "[]");
+    if (Array.isArray(rules)) {
+      const contexts = [];
+      for (const r of rules) {
+        if (r?.type === "required_status_checks" && Array.isArray(r?.parameters?.required_status_checks)) {
+          for (const c of r.parameters.required_status_checks) {
+            if (typeof c?.context === "string" && c.context.trim()) contexts.push(c.context.trim());
+          }
+        }
+      }
+      if (contexts.length > 0) return [...new Set(contexts)];
+    }
+  } catch {
+    // Fall through to classic branch protection
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      "gh",
+      ["api", `repos/${repo}/branches/${encodeURIComponent(base)}/protection/required_status_checks`],
+      { timeout: 15_000, maxBuffer: 1024 * 1024, signal },
+    );
+    const prot = JSON.parse(stdout || "{}");
+    const contexts = [
+      ...(Array.isArray(prot?.contexts) ? prot.contexts : []),
+      ...(Array.isArray(prot?.checks) ? prot.checks.map((c) => c?.context) : []),
+    ].filter((x) => typeof x === "string" && x.trim());
+    if (contexts.length > 0) return [...new Set(contexts)];
+  } catch {
+    // No branch protection / insufficient permission — gracefully fall back to rollup
+  }
+
+  return [];
+}
 
 export function parsePrTarget(watch) {
   let repo = typeof watch.repo === "string" ? watch.repo.trim() : "";
@@ -102,11 +145,25 @@ export function buildSnapshot(pr, requiredChecks = []) {
     .join(",");
   const checks = summarizeChecks(pr.statusCheckRollup);
   const req = evaluateRequiredChecks(pr.statusCheckRollup, requiredChecks);
+  const state = pr.state || "";
+  const reviewDecision = pr.reviewDecision || "";
+  const mergeable = pr.mergeable || "";
+  const mergeStateStatus = pr.mergeStateStatus || "";
+  const checksReady = req.hasRequired
+    ? req.allGreen
+    : checks.pending === 0 && checks.fail === 0 && checks.pass > 0;
+  const readyToMerge =
+    state === "OPEN" &&
+    reviewDecision === "APPROVED" &&
+    mergeable === "MERGEABLE" &&
+    !["DIRTY", "CONFLICTING", "DRAFT"].includes(mergeStateStatus) &&
+    checksReady;
+
   return {
-    state: pr.state || "",
-    reviewDecision: pr.reviewDecision || "",
-    mergeable: pr.mergeable || "",
-    mergeStateStatus: pr.mergeStateStatus || "",
+    state,
+    reviewDecision,
+    mergeable,
+    mergeStateStatus,
     head: String(pr.headRefOid || "").slice(0, 9),
     base: pr.baseRefName || "",
     reviews: latestByAuthor,
@@ -114,6 +171,7 @@ export function buildSnapshot(pr, requiredChecks = []) {
     checksPass: checks.pass,
     checksPending: checks.pending,
     checksFail: checks.fail,
+    readyToMerge,
     ...(req.hasRequired
       ? {
           requiredChecksGreen: req.allGreen,
@@ -130,6 +188,7 @@ export function detectEvents(prev, curr) {
   if (!prev) {
     if (curr.state === "MERGED") events.add("merged");
     if (curr.state === "CLOSED") events.add("closed");
+    if (curr.readyToMerge) events.add("ready_to_merge");
     if (curr.reviewDecision === "APPROVED") events.add("approved");
     if (curr.reviewDecision === "CHANGES_REQUESTED") events.add("changes_requested");
     if (curr.mergeable === "CONFLICTING") events.add("conflict");
@@ -190,6 +249,10 @@ export function detectEvents(prev, curr) {
     events.add("base_or_head_change");
   }
 
+  if (curr.readyToMerge && (!prev.readyToMerge || prev.head !== curr.head)) {
+    events.add("ready_to_merge");
+  }
+
   return [...events];
 }
 
@@ -242,7 +305,9 @@ async function defaultFetchPr(repo, number, signal) {
 
 export async function run(ctx, deps = {}) {
   const fetchPr = deps.fetchPr || defaultFetchPr;
-  const nowMs = typeof deps.nowMs === "number" ? deps.nowMs : Date.now();
+  const fetchRequiredChecks =
+    deps.fetchRequiredChecks || (deps.fetchPr ? async () => [] : defaultFetchRequiredChecks);
+  const nowMs = typeof deps.nowMs === "number" ? deps.nowMs : typeof ctx.now === "function" ? ctx.now() : Date.now();
   const watchesFile = join(ctx.bot.dir, "pr-watches.json");
 
   if (!existsSync(watchesFile)) return;
@@ -256,7 +321,11 @@ export async function run(ctx, deps = {}) {
 
   if (watches.length === 0) {
     if (ctx.state?.snapshots && Object.keys(ctx.state.snapshots).length > 0) {
-      await ctx.saveState({ snapshots: {}, checkedAt: new Date(nowMs).toISOString() });
+      await ctx.saveState({
+        snapshots: {},
+        rulesCache: ctx.state?.rulesCache || {},
+        checkedAt: new Date(nowMs).toISOString(),
+      });
     }
     return;
   }
@@ -281,12 +350,27 @@ export async function run(ctx, deps = {}) {
     ctx.state && typeof ctx.state.snapshots === "object" && ctx.state.snapshots !== null
       ? ctx.state.snapshots
       : {};
+  const rulesCache =
+    ctx.state && typeof ctx.state.rulesCache === "object" && ctx.state.rulesCache !== null
+      ? { ...ctx.state.rulesCache }
+      : {};
   const nextSnapshots = {};
   const updates = [];
 
   for (const { watch, target } of active) {
     const pr = await fetchPr(target.repo, target.number, ctx.signal);
-    const curr = buildSnapshot(pr, watch.requiredChecks);
+    let requiredChecks = Array.isArray(watch.requiredChecks) ? watch.requiredChecks : null;
+    if (requiredChecks === null && pr.baseRefName) {
+      const cacheKey = `${target.repo}:${pr.baseRefName}`;
+      const cached = rulesCache[cacheKey];
+      if (cached && Array.isArray(cached.checks) && nowMs - Number(cached.fetchedAtMs || 0) < RULES_CACHE_TTL_MS) {
+        requiredChecks = cached.checks;
+      } else {
+        requiredChecks = await fetchRequiredChecks(target.repo, pr.baseRefName, ctx.signal);
+        rulesCache[cacheKey] = { checks: requiredChecks, fetchedAtMs: nowMs };
+      }
+    }
+    const curr = buildSnapshot(pr, requiredChecks || []);
     const prev = prevSnapshots[target.id] && typeof prevSnapshots[target.id] === "object"
       ? prevSnapshots[target.id]
       : null;
@@ -301,12 +385,16 @@ export async function run(ctx, deps = {}) {
     let matchedEvents = [];
 
     if (!prev) {
-      // Cold start: wake immediately if already terminal (merged/closed), or if opted into emitIfAlreadyApproved.
+      // Cold start: wake immediately if already terminal (merged/closed), explicitly opted into
+      // emitIfAlreadyApproved/emitIfAlreadyReady, or watching `ready_to_merge` on an already-ready PR.
+      const wantReadyOnCold =
+        watch.emitIfAlreadyReady === true || Boolean(onFilter && onFilter.has("ready_to_merge"));
       const coldTriggerEvents = events.filter(
         (e) =>
           e === "merged" ||
           e === "closed" ||
-          (watch.emitIfAlreadyApproved === true && e === "approved"),
+          (watch.emitIfAlreadyApproved === true && e === "approved") ||
+          (wantReadyOnCold && e === "ready_to_merge"),
       );
       if (coldTriggerEvents.length > 0) {
         shouldNotify = true;
@@ -327,7 +415,9 @@ export async function run(ctx, deps = {}) {
       (prev !== null ||
         curr.state === "MERGED" ||
         curr.state === "CLOSED" ||
-        (watch.emitIfAlreadyApproved === true && events.includes("approved")));
+        (watch.emitIfAlreadyApproved === true && events.includes("approved")) ||
+        ((watch.emitIfAlreadyReady === true || Boolean(onFilter && onFilter.has("ready_to_merge"))) &&
+          events.includes("ready_to_merge")));
 
     if (shouldAutoUnsub) {
       idsToRemove.add(target.id);
@@ -351,6 +441,7 @@ export async function run(ctx, deps = {}) {
 
   await ctx.saveState({
     snapshots: nextSnapshots,
+    rulesCache,
     checkedAt: new Date(nowMs).toISOString(),
   });
 
