@@ -568,6 +568,41 @@ Text:
       "D202 must log early owner_replied_confirmed_in_context drop",
     );
 
+    // 5. Tracked-thread read error is recorded in slack-inbox.jsonl (not silently swallowed) while preserving cursor
+    const stateFile = join(dir, "_shared", "state", "slack-inbox-state.json");
+    const st = JSON.parse(readFileSync(stateFile, "utf8"));
+    st.tickCount = 1; // next tick -> 2 (polls trackedThreads)
+    st.trackedThreads = {
+      "C303:1796670000.000001": {
+        channelId: "C303",
+        channelName: "#project-ops",
+        rawChannelName: "#project-ops",
+        threadTs: "1796670000.000001",
+        lastTs: "1796670000.000001",
+        updatedAtMs: t0,
+      },
+    };
+    writeFileSync(stateFile, JSON.stringify(st));
+    dmSearchResp = "# Search Results for:\n## Messages (0 results)";
+    await runInbox({
+      ...makeCtx(t0 + 120_000),
+      mcp: {
+        call: async (tool) => {
+          if (tool === "slack_read_thread") throw new Error("ratelimited");
+          return "# Search Results for:\n## Messages (0 results)";
+        },
+      },
+    });
+    const postErrLogs = readFileSync(join(dir, "_shared", "state", "slack-inbox.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.ok(
+      postErrLogs.some((r) => r.kind === "tracked_thread_error" && r.convKey === "C303:1796670000.000001" && r.error.includes("ratelimited")),
+      "tracked-thread read errors must be recorded in slack-inbox.jsonl",
+    );
+    const stAfterErr = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.equal(stAfterErr.trackedThreads["C303:1796670000.000001"].lastTs, "1796670000.000001");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
