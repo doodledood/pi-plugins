@@ -41,22 +41,18 @@ export class OverlayUiCoordinator {
     };
   }
 
-  hasActiveOverlays(): boolean {
-    return this.overlays.size > 0;
-  }
-
   getHideDepth(): number {
     return this.hideDepth;
   }
 
   runDialog<T>(fn: () => Promise<T>): Promise<T> {
-    const run = async (): Promise<T> => {
-      this.hideDepth++;
-      if (this.hideDepth === 1) {
-        for (const overlay of this.overlays) {
-          overlay.setHidden(true);
-        }
+    this.hideDepth++;
+    if (this.hideDepth === 1) {
+      for (const overlay of this.overlays) {
+        overlay.setHidden(true);
       }
+    }
+    const run = async (): Promise<T> => {
       try {
         return await fn();
       } finally {
@@ -896,6 +892,30 @@ export class BotsPanel implements Component {
       }
 
       const sep = this.paint.fg("dim", " · ");
+      const wrapStateParts = (parts: ReadonlyArray<{ raw: string; styled: string }>, maxWidth: number): string[] => {
+        const lines: string[] = [];
+        let curRaw = "";
+        let curStyled = "";
+        for (const part of parts) {
+          if (!curRaw) {
+            curRaw = part.raw;
+            curStyled = part.styled;
+            continue;
+          }
+          const candRaw = `${curRaw} · ${part.raw}`;
+          if (visibleWidth(candRaw) <= maxWidth) {
+            curRaw = candRaw;
+            curStyled = `${curStyled}${sep}${part.styled}`;
+          } else {
+            lines.push(`  ${curStyled}`);
+            curRaw = part.raw;
+            curStyled = part.styled;
+          }
+        }
+        if (curStyled) lines.push(`  ${curStyled}`);
+        return lines;
+      };
+
       const stateRaw = stateParts.map((s) => s.raw).join(" · ");
       const stateStyled = stateParts.map((s) => s.styled).join(sep);
 
@@ -907,7 +927,7 @@ export class BotsPanel implements Component {
         itemLines.push(`${cursor} ${namePart} ${idPart}  ${stateStyled}`);
       } else if (visibleWidth(nameIdRaw) <= width) {
         itemLines.push(`${cursor} ${namePart} ${idPart}`);
-        itemLines.push(`  ${stateStyled}`);
+        itemLines.push(...wrapStateParts(stateParts, Math.max(10, width - 2)));
       } else {
         itemLines.push(`${cursor} ${selected ? this.paint.bold(this.paint.fg("text", cut(bot.config.name, width - 2))) : this.paint.fg("text", cut(bot.config.name, width - 2))}`);
         const idStateRaw = `  ${bot.config.id}  ${stateRaw}`;
@@ -915,7 +935,7 @@ export class BotsPanel implements Component {
           itemLines.push(`  ${this.paint.fg("dim", bot.config.id)}  ${stateStyled}`);
         } else {
           itemLines.push(`  ${this.paint.fg("dim", cut(bot.config.id, width - 2))}`);
-          itemLines.push(`  ${stateStyled}`);
+          itemLines.push(...wrapStateParts(stateParts, Math.max(10, width - 2)));
         }
       }
       itemLines.push(`  ${this.paint.fg("muted", cut(bot.config.role, width - 2))}`);
@@ -980,7 +1000,8 @@ export class BotsPanel implements Component {
           ? `Workers (${wc.idle} idle / ${wc.total})`
           : `Workers (${wc.total})`;
 
-    const header = [
+    const resumeHint = bot.isCurrent ? [] : ["o resume"];
+    const baseHeader = [
       ...titleLines,
       visibleWidth(statusPrefixRaw) + 12 <= width
         ? `${statusPrefixStyled}${this.paint.fg("muted", cut(bot.config.role, roleRoom))}`
@@ -990,8 +1011,8 @@ export class BotsPanel implements Component {
       ...metaLines,
       this.paint.fg("borderMuted", "─".repeat(width)),
       `${tabLabel("triggers", `Triggers (${bot.effectiveTriggers.length})`)}   ${tabLabel("workers", workersTabText)}   ${tabLabel("rules", `Rules (${bot.botRules.length})`)}`,
-      "",
     ];
+    const header = [...baseHeader, ""];
 
     if (this.detailSection === "triggers") {
       const inheritLine = this.paint.fg(
@@ -1003,7 +1024,7 @@ export class BotsPanel implements Component {
         return {
           header: triggersHeader,
           staticBody: [this.paint.fg("muted", cut("No triggers configured. Add via bot_trigger.", width))],
-          footer: wrapKeyHints(["tab switch", "i inherit", "s shared", "o resume", "e edit", "d delete", "esc back"], width).map((l) =>
+          footer: wrapKeyHints(["tab switch", "i inherit", "s shared", ...resumeHint, "e edit", "d delete", "esc back"], width).map((l) =>
             this.paint.fg("dim", l),
           ),
         };
@@ -1061,7 +1082,7 @@ export class BotsPanel implements Component {
         header: triggersHeader,
         blocks,
         footer: wrapKeyHints(
-          ["tab switch", ...toggleHint, "r run now", "i inherit", "s shared", "o resume", "e edit", "d delete", "esc back"],
+          ["tab switch", ...toggleHint, "r run now", "i inherit", "s shared", ...resumeHint, "e edit", "d delete", "esc back"],
           width,
         ).map((l) => this.paint.fg("dim", l)),
       };
@@ -1071,8 +1092,10 @@ export class BotsPanel implements Component {
       if (bot.workers.length === 0) {
         return {
           header,
-          staticBody: [this.paint.fg("muted", cut("No worker sessions yet. Bots spawn them with bot_session.", width))],
-          footer: wrapKeyHints(["tab switch", "o resume", "e edit", "d delete", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+          staticBody: wrapPlain("No worker sessions yet. Bots spawn them with bot_session.", width).map((l) =>
+            this.paint.fg("muted", l),
+          ),
+          footer: wrapKeyHints(["tab switch", ...resumeHint, "e edit", "d delete", "esc back"], width).map((l) => this.paint.fg("dim", l)),
         };
       }
       const ordered = sortWorkersActiveFirst(bot.workers);
@@ -1086,7 +1109,12 @@ export class BotsPanel implements Component {
         ...(wc.error > 0 ? [`${wc.error} error`] : []),
         ...(wc.stopped > 0 ? [`${wc.stopped} stopped`] : []),
       ];
-      const workersHeader = [...header, this.paint.fg("muted", cut(summaryParts.join(" · "), width))];
+      // Group summary with the Workers tab header, separated from the list by one blank line.
+      const workersHeader = [
+        ...baseHeader,
+        ...wrapKeyHints(summaryParts, width).map((l) => this.paint.fg("muted", l)),
+        "",
+      ];
 
       const blocks: ScrollBlock[] = ordered.map((w, idx) => {
         const selected = idx === this.detailItemIdx;
@@ -1099,16 +1127,19 @@ export class BotsPanel implements Component {
               : w.status === "working"
                 ? "accent"
                 : w.status === "idle"
-                  ? "success"
-                  : "muted";
+                  ? "muted"
+                  : "dim";
         const statusText = formatWorkerStatusHuman(w.status);
         const rightWidth = visibleWidth(statusText) + 1;
         const leftBudget = Math.max(10, width - rightWidth - 2);
         const idSuffix = ` (${w.workerId})`;
         const labelBudget = Math.max(8, leftBudget - visibleWidth(idSuffix));
+        const labelColor: PaintColor = selected ? "text" : w.status === "stopped" ? "muted" : "text";
+        const formatLabel = (raw: string) =>
+          selected ? this.paint.bold(this.paint.fg(labelColor, raw)) : this.paint.fg(labelColor, raw);
         const labelStyled = w.label
-          ? `${this.paint.fg("text", cut(w.label, labelBudget))}${this.paint.fg("dim", idSuffix)}`
-          : this.paint.fg("text", cut(w.workerId, leftBudget));
+          ? `${formatLabel(cut(w.label, labelBudget))}${this.paint.fg("dim", idSuffix)}`
+          : formatLabel(cut(w.workerId, leftBudget));
         const rowLines = [`${cursor} ${padRight(labelStyled, leftBudget)} ${this.paint.fg(color, statusText)}`];
         if (w.pendingDialog) {
           rowLines.push(`  ${this.paint.fg("warning", cut(`waiting: ${w.pendingDialog.title ?? w.pendingDialog.method}`, width - 2))}`);
@@ -1136,7 +1167,7 @@ export class BotsPanel implements Component {
             bot.isCurrent ? "enter open" : "enter view",
             ...(canAbort ? ["a abort"] : []),
             ...(canStop ? ["x stop"] : []),
-            "o resume",
+            ...resumeHint,
             "e edit",
             "d delete",
             "esc back",
@@ -1192,7 +1223,7 @@ export class BotsPanel implements Component {
       "a self-edit",
       "+ add",
       ...(canRemoveSelected ? ["x remove"] : []),
-      "o resume",
+      ...resumeHint,
       "e edit",
       "d delete",
       "esc back",
@@ -1330,13 +1361,13 @@ export class BotsPanel implements Component {
         ? [`${this.paint.bold(this.paint.fg("text", bot.config.name))} ${this.paint.fg("dim", `(${bot.config.id})`)}`]
         : [
             this.paint.bold(this.paint.fg("text", cut(bot.config.name, width))),
-            this.paint.fg("text", cut(`id: ${bot.config.id}`, width)),
+            this.paint.fg("dim", cut(`id: ${bot.config.id}`, width)),
           ];
 
     if (bot.active && !bot.isCurrent) {
       return {
         header: [
-          this.paint.bold(this.paint.fg("error", cut("Cannot delete active bot", width))),
+          this.paint.bold(this.paint.fg("error", cut("Cannot delete online bot", width))),
           this.paint.fg("borderMuted", "─".repeat(width)),
         ],
         staticBody: [

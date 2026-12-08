@@ -1,9 +1,9 @@
 // Live in-tab worker console overlay for @doodledood/pi-bots.
 // Attaches directly to WorkerSupervisor's single RPC process for owned workers (or read-only
-// JSONL tailing for unowned workers) so the parent bot stays active, triggers/inbox keep running,
-// sibling workers keep executing, and <worker>.jsonl always has a single writer.
+// incremental JSONL tailing for unowned workers) so the parent bot stays active, triggers/inbox
+// keep running, sibling workers keep executing, and <worker>.jsonl always has a single writer.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, JsonObject, JsonValue, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, JsonObject, ToolResultMessage } from "@earendil-works/pi-ai";
 import {
   AssistantMessageComponent,
   getMarkdownTheme,
@@ -11,6 +11,7 @@ import {
   ToolExecutionComponent,
   UserMessageComponent,
   type Theme,
+  type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import {
   CURSOR_MARKER,
@@ -29,9 +30,14 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { existsSync, statSync } from "node:fs";
-import { stripControlChars, type PendingWorkerDialog, type WorkerRecord } from "./types.ts";
+import { existsSync } from "node:fs";
+import { isPlainObject, stripControlChars, type PendingWorkerDialog, type WorkerRecord } from "./types.ts";
 import { cut, wrapKeyHints, wrapPlain } from "./ui.ts";
+import {
+  readSessionMessagesIncremental,
+  toJsonObject,
+  type IncrementalJsonlCursor,
+} from "./worker-protocol.ts";
 import { readSessionMessages, type WorkerStreamEvent, type WorkerSupervisor } from "./workers.ts";
 
 export const WORKER_CONSOLE_OVERLAY_OPTIONS: OverlayOptions = {
@@ -55,7 +61,15 @@ const BREATHING_FRAMES = ["●", "◉", "○", "◉"] as const;
 const OMISSION_MARKER = "… older worker transcript omitted; full session preserved on disk …";
 const FIELD_OMISSION_MARKER = "… content truncated for display …";
 
-export type WorkerDialogAnswer = { value?: string; confirmed?: boolean; cancelled?: boolean };
+export type WorkerDialogAnswer =
+  | { value: string; confirmed?: never; cancelled?: never }
+  | { confirmed: boolean; value?: never; cancelled?: never }
+  | { cancelled: true; value?: never; confirmed?: never };
+
+export interface ReadOnlyPollResult {
+  record?: WorkerRecord;
+  ownerBotActive: boolean;
+}
 
 export type WorkerConsoleMode =
   | {
@@ -63,14 +77,14 @@ export type WorkerConsoleMode =
       supervisor: WorkerSupervisor;
       botName: string;
       isBotRunning: () => boolean;
-      onAnswerDialog: (dialog: PendingWorkerDialog) => Promise<WorkerDialogAnswer | undefined>;
+      onAnswerDialog: (dialog: PendingWorkerDialog, signal: AbortSignal) => Promise<WorkerDialogAnswer | undefined>;
     }
   | {
       kind: "readonly";
       ownerBotId: string;
       ownerBotName: string;
       ownerBotActive: boolean;
-      onPollRecord?: () => WorkerRecord | undefined;
+      onPollRecord?: () => ReadOnlyPollResult;
     };
 
 export interface WorkerConsoleOptions {
@@ -88,6 +102,7 @@ interface TranscriptItem {
   component: Component;
   spacing: boolean;
   estimatedBytes: number;
+  toolCallId?: string;
 }
 
 let themeInitialized = false;
@@ -127,14 +142,15 @@ function boundedText(text: string, maxBytes: number): string {
 }
 
 function boundedToolArgs(args: unknown): JsonObject {
-  if (typeof args !== "object" || args === null || Array.isArray(args)) {
+  if (!isPlainObject(args)) {
     return args === undefined ? {} : { value: String(args).slice(0, 512) };
   }
-  const serialized = JSON.stringify(args);
+  const clean = toJsonObject(args);
+  const serialized = JSON.stringify(clean);
   if (Buffer.byteLength(serialized) <= MAX_TOOL_FIELD_BYTES) {
-    return args as JsonObject;
+    return clean;
   }
-  return { preview: boundedText(serialized, Math.floor(MAX_TOOL_FIELD_BYTES / 2)) as JsonValue };
+  return { preview: boundedText(serialized, Math.floor(MAX_TOOL_FIELD_BYTES / 2)) };
 }
 
 function projectAssistantMessage(msg: AssistantMessage): AssistantMessage {
@@ -160,20 +176,19 @@ function projectToolResult(
   isError: boolean;
   durationMs?: number;
 } {
-  const rec = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  const rec = isPlainObject(raw) ? raw : {};
   const rawContent = Array.isArray(rec.content) ? rec.content : [];
   const content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> = [];
   let usedBytes = 0;
   for (const item of rawContent) {
-    if (typeof item !== "object" || item === null) continue;
-    const block = item as Record<string, unknown>;
-    if (typeof block.text === "string") {
+    if (!isPlainObject(item)) continue;
+    if (typeof item.text === "string") {
       const remaining = Math.max(0, MAX_TOOL_RESULT_BYTES - usedBytes);
       if (remaining <= 0) break;
-      const text = boundedText(block.text, remaining);
+      const text = boundedText(item.text, remaining);
       usedBytes += Buffer.byteLength(text);
       content.push({ type: "text", text });
-    } else if (block.type === "image") {
+    } else if (item.type === "image") {
       content.push({ type: "text", text: "[image output omitted]" });
     }
   }
@@ -204,22 +219,17 @@ function formatElapsed(ms: number): string {
   return `${mins}m ${rem}s`;
 }
 
-function fileStatStamp(filePath: string): string {
-  try {
-    const st = statSync(filePath);
-    return `${st.mtimeMs}:${st.size}:${st.ino}`;
-  } catch {
-    return "missing";
-  }
-}
-
 function padAnsi(text: string, width: number): string {
   const single = text.replace(/[\r\n]+/g, " ");
   const clipped = visibleWidth(single) > width ? truncateToWidth(single, width, "…") : single;
   return clipped + " ".repeat(Math.max(0, width - visibleWidth(clipped)));
 }
 
+const COLLAPSIBLE_TOOL_RENDERER: ToolRenderers = {};
+
 export class WorkerConsoleOverlay implements Component, Focusable {
+  readonly ready: Promise<void>;
+
   private readonly tui: TUI;
   private readonly theme: Theme;
   private readonly keybindings: KeybindingsManager;
@@ -230,16 +240,19 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   private readonly editor: Editor | undefined;
 
   private record: WorkerRecord;
+  private ownerBotActive: boolean;
+  private sessionFileMissing = false;
   private readonly transcript: TranscriptItem[] = [];
   private transcriptBytes = 0;
   private omittedItems = 0;
-  private readonly allToolComponents = new Map<string, ToolExecutionComponent>();
+  private readonly toolComponentsById = new Map<string, ToolExecutionComponent>();
   private readonly pendingTools = new Map<string, ToolExecutionComponent>();
+  private readonly toolByteParts = new WeakMap<Component, { args: number; result: number }>();
   private streamingAssistant: AssistantMessageComponent | undefined;
   private toolsExpanded = false;
   private queuedSteering: string[] = [];
   private queuedFollowUp: string[] = [];
-  private inlineNotice: { level: "info" | "warning" | "error"; text: string } | undefined;
+  private inlineNotice: { level: "info" | "warning" | "error"; text: string; kind?: "dialog-dismissed" | "transient" } | undefined;
 
   private _focused = true;
   private hydrating = true;
@@ -248,6 +261,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   private disposed = false;
   private closed = false;
   private answeringDialog = false;
+  private activeDialogAbort: AbortController | undefined;
   private submitting = false;
   private scrollFromBottom = 0;
   private lastTranscriptViewport = 8;
@@ -257,7 +271,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   private activityStartedAt: number | undefined;
   private activityTimer: ReturnType<typeof setInterval> | undefined;
   private readOnlyTimer: ReturnType<typeof setInterval> | undefined;
-  private lastReadOnlyStamp = "";
+  private readOnlyCursor: IncrementalJsonlCursor | undefined;
   private unsubscribeStream: (() => void) | undefined;
 
   constructor(options: WorkerConsoleOptions) {
@@ -270,6 +284,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     this.now = options.now ?? Date.now;
     this.readOnlyPollMs = options.readOnlyPollMs ?? DEFAULT_READONLY_POLL_MS;
     this.record = { ...options.worker };
+    this.ownerBotActive = options.mode.kind === "readonly" ? options.mode.ownerBotActive : true;
 
     if (this.mode.kind === "owned") {
       const editorTheme: EditorTheme = {
@@ -289,7 +304,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       };
     }
 
-    this.start();
+    this.ready = this.start();
   }
 
   get focused(): boolean {
@@ -305,7 +320,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     if (!this.disposed) this.tui.requestRender();
   }
 
-  private start(): void {
+  private start(): Promise<void> {
     if (this.record.status === "working") {
       const parsed = Date.parse(this.record.lastActivityAt);
       this.activityStartedAt = Number.isFinite(parsed) ? parsed : this.now();
@@ -327,30 +342,44 @@ export class WorkerConsoleOverlay implements Component, Focusable {
         }
         this.applyStreamEvent(event);
       });
-      void this.hydrateOwned();
-      return;
+      return this.hydrateOwned();
     }
 
-    // Read-only mode (worker owned by another bot or opened from a non-bot tab).
-    this.hydrateReadOnly();
-    if (this.mode.ownerBotActive) {
+    this.pollReadOnlyMessages();
+    if (this.ownerBotActive) {
       this.readOnlyTimer = setInterval(() => {
         if (this.disposed || this.mode.kind !== "readonly") return;
-        const polled = this.mode.onPollRecord?.();
         let changed = false;
-        if (polled && (polled.status !== this.record.status || polled.updatedAt !== this.record.updatedAt || polled.pendingDialog?.requestId !== this.record.pendingDialog?.requestId)) {
-          this.record = { ...polled };
+        const polled = this.mode.onPollRecord?.();
+        if (polled) {
+          if (polled.ownerBotActive !== this.ownerBotActive) {
+            this.ownerBotActive = polled.ownerBotActive;
+            changed = true;
+          }
+          if (
+            polled.record &&
+            (polled.record.status !== this.record.status ||
+              polled.record.updatedAt !== this.record.updatedAt ||
+              polled.record.pendingDialog?.requestId !== this.record.pendingDialog?.requestId)
+          ) {
+            this.record = { ...polled.record };
+            this.syncActivityTimer();
+            changed = true;
+          }
+        }
+        if (this.pollReadOnlyMessages()) {
           changed = true;
         }
-        const stamp = fileStatStamp(this.record.sessionFile);
-        if (stamp !== this.lastReadOnlyStamp) {
-          this.hydrateReadOnly();
+        if (!this.ownerBotActive && this.readOnlyTimer) {
+          clearInterval(this.readOnlyTimer);
+          this.readOnlyTimer = undefined;
           changed = true;
         }
         if (changed) this.requestRender();
       }, this.readOnlyPollMs);
       this.readOnlyTimer.unref?.();
     }
+    return Promise.resolve();
   }
 
   private async hydrateOwned(): Promise<void> {
@@ -360,16 +389,19 @@ export class WorkerConsoleOverlay implements Component, Focusable {
 
     if (!supervisor.isLive(workerId)) {
       if (!existsSync(this.record.sessionFile)) {
+        this.sessionFileMissing = true;
         this.inlineNotice = {
           level: "error",
           text: `Worker session file is missing: ${this.record.sessionFile}`,
         };
       } else {
+        this.sessionFileMissing = false;
         const persisted = readSessionMessages(this.record.sessionFile);
         this.hydrateMessages(persisted);
       }
+      const watermark = supervisor.getLiveSnapshot(workerId)?.seq ?? 0;
       this.hydrating = false;
-      this.drainBufferedEvents();
+      this.drainBufferedEvents(watermark);
       this.requestRender();
       return;
     }
@@ -385,9 +417,13 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     }
     if (this.disposed) return;
 
+    this.sessionFileMissing = false;
     this.hydrateMessages(messages);
 
+    // Read the live snapshot synchronously right before flipping hydrating=false; any buffered
+    // stream event with seq <= snap.seq is already reflected in `messages` or `snap`.
     const snap = supervisor.getLiveSnapshot(workerId);
+    const snapshotSeq = snap?.seq ?? 0;
     if (snap) {
       this.record = { ...snap.record };
       this.queuedSteering = [...snap.queuedSteering];
@@ -402,40 +438,62 @@ export class WorkerConsoleOverlay implements Component, Focusable {
         const comp = this.ensureToolComponent(tool.toolName, tool.toolCallId, tool.args);
         if (tool.started) comp.markExecutionStarted();
         if (tool.partialResult !== undefined) {
-          comp.updateResult(projectToolResult(tool.partialResult, false), true);
+          const projected = projectToolResult(tool.partialResult, false);
+          comp.updateResult(projected, true);
+          this.updateToolByteParts(comp, { result: estimateBytes(projected) });
         }
       }
       this.syncActivityTimer();
     }
 
     this.hydrating = false;
-    this.drainBufferedEvents();
+    this.drainBufferedEvents(snapshotSeq);
     this.requestRender();
   }
 
-  private hydrateReadOnly(): void {
-    this.lastReadOnlyStamp = fileStatStamp(this.record.sessionFile);
-    this.clearTranscript();
-    if (!existsSync(this.record.sessionFile)) {
+  private pollReadOnlyMessages(): boolean {
+    const res = readSessionMessagesIncremental(this.record.sessionFile, this.readOnlyCursor);
+    this.readOnlyCursor = res.cursor;
+    if (res.missing) {
+      const changed = !this.sessionFileMissing || this.hydrating;
+      this.sessionFileMissing = true;
+      this.clearTranscript();
       this.inlineNotice = {
         level: "warning",
         text: `Worker session file not found yet: ${this.record.sessionFile}`,
       };
       this.hydrating = false;
-      this.requestRender();
-      return;
+      if (changed) this.requestRender();
+      return changed;
     }
-    const messages = readSessionMessages(this.record.sessionFile);
-    this.hydrateMessages(messages);
-    this.hydrating = false;
-    this.requestRender();
+
+    let changed = false;
+    if (this.sessionFileMissing) {
+      this.sessionFileMissing = false;
+      this.inlineNotice = undefined;
+      changed = true;
+    }
+    if (res.reset) {
+      this.clearTranscript();
+      changed = true;
+    }
+    if (res.messages.length > 0) {
+      this.hydrateMessages(res.messages);
+      changed = true;
+    }
+    if (this.hydrating) {
+      this.hydrating = false;
+      changed = true;
+    }
+    if (changed) this.requestRender();
+    return changed;
   }
 
   private clearTranscript(): void {
     this.transcript.length = 0;
     this.transcriptBytes = 0;
     this.omittedItems = 0;
-    this.allToolComponents.clear();
+    this.toolComponentsById.clear();
     this.pendingTools.clear();
     this.streamingAssistant = undefined;
     this.hydratedMessageKeys.clear();
@@ -489,15 +547,25 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   }
 
   private applyToolResultMessage(msg: ToolResultMessage): void {
-    const comp = this.allToolComponents.get(msg.toolCallId) ?? this.ensureToolComponent(msg.toolName, msg.toolCallId, {});
-    comp.updateResult(projectToolResult({ content: msg.content, details: msg.details }, msg.isError));
+    const comp = this.toolComponentsById.get(msg.toolCallId) ?? this.ensureToolComponent(msg.toolName, msg.toolCallId, {});
+    const projected = projectToolResult({ content: msg.content, details: msg.details }, msg.isError);
+    comp.updateResult(projected);
+    this.updateToolByteParts(comp, { result: estimateBytes(projected) });
     this.pendingTools.delete(msg.toolCallId);
   }
 
-  private drainBufferedEvents(): void {
+  private drainBufferedEvents(snapshotSeq: number): void {
     const queued = this.bufferedEvents;
     this.bufferedEvents = [];
     for (const event of queued) {
+      if (snapshotSeq > 0 && event.seq <= snapshotSeq) {
+        // Reconcile only completed messages that arrived after get_messages was answered by the child
+        // but before snapshotSeq was read; skip message_start/message_update already absorbed by snap.
+        if (event.type === "message_end" && !this.hydratedMessageKeys.has(this.messageDedupKey(event.message))) {
+          this.hydrateMessages([event.message]);
+        }
+        continue;
+      }
       if ((event.type === "message_start" || event.type === "message_end") && this.hydratedMessageKeys.has(this.messageDedupKey(event.message))) {
         continue;
       }
@@ -521,23 +589,29 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   private syncToolCallsFromAssistant(msg: AssistantMessage): void {
     for (const block of msg.content) {
       if (block.type !== "toolCall") continue;
-      const comp = this.ensureToolComponent(block.name, block.id, block.arguments);
-      comp.updateArgs(boundedToolArgs(block.arguments));
+      const projectedArgs = boundedToolArgs(block.arguments);
+      const comp = this.ensureToolComponent(block.name, block.id, projectedArgs);
+      comp.updateArgs(projectedArgs);
+      this.updateToolByteParts(comp, { args: estimateBytes(projectedArgs) });
     }
   }
 
   private ensureToolComponent(name: string, id: string, args: unknown): ToolExecutionComponent {
-    const existing = this.allToolComponents.get(id);
+    const existing = this.toolComponentsById.get(id);
     if (existing) return existing;
     const projectedArgs = boundedToolArgs(args);
-    const comp = new ToolExecutionComponent(name, id, projectedArgs, { showImages: false }, undefined, this.tui, this.record.cwd);
+    // Pass `{}` (not `undefined`) so ToolExecutionComponent uses Pi's collapsible call/result fallback (Ctrl+O expands).
+    const comp = new ToolExecutionComponent(name, id, projectedArgs, { showImages: false }, COLLAPSIBLE_TOOL_RENDERER, this.tui, this.record.cwd);
     comp.setExpanded(this.toolsExpanded);
-    this.allToolComponents.set(id, comp);
+    const argsBytes = estimateBytes(projectedArgs);
+    this.toolComponentsById.set(id, comp);
     this.pendingTools.set(id, comp);
+    this.toolByteParts.set(comp, { args: argsBytes, result: 0 });
     this.appendTranscript({
       spacing: false,
-      estimatedBytes: estimateBytes(projectedArgs),
+      estimatedBytes: argsBytes,
       component: comp,
+      toolCallId: id,
     });
     return comp;
   }
@@ -556,14 +630,60 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     });
   }
 
-  private appendTranscript(item: TranscriptItem): void {
-    this.transcript.push(item);
-    this.transcriptBytes += item.estimatedBytes;
+  private enforceTranscriptCaps(): void {
     while (this.transcript.length > 1 && (this.transcript.length > MAX_TRANSCRIPT_ITEMS || this.transcriptBytes > MAX_TRANSCRIPT_BYTES)) {
       const removed = this.transcript.shift();
       if (!removed) break;
-      this.transcriptBytes -= removed.estimatedBytes;
+      this.transcriptBytes = Math.max(0, this.transcriptBytes - removed.estimatedBytes);
+      if (removed.toolCallId) {
+        this.toolComponentsById.delete(removed.toolCallId);
+        this.pendingTools.delete(removed.toolCallId);
+      }
+      if (removed.component === this.streamingAssistant) {
+        this.streamingAssistant = undefined;
+      }
       this.omittedItems++;
+    }
+  }
+
+  private appendTranscript(item: TranscriptItem): void {
+    this.transcript.push(item);
+    this.transcriptBytes += item.estimatedBytes;
+    this.enforceTranscriptCaps();
+  }
+
+  private updateTranscriptEstimate(component: Component, nextBytes: number): void {
+    for (let i = this.transcript.length - 1; i >= 0; i--) {
+      const item = this.transcript[i]!;
+      if (item.component === component) {
+        this.transcriptBytes = Math.max(0, this.transcriptBytes + nextBytes - item.estimatedBytes);
+        item.estimatedBytes = nextBytes;
+        this.enforceTranscriptCaps();
+        return;
+      }
+    }
+  }
+
+  private updateToolByteParts(component: Component, patch: Partial<{ args: number; result: number }>): void {
+    const prev = this.toolByteParts.get(component) ?? { args: 0, result: 0 };
+    const next = { ...prev, ...patch };
+    this.toolByteParts.set(component, next);
+    this.updateTranscriptEstimate(component, next.args + next.result);
+  }
+
+  private settlePendingToolsWith(message: string): void {
+    for (const tool of this.pendingTools.values()) {
+      const projected = { content: [{ type: "text", text: message }], isError: true };
+      tool.updateResult(projected);
+      this.updateToolByteParts(tool, { result: estimateBytes(projected) });
+    }
+    this.pendingTools.clear();
+  }
+
+  private abortActiveDialog(): void {
+    if (this.activeDialogAbort) {
+      this.activeDialogAbort.abort();
+      this.activeDialogAbort = undefined;
     }
   }
 
@@ -571,14 +691,31 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     switch (event.type) {
       case "agent_start":
         this.record = { ...event.record };
+        this.sessionFileMissing = false;
         this.activityStartedAt = this.now();
         this.streamingAssistant = undefined;
         this.syncActivityTimer();
         break;
-      case "status":
+      case "status": {
         this.record = { ...event.record };
+        if (event.record.status === "error" || event.record.status === "stopped") {
+          this.streamingAssistant = undefined;
+          if (this.pendingTools.size > 0) {
+            this.settlePendingToolsWith(event.record.lastError ?? "Worker stopped.");
+          }
+          // On unexpected crash, restore lost queued prompts into the editor if empty so user input is not lost.
+          if (event.record.status === "error" && this.editor && (this.queuedSteering.length > 0 || this.queuedFollowUp.length > 0)) {
+            const lost = [...this.queuedSteering, ...this.queuedFollowUp];
+            if (this.editor.getText().trim().length === 0) {
+              this.editor.setText(lost.join("\n\n"));
+            }
+          }
+          this.queuedSteering = [];
+          this.queuedFollowUp = [];
+        }
         this.syncActivityTimer();
         break;
+      }
       case "message_start":
         if (event.message.role === "user") {
           const text = boundedText(userMessageText(event.message), MAX_ITEM_TEXT_BYTES);
@@ -599,6 +736,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
           this.beginStreamingAssistant(projected);
         } else {
           this.streamingAssistant.updateContent(projected, true);
+          this.updateTranscriptEstimate(this.streamingAssistant, estimateBytes(projected.content));
           this.syncToolCallsFromAssistant(projected);
         }
         break;
@@ -609,7 +747,10 @@ export class WorkerConsoleOverlay implements Component, Focusable {
           if (!this.streamingAssistant) {
             this.beginStreamingAssistant(projected);
           }
-          this.streamingAssistant?.updateContent(projected, false);
+          if (this.streamingAssistant) {
+            this.streamingAssistant.updateContent(projected, false);
+            this.updateTranscriptEstimate(this.streamingAssistant, estimateBytes(projected.content));
+          }
           this.syncToolCallsFromAssistant(projected);
           this.streamingAssistant = undefined;
           if (event.message.stopReason === "aborted" || event.message.stopReason === "error") {
@@ -617,10 +758,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
               event.message.stopReason === "aborted"
                 ? "Worker turn aborted."
                 : (event.message.errorMessage ?? "Worker model error.");
-            for (const tool of this.pendingTools.values()) {
-              tool.updateResult({ content: [{ type: "text", text: detail }], isError: true });
-            }
-            this.pendingTools.clear();
+            this.settlePendingToolsWith(detail);
             this.addTranscriptNotice(detail, event.message.stopReason === "error" ? "error" : "warning");
           } else {
             for (const tool of this.pendingTools.values()) tool.setArgsComplete();
@@ -636,12 +774,16 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       }
       case "tool_execution_update": {
         const comp = this.ensureToolComponent(event.toolName, event.toolCallId, event.args);
-        comp.updateResult(projectToolResult(event.partialResult, false), true);
+        const projected = projectToolResult(event.partialResult, false);
+        comp.updateResult(projected, true);
+        this.updateToolByteParts(comp, { result: estimateBytes(projected) });
         break;
       }
       case "tool_execution_end": {
         const comp = this.ensureToolComponent(event.toolName, event.toolCallId, {});
-        comp.updateResult(projectToolResult(event.result, event.isError, event.durationMs), false);
+        const projected = projectToolResult(event.result, event.isError, event.durationMs);
+        comp.updateResult(projected, false);
+        this.updateToolByteParts(comp, { result: estimateBytes(projected) });
         this.pendingTools.delete(event.toolCallId);
         break;
       }
@@ -654,14 +796,24 @@ export class WorkerConsoleOverlay implements Component, Focusable {
         this.syncActivityTimer();
         break;
       case "dialog_cleared":
+        this.abortActiveDialog();
         this.record = { ...this.record, pendingDialog: undefined };
+        if (this.inlineNotice?.kind === "dialog-dismissed") {
+          this.inlineNotice = undefined;
+        }
         break;
       case "agent_settled":
+        this.abortActiveDialog();
         this.record = { ...event.record };
         this.streamingAssistant = undefined;
-        this.pendingTools.clear();
+        if (this.pendingTools.size > 0) {
+          this.settlePendingToolsWith(event.aborted ? "Worker turn aborted." : "Worker settled.");
+        }
         this.queuedSteering = [];
         this.queuedFollowUp = [];
+        if (this.inlineNotice && this.inlineNotice.level !== "error") {
+          this.inlineNotice = undefined;
+        }
         this.syncActivityTimer();
         break;
       case "notice":
@@ -670,6 +822,10 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       case "supervisor_shutdown":
         this.close();
         return;
+      default: {
+        const exhaustive: never = event;
+        throw new Error(`Unhandled worker stream event: ${String(exhaustive)}`);
+      }
     }
     this.requestRender();
   }
@@ -703,7 +859,10 @@ export class WorkerConsoleOverlay implements Component, Focusable {
 
   scrollBy(delta: number): void {
     if (!Number.isFinite(delta) || delta === 0) return;
-    this.scrollFromBottom = Math.max(0, Math.min(this.lastMaxScroll, this.scrollFromBottom + Math.trunc(delta)));
+    // Allow +1 headroom when transitioning from scrollFromBottom=0 -> >0, where the scroll-tag
+    // divider can shrink transcriptViewport by 1 row; render() clamps strictly to true lastMaxScroll.
+    const maxCap = this.scrollFromBottom === 0 ? this.lastMaxScroll + 1 : this.lastMaxScroll;
+    this.scrollFromBottom = Math.max(0, Math.min(maxCap, this.scrollFromBottom + Math.trunc(delta)));
     this.requestRender();
   }
 
@@ -723,18 +882,71 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   }
 
   private async handleSubmit(raw: string, deliverAs: "steer" | "followUp"): Promise<void> {
-    if (this.mode.kind !== "owned" || this.disposed || this.submitting) return;
+    if (this.mode.kind !== "owned" || this.disposed) return;
     const text = raw.trim();
+    if (this.submitting) {
+      // Guard against Editor.submitValue clearing the draft if submit raced an in-flight call.
+      if (text && this.editor && this.editor.getText().trim().length === 0) {
+        this.editor.setText(text);
+        this.requestRender();
+      }
+      return;
+    }
+
+    const pendingDialog = this.record.pendingDialog;
     if (!text) {
-      if (this.record.pendingDialog && deliverAs === "steer") {
+      if (pendingDialog && deliverAs === "steer") {
         await this.handleAnswerDialog();
       }
+      return;
+    }
+
+    // Never silently route typed text into `steer` while the worker is blocked waiting on a dialog.
+    if (pendingDialog) {
+      if (pendingDialog.method === "input" || pendingDialog.method === "editor") {
+        const { supervisor } = this.mode;
+        const workerId = this.record.workerId;
+        this.submitting = true;
+        if (this.editor) this.editor.disableSubmit = true;
+        this.inlineNotice = undefined;
+        this.editor?.addToHistory(text);
+        this.editor?.setText("");
+        this.requestRender();
+        try {
+          supervisor.markUserDriving(workerId);
+          const updated = await supervisor.respondToDialog(workerId, pendingDialog.requestId, { value: text }, "owner");
+          this.record = { ...updated };
+          this.syncActivityTimer();
+        } catch (error) {
+          if (this.editor && !this.editor.getText().trim()) {
+            this.editor.setText(text);
+          }
+          this.inlineNotice = {
+            level: "error",
+            text: error instanceof Error ? error.message : String(error),
+          };
+        } finally {
+          this.submitting = false;
+          if (this.editor) this.editor.disableSubmit = false;
+          this.requestRender();
+        }
+        return;
+      }
+      if (this.editor && this.editor.getText().trim().length === 0) {
+        this.editor.setText(text);
+      }
+      this.inlineNotice = {
+        level: "warning",
+        text: `Pending ${pendingDialog.method} dialog — press Ctrl+R to choose an option, or clear text and press Enter.`,
+      };
+      this.requestRender();
       return;
     }
 
     const { supervisor } = this.mode;
     const workerId = this.record.workerId;
     this.submitting = true;
+    if (this.editor) this.editor.disableSubmit = true;
     this.inlineNotice = undefined;
     this.editor?.addToHistory(text);
     this.editor?.setText("");
@@ -744,11 +956,9 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     try {
       supervisor.markUserDriving(workerId);
       if (!supervisor.isLive(workerId)) {
-        if (!existsSync(this.record.sessionFile)) {
-          throw new Error(`Worker session file is missing: ${this.record.sessionFile}`);
-        }
         const rec = await supervisor.resumeWorker(workerId, text, "owner");
         this.record = { ...rec };
+        this.sessionFileMissing = false;
       } else {
         const rec = await supervisor.sendToWorker(workerId, text, deliverAs, "owner");
         this.record = { ...rec };
@@ -765,6 +975,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       };
     } finally {
       this.submitting = false;
+      if (this.editor) this.editor.disableSubmit = false;
       this.requestRender();
     }
   }
@@ -773,7 +984,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     if (this.mode.kind !== "owned" || this.disposed || this.answeringDialog) return;
     const dialog = this.record.pendingDialog;
     if (!dialog) {
-      this.inlineNotice = { level: "info", text: "Worker has no pending input dialog." };
+      this.inlineNotice = { level: "info", text: "Worker has no pending input dialog.", kind: "transient" };
       this.requestRender();
       return;
     }
@@ -785,15 +996,18 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     // Activate owner driving BEFORE opening Pi's native selector so a background bot turn
     // cannot answer or race the dialog while the owner is choosing.
     supervisor.markUserDriving(workerId);
+    const controller = new AbortController();
+    this.activeDialogAbort = controller;
     this.requestRender();
 
     try {
-      const answer = await onAnswerDialog(dialog);
-      if (this.disposed) return;
+      const answer = await onAnswerDialog(dialog, controller.signal);
+      if (this.disposed || controller.signal.aborted) return;
       if (!answer) {
         this.inlineNotice = {
           level: "info",
           text: "Dialog dismissed — press Enter (empty prompt) or Ctrl+R to answer, or Ctrl+X to abort.",
+          kind: "dialog-dismissed",
         };
         return;
       }
@@ -801,11 +1015,14 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       this.record = { ...updated };
       this.syncActivityTimer();
     } catch (error) {
-      this.inlineNotice = {
-        level: "error",
-        text: error instanceof Error ? error.message : String(error),
-      };
+      if (!controller.signal.aborted) {
+        this.inlineNotice = {
+          level: "error",
+          text: error instanceof Error ? error.message : String(error),
+        };
+      }
     } finally {
+      if (this.activeDialogAbort === controller) this.activeDialogAbort = undefined;
       this.answeringDialog = false;
       this.requestRender();
     }
@@ -834,16 +1051,19 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   private async handleAbort(): Promise<void> {
     if (this.mode.kind !== "owned" || this.disposed) return;
     if (this.record.status !== "working" && this.record.status !== "waiting_input") {
-      this.inlineNotice = { level: "info", text: "Worker is not currently running." };
+      this.inlineNotice = { level: "info", text: "Worker is not currently running.", kind: "transient" };
       this.requestRender();
       return;
     }
-    this.inlineNotice = undefined;
+    this.inlineNotice = { level: "warning", text: "Aborting current worker turn…", kind: "transient" };
+    this.requestRender();
     try {
       this.mode.supervisor.markUserDriving(this.record.workerId);
       const updated = await this.mode.supervisor.abortWorker(this.record.workerId, "owner");
       this.record = { ...updated };
-      this.inlineNotice = { level: "warning", text: "Abort requested for current worker turn." };
+      if (updated.status !== "working" && updated.status !== "waiting_input" && this.inlineNotice?.kind === "transient") {
+        this.inlineNotice = undefined;
+      }
     } catch (error) {
       this.inlineNotice = {
         level: "error",
@@ -856,7 +1076,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
 
   private toggleToolsExpanded(): void {
     this.toolsExpanded = !this.toolsExpanded;
-    for (const comp of this.allToolComponents.values()) {
+    for (const comp of this.toolComponentsById.values()) {
       comp.setExpanded(this.toolsExpanded);
     }
     this.requestRender();
@@ -872,6 +1092,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.abortActiveDialog();
     this.stopActivityTimer();
     if (this.readOnlyTimer) {
       clearInterval(this.readOnlyTimer);
@@ -882,6 +1103,8 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     if (this.mode.kind === "owned") {
       this.mode.supervisor.detachUser(this.record.workerId);
     }
+    this.clearTranscript();
+    this.bufferedEvents = [];
   }
 
   handleInput(data: string): void {
@@ -921,7 +1144,6 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       return;
     }
 
-    // Owned interactive mode.
     if (matchesKey(data, Key.ctrl("x"))) {
       void this.handleAbort();
       return;
@@ -931,7 +1153,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       return;
     }
     if (this.keybindings.matches(data, "app.message.followUp") || matchesKey(data, Key.alt("enter"))) {
-      if (this.editor) {
+      if (this.editor && !this.submitting) {
         void this.handleSubmit(this.editor.getExpandedText(), "followUp");
       }
       return;
@@ -941,7 +1163,6 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       return;
     }
 
-    // Enter on an empty editor while a dialog is pending opens the native dialog responder directly.
     if (matchesKey(data, Key.enter) && this.record.pendingDialog && this.editor && this.editor.getText().trim().length === 0) {
       void this.handleAnswerDialog();
       return;
@@ -956,62 +1177,103 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     for (const item of this.transcript) item.component.invalidate();
   }
 
-  private renderDialogBanner(contentWidth: number): string[] {
+  private renderDialogBanner(contentWidth: number, maxRows: number): string[] {
     const dialog = this.record.pendingDialog;
-    if (!dialog) return [];
+    if (!dialog || maxRows <= 0) return [];
     const lines: string[] = [];
     const head = `Needs input (${dialog.method}): ${dialog.title ?? dialog.message ?? "worker prompt"}`;
-    for (const l of wrapPlain(head, contentWidth)) {
+    const headWrapped = wrapPlain(head, contentWidth);
+    const hintLine =
+      this.mode.kind === "owned"
+        ? this.theme.fg(
+            "accent",
+            cut(
+              dialog.method === "input" || dialog.method === "editor"
+                ? "Type answer + Enter, or Ctrl+R for full prompt"
+                : "Press Enter (empty prompt) or Ctrl+R to answer",
+              contentWidth,
+            ),
+          )
+        : undefined;
+
+    const reserveHint = hintLine ? 1 : 0;
+    const headBudget = Math.max(1, maxRows - reserveHint);
+    for (const l of headWrapped.slice(0, headBudget)) {
       lines.push(this.theme.fg("warning", this.theme.bold(l)));
     }
-    if (dialog.title && dialog.message) {
-      for (const l of wrapPlain(dialog.message, contentWidth)) {
+
+    if (dialog.title && dialog.message && lines.length + reserveHint < maxRows) {
+      const msgBudget = maxRows - lines.length - reserveHint;
+      for (const l of wrapPlain(dialog.message, contentWidth).slice(0, msgBudget)) {
         lines.push(this.theme.fg("muted", l));
       }
     }
-    if (dialog.options && dialog.options.length > 0) {
-      const preview = dialog.options.slice(0, 4).map((o, i) => `${i + 1}. ${cut(o, Math.max(12, contentWidth - 6))}`);
-      if (dialog.options.length > 4) preview.push(`+${dialog.options.length - 4} more options`);
-      for (const opt of preview) {
-        lines.push(this.theme.fg("text", `  ${opt}`));
+
+    if (dialog.options && dialog.options.length > 0 && lines.length + reserveHint < maxRows) {
+      const optBudget = maxRows - lines.length - reserveHint;
+      const total = dialog.options.length;
+      const maxShownOptions = Math.min(4, optBudget);
+      const needsOverflow = total > maxShownOptions;
+      const shownCount = needsOverflow ? Math.min(4, Math.max(0, optBudget - 1)) : total;
+      for (let i = 0; i < shownCount; i++) {
+        lines.push(this.theme.fg("text", `  ${i + 1}. ${cut(dialog.options[i]!, Math.max(12, contentWidth - 6))}`));
+      }
+      if (total > shownCount && lines.length + reserveHint < maxRows) {
+        const extra = total - shownCount;
+        lines.push(this.theme.fg("dim", `  +${extra} more ${extra === 1 ? "option" : "options"}`));
       }
     }
-    if (this.mode.kind === "owned") {
-      lines.push(this.theme.fg("accent", cut("Press Enter (empty prompt) or Ctrl+R to answer", contentWidth)));
+
+    if (hintLine && lines.length < maxRows) {
+      lines.push(hintLine);
     }
-    return lines;
+    return lines.slice(0, maxRows);
   }
 
-  private renderQueueLines(contentWidth: number): string[] {
+  private renderQueueLines(contentWidth: number, maxRows: number): string[] {
+    if (maxRows <= 0) return [];
     const items: Array<{ label: string; text: string }> = [
       ...this.queuedSteering.map((text) => ({ label: "steer", text })),
       ...this.queuedFollowUp.map((text) => ({ label: "follow-up", text })),
     ];
     if (items.length === 0) return [];
-    const shown = items.slice(0, MAX_QUEUE_LINES);
-    const lines = shown.map((q) =>
+    const cap = Math.min(MAX_QUEUE_LINES, maxRows);
+    const shownCount = items.length > cap ? Math.max(0, cap - 1) : items.length;
+    const lines = items.slice(0, shownCount).map((q) =>
       this.theme.fg("dim", cut(`↳ ${q.label}: ${q.text}`, contentWidth)),
     );
-    if (items.length > MAX_QUEUE_LINES) {
-      lines.push(this.theme.fg("dim", cut(`  +${items.length - MAX_QUEUE_LINES} more queued`, contentWidth)));
+    if (items.length > shownCount && lines.length < maxRows) {
+      lines.push(this.theme.fg("dim", cut(`  +${items.length - shownCount} more queued`, contentWidth)));
     }
     return lines;
+  }
+
+  private isDriving(): boolean {
+    return this.mode.kind === "owned" && this.mode.supervisor.isUserDriving(this.record.workerId);
   }
 
   private footerHints(): string[] {
     if (this.mode.kind === "readonly") {
       return ["ctrl+o tools", "pgup/dn scroll", "esc back"];
     }
+    const exitHint = this.isDriving() ? "esc hand back" : "esc back to bot";
     if (this.record.pendingDialog) {
-      return ["enter/ctrl+r answer", "ctrl+x abort", "ctrl+o tools", "pgup/dn scroll", "esc back to bot"];
+      const answerHint =
+        this.record.pendingDialog.method === "input" || this.record.pendingDialog.method === "editor"
+          ? "enter/ctrl+r answer"
+          : "enter/ctrl+r choose";
+      return [answerHint, "ctrl+x abort", "ctrl+o tools", "pgup/dn scroll", exitHint];
     }
     if (this.record.status === "working") {
-      return ["enter steer", "alt+enter follow-up", "alt+up dequeue", "ctrl+x abort", "ctrl+o tools", "pgup/dn scroll", "esc back to bot"];
+      return ["enter steer", "alt+enter follow-up", "alt+up dequeue", "ctrl+x abort", "ctrl+o tools", "pgup/dn scroll", exitHint];
     }
     if (this.record.status === "idle") {
-      return ["enter send", "ctrl+o tools", "pgup/dn scroll", "esc back to bot"];
+      return ["enter send", "ctrl+o tools", "pgup/dn scroll", exitHint];
     }
-    return ["enter resume & send", "ctrl+o tools", "pgup/dn scroll", "esc back to bot"];
+    if (this.sessionFileMissing) {
+      return ["ctrl+o tools", "pgup/dn scroll", exitHint];
+    }
+    return ["enter resume & send", "ctrl+o tools", "pgup/dn scroll", exitHint];
   }
 
   render(width: number): string[] {
@@ -1021,12 +1283,11 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     const terminalRows = Math.max(12, this.tui.terminal.rows);
     const targetHeight = Math.max(10, Math.min(Math.floor(terminalRows * 0.92), terminalRows - 2));
 
-    const borderColor = this._focused ? "borderAccent" : "border";
-    const border = (s: string) => this.theme.fg(borderColor, s);
+    // Calm Graphite frame: quiet border around the modal so state dots and editor lead.
+    const border = (s: string) => this.theme.fg("border", s);
     const dimBorder = (s: string) => this.theme.fg("borderMuted", s);
     const framedLine = (content: string) => `${border("│")} ${padAnsi(content, contentWidth)} ${border("│")}`;
 
-    // Title bar
     const labelPart = this.record.label ? `${this.record.label} (${this.record.workerId})` : this.record.workerId;
     const titleRaw = ` Worker: ${cut(labelPart, Math.max(10, innerWidth - 12))} `;
     const clippedTitle = truncateToWidth(titleRaw, Math.max(1, innerWidth - 1), "…");
@@ -1036,45 +1297,55 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       this.theme.bold(this.theme.fg("text", clippedTitle)) +
       border(`${"─".repeat(Math.max(0, innerWidth - titleWidth - 1))}╮`);
 
-    // Status row: worker status + live parent bot indicator (proving the bot stays running!)
     const frame = BREATHING_FRAMES[this.spinnerFrame % BREATHING_FRAMES.length]!;
     const elapsed = this.activityStartedAt !== undefined ? ` ${formatElapsed(this.now() - this.activityStartedAt)}` : "";
+    const driving = this.isDriving();
+    const drivingPlain = driving ? " · driving" : "";
+    const drivingStyled = driving ? `${this.theme.fg("dim", " · ")}${this.theme.fg("accent", "driving")}` : "";
+
     let workerStatusStyled: string;
     let workerStatusPlain: string;
     switch (this.record.status) {
       case "working":
-        workerStatusPlain = `${frame} working${elapsed}`;
-        workerStatusStyled = `${this.theme.fg("accent", frame)} ${this.theme.fg("text", "working")}${elapsed ? this.theme.fg("dim", elapsed) : ""}`;
+        workerStatusPlain = `${frame} working${elapsed}${drivingPlain}`;
+        workerStatusStyled = `${this.theme.fg("accent", frame)} ${this.theme.fg("text", "working")}${elapsed ? this.theme.fg("dim", elapsed) : ""}${drivingStyled}`;
         break;
       case "waiting_input":
-        workerStatusPlain = "● needs input";
-        workerStatusStyled = `${this.theme.fg("warning", "●")} ${this.theme.fg("warning", "needs input")}`;
+        workerStatusPlain = `● needs input${drivingPlain}`;
+        workerStatusStyled = `${this.theme.fg("warning", "●")} ${this.theme.fg("warning", "needs input")}${drivingStyled}`;
         break;
       case "idle":
-        workerStatusPlain = "● idle";
-        workerStatusStyled = `${this.theme.fg("success", "●")} ${this.theme.fg("muted", "idle")}`;
+        workerStatusPlain = `● idle${drivingPlain}`;
+        workerStatusStyled = `${this.theme.fg("muted", "●")} ${this.theme.fg("muted", "idle")}${drivingStyled}`;
         break;
       case "error":
-        workerStatusPlain = "✕ error";
-        workerStatusStyled = `${this.theme.fg("error", "✕")} ${this.theme.fg("error", "error")}`;
+        workerStatusPlain = `✕ error${drivingPlain}`;
+        workerStatusStyled = `${this.theme.fg("error", "✕")} ${this.theme.fg("error", "error")}${drivingStyled}`;
         break;
-      default:
-        workerStatusPlain = "○ stopped";
-        workerStatusStyled = `${this.theme.fg("muted", "○")} ${this.theme.fg("muted", "stopped")}`;
+      case "stopped":
+        workerStatusPlain = `○ stopped${drivingPlain}`;
+        workerStatusStyled = `${this.theme.fg("dim", "○")} ${this.theme.fg("muted", "stopped")}${drivingStyled}`;
         break;
+      default: {
+        const exhaustive: never = this.record.status;
+        throw new Error(`Unhandled worker status: ${String(exhaustive)}`);
+      }
     }
+
+    const fixedBotChrome = this.mode.kind === "owned" ? 14 : 13;
+    const dynamicBotNameMax = Math.max(12, Math.min(40, contentWidth - visibleWidth(workerStatusPlain) - fixedBotChrome));
 
     let botSidePlain: string;
     let botSideStyled: string;
     if (this.mode.kind === "owned") {
       const botBusy = this.mode.isBotRunning();
-      const shortBot = cut(this.mode.botName, 20);
+      const shortBot = cut(this.mode.botName, dynamicBotNameMax);
       botSidePlain = `● bot:${shortBot} ${botBusy ? "working" : "live"}`;
       botSideStyled = botBusy
-        ? `${this.theme.fg("warning", "●")} ${this.theme.fg("muted", `bot:${shortBot}`)} ${this.theme.fg("warning", "working")}`
+        ? `${this.theme.fg("accent", "●")} ${this.theme.fg("muted", `bot:${shortBot}`)} ${this.theme.fg("accent", "working")}`
         : `${this.theme.fg("success", "●")} ${this.theme.fg("muted", `bot:${shortBot}`)} ${this.theme.fg("dim", "live")}`;
     } else {
-      const shortOwner = cut(this.mode.ownerBotName, 18);
+      const shortOwner = cut(this.mode.ownerBotName, dynamicBotNameMax);
       botSidePlain = `read-only · ${shortOwner}`;
       botSideStyled = this.theme.fg("warning", "read-only") + this.theme.fg("dim", ` · ${shortOwner}`);
     }
@@ -1088,39 +1359,33 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       headerLines.push(framedLine(botSideStyled));
     }
 
-    // Subtle secondary line: mode / cwd
     if (this.mode.kind === "readonly") {
-      const roNote = this.mode.ownerBotActive
-        ? `Owned by ${this.mode.ownerBotName} in another tab · tailing live`
-        : `Open ${this.mode.ownerBotName} (/resume_bot ${this.mode.ownerBotId}) to interact`;
-      headerLines.push(framedLine(this.theme.fg("dim", cut(roNote, contentWidth))));
-    } else if (this.record.status === "stopped" || this.record.status === "error") {
-      const sub = this.record.lastError
-        ? `err: ${this.record.lastError} · type a message to resume`
-        : `cwd: ${this.record.cwd} · type a message to resume`;
-      headerLines.push(framedLine(this.theme.fg(this.record.lastError ? "error" : "dim", cut(sub, contentWidth))));
+      const roNote = this.ownerBotActive
+        ? "Active in another tab · tailing live"
+        : `Run /resume_bot ${this.mode.ownerBotId} to interact`;
+      for (const l of wrapPlain(roNote, contentWidth).slice(0, 2)) {
+        headerLines.push(framedLine(this.theme.fg("dim", l)));
+      }
+    } else if (this.sessionFileMissing && this.record.status !== "working" && this.record.status !== "waiting_input" && this.record.status !== "idle") {
+      headerLines.push(framedLine(this.theme.fg("error", cut("session file missing · cannot resume", contentWidth))));
     } else {
       headerLines.push(framedLine(this.theme.fg("dim", cut(`cwd: ${this.record.cwd}`, contentWidth))));
+      if (this.record.status === "error" && this.record.lastError) {
+        for (const l of wrapPlain(`err: ${this.record.lastError}`, contentWidth).slice(0, 2)) {
+          headerLines.push(framedLine(this.theme.fg("error", l)));
+        }
+      }
     }
 
     headerLines.push(dimBorder(`├${"─".repeat(innerWidth)}┤`));
 
-    // Bottom blocks: dialog banner, inline error/feedback, queue, editor (owned only), footer hints
-    const dialogLines = this.renderDialogBanner(contentWidth);
-    const noticeLines = this.inlineNotice
-      ? wrapPlain(this.inlineNotice.text, contentWidth).map((l) =>
-          this.theme.fg(
-            this.inlineNotice!.level === "error" ? "error" : this.inlineNotice!.level === "warning" ? "warning" : "muted",
-            l,
-          ),
-        )
-      : [];
-    const queueLines = this.renderQueueLines(contentWidth);
-
+    // Reserve pinned chrome (header + editor + footer hints + bottom border) first so Pi's
+    // maxHeight slice can never crop the editor or exit hint on short terminals (18–24 rows).
+    const hintLines = wrapKeyHints(this.footerHints(), contentWidth).map((l) => this.theme.fg("dim", l));
+    const maxEditorRows = targetHeight < 20 ? 3 : Math.max(3, Math.min(6, Math.floor(targetHeight * 0.25)));
     let editorLines: string[] = [];
     if (this.editor) {
       const rawEditor = this.editor.render(contentWidth);
-      const maxEditorRows = Math.max(3, Math.min(6, Math.floor(targetHeight * 0.25)));
       if (rawEditor.length <= maxEditorRows) {
         editorLines = rawEditor;
       } else {
@@ -1133,50 +1398,70 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       }
     }
 
-    const hintLines = wrapKeyHints(this.footerHints(), contentWidth).map((l) => this.theme.fg("dim", l));
-    const lowerDividerCount = 1;
-    const bottomBorderCount = 1;
-    const bottomRows =
-      lowerDividerCount +
-      dialogLines.length +
-      noticeLines.length +
-      queueLines.length +
-      editorLines.length +
-      hintLines.length +
-      bottomBorderCount;
+    const pinnedChrome = headerLines.length + editorLines.length + hintLines.length + 1; // +1 bottom border
+    const wantsExtra = Boolean(
+      this.scrollFromBottom > 0 ||
+        this.record.pendingDialog ||
+        this.inlineNotice ||
+        this.queuedSteering.length > 0 ||
+        this.queuedFollowUp.length > 0 ||
+        !this.editor,
+    );
+    const lowerDividerCount = wantsExtra ? 1 : 0;
+    const minTranscriptRows = targetHeight - pinnedChrome - lowerDividerCount >= 3 ? 2 : targetHeight - pinnedChrome - lowerDividerCount >= 1 ? 1 : 0;
+    let extraBudget = Math.max(0, targetHeight - pinnedChrome - lowerDividerCount - minTranscriptRows);
 
-    const transcriptViewport = Math.max(2, targetHeight - headerLines.length - bottomRows);
-    this.lastTranscriptViewport = transcriptViewport;
+    const dialogLines = this.renderDialogBanner(contentWidth, extraBudget);
+    extraBudget = Math.max(0, extraBudget - dialogLines.length);
 
-    // Project newest transcript items into bounded lines.
+    let noticeLines: string[] = [];
+    if (this.inlineNotice && extraBudget > 0) {
+      const wrapped = wrapPlain(this.inlineNotice.text, contentWidth);
+      const kept = wrapped.length <= extraBudget ? wrapped : [...wrapped.slice(0, extraBudget - 1), cut(wrapped.slice(extraBudget - 1).join(" "), contentWidth)];
+      const noticeColor =
+        this.inlineNotice.level === "error" ? "error" : this.inlineNotice.level === "warning" ? "warning" : "muted";
+      noticeLines = kept.map((l) => this.theme.fg(noticeColor, l));
+      extraBudget = Math.max(0, extraBudget - noticeLines.length);
+    }
+
+    const queueLines = this.renderQueueLines(contentWidth, extraBudget);
+
+    const bottomRows = lowerDividerCount + dialogLines.length + noticeLines.length + queueLines.length + editorLines.length + hintLines.length + 1;
+    const transcriptViewport = Math.max(0, targetHeight - headerLines.length - bottomRows);
+    this.lastTranscriptViewport = Math.max(1, transcriptViewport);
+
     const projectedReverse: string[] = [];
     let renderOmitted = this.omittedItems > 0;
-    outer: for (let i = this.transcript.length - 1; i >= 0; i--) {
-      const item = this.transcript[i]!;
-      const rendered = item.component.render(contentWidth);
-      for (let j = rendered.length - 1; j >= 0; j--) {
-        if (projectedReverse.length >= MAX_PROJECTED_LINES) {
-          renderOmitted = true;
-          break outer;
+    if (transcriptViewport > 0) {
+      outer: for (let i = this.transcript.length - 1; i >= 0; i--) {
+        const item = this.transcript[i]!;
+        const rendered = item.component.render(contentWidth);
+        for (let j = rendered.length - 1; j >= 0; j--) {
+          if (projectedReverse.length >= MAX_PROJECTED_LINES) {
+            renderOmitted = true;
+            break outer;
+          }
+          projectedReverse.push(truncateToWidth(rendered[j]!.replace(/[\r\n]+/g, " "), contentWidth, "…"));
         }
-        projectedReverse.push(truncateToWidth(rendered[j]!.replace(/[\r\n]+/g, " "), contentWidth, "…"));
-      }
-      if (item.spacing && i > 0) {
-        if (projectedReverse.length >= MAX_PROJECTED_LINES) {
-          renderOmitted = true;
-          break;
+        if (item.spacing && i > 0) {
+          if (projectedReverse.length >= MAX_PROJECTED_LINES) {
+            renderOmitted = true;
+            break;
+          }
+          projectedReverse.push("");
         }
-        projectedReverse.push("");
       }
     }
 
     const allLines = projectedReverse.reverse();
-    if (renderOmitted) {
+    if (renderOmitted && transcriptViewport > 0) {
       allLines.unshift(this.theme.fg("warning", cut(OMISSION_MARKER, contentWidth)));
     }
-    if (allLines.length === 0) {
+    if (allLines.length === 0 && transcriptViewport > 0) {
       if (this.hydrating) {
         allLines.push(this.theme.fg("muted", cut("Loading worker transcript…", contentWidth)));
+      } else if (this.sessionFileMissing) {
+        allLines.push(this.theme.fg("muted", cut("Worker session file not found on disk.", contentWidth)));
       } else if (this.record.status === "working") {
         allLines.push(this.theme.fg("muted", cut(`${frame} Waiting for worker output…`, contentWidth)));
       } else {
@@ -1187,7 +1472,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     this.lastMaxScroll = Math.max(0, allLines.length - transcriptViewport);
     this.scrollFromBottom = Math.min(this.scrollFromBottom, this.lastMaxScroll);
     const sliceStart = Math.max(0, allLines.length - transcriptViewport - this.scrollFromBottom);
-    const visibleTranscript = allLines.slice(sliceStart, sliceStart + transcriptViewport);
+    const visibleTranscript = transcriptViewport > 0 ? allLines.slice(sliceStart, sliceStart + transcriptViewport) : [];
     while (visibleTranscript.length < transcriptViewport) visibleTranscript.unshift("");
 
     const out: string[] = [...headerLines];
@@ -1195,17 +1480,19 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       out.push(framedLine(line));
     }
 
-    if (this.scrollFromBottom > 0) {
-      const scrollTag = ` ↑ ${this.scrollFromBottom} older · PgDn latest `;
-      const clippedTag = truncateToWidth(scrollTag, Math.max(1, innerWidth - 1), "…");
-      const tagW = visibleWidth(clippedTag);
-      out.push(
-        dimBorder("├─") +
-          this.theme.fg("dim", clippedTag) +
-          dimBorder(`${"─".repeat(Math.max(0, innerWidth - tagW - 1))}┤`),
-      );
-    } else {
-      out.push(dimBorder(`├${"─".repeat(innerWidth)}┤`));
+    if (lowerDividerCount > 0) {
+      if (this.scrollFromBottom > 0) {
+        const scrollTag = ` ↑ ${this.scrollFromBottom} older · PgDn latest `;
+        const clippedTag = truncateToWidth(scrollTag, Math.max(1, innerWidth - 1), "…");
+        const tagW = visibleWidth(clippedTag);
+        out.push(
+          dimBorder("├─") +
+            this.theme.fg("dim", clippedTag) +
+            dimBorder(`${"─".repeat(Math.max(0, innerWidth - tagW - 1))}┤`),
+        );
+      } else {
+        out.push(dimBorder(`├${"─".repeat(innerWidth)}┤`));
+      }
     }
 
     for (const line of dialogLines) out.push(framedLine(line));
@@ -1215,6 +1502,6 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     for (const line of hintLines) out.push(framedLine(line));
     out.push(border(`╰${"─".repeat(innerWidth)}╯`));
 
-    return out;
+    return out.slice(0, targetHeight);
   }
 }

@@ -79,7 +79,8 @@ export function formatStatusBadge(botName: string, counts: WorkerCounts, pausedT
         : `${counts.active}a`
       : "";
 
-  const preferredNameWidth = Math.min(DEFAULT_BADGE_NAME_MAX, Math.max(MIN_BADGE_NAME_WIDTH, visibleWidth(botName)));
+  const rawNameWidth = Math.max(1, visibleWidth(botName));
+  const preferredNameWidth = Math.min(DEFAULT_BADGE_NAME_MAX, rawNameWidth);
   const tiers: Array<{ parts: string[]; minName: number }> = [
     {
       parts: [
@@ -88,7 +89,7 @@ export function formatStatusBadge(botName: string, counts: WorkerCounts, pausedT
         pausedTriggers > 0 ? `${pausedTriggers} paused` : "",
       ],
       // Only include secondary `idle` alongside `active`/`paused` when the bot name stays reasonably readable.
-      minName: counts.active > 0 || pausedTriggers > 0 ? Math.min(preferredNameWidth, 12) : MIN_BADGE_NAME_WIDTH,
+      minName: counts.active > 0 || pausedTriggers > 0 ? Math.min(preferredNameWidth, 12) : Math.min(preferredNameWidth, MIN_BADGE_NAME_WIDTH),
     },
     {
       parts: [
@@ -96,7 +97,7 @@ export function formatStatusBadge(botName: string, counts: WorkerCounts, pausedT
         pausedTriggers > 0 ? `${pausedTriggers} paused` : "",
         counts.active === 0 && pausedTriggers === 0 && counts.idle > 0 ? `${counts.idle} idle` : "",
       ],
-      minName: MIN_BADGE_NAME_WIDTH,
+      minName: Math.min(preferredNameWidth, 8),
     },
     {
       parts: [
@@ -104,7 +105,7 @@ export function formatStatusBadge(botName: string, counts: WorkerCounts, pausedT
         pausedTriggers > 0 ? `${pausedTriggers}p` : "",
         counts.active === 0 && pausedTriggers === 0 && counts.idle > 0 ? `${counts.idle} idle` : "",
       ],
-      minName: MIN_BADGE_NAME_WIDTH,
+      minName: Math.min(preferredNameWidth, MIN_BADGE_NAME_WIDTH),
     },
     {
       parts: [
@@ -112,7 +113,7 @@ export function formatStatusBadge(botName: string, counts: WorkerCounts, pausedT
         pausedTriggers > 0 ? `${pausedTriggers}p` : "",
         counts.active === 0 && pausedTriggers === 0 && counts.idle > 0 ? `${counts.idle}i` : "",
       ],
-      minName: 3,
+      minName: Math.min(preferredNameWidth, 3),
     },
   ];
 

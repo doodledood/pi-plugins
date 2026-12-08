@@ -3,7 +3,7 @@
 // linked to <botDir>/session.jsonl for session-tree cost accounting.
 // Uses strict LF-only JSONL framing with UTF-8 StringDecoder per Pi's RPC contract.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, JsonObject, JsonValue, TextContent, ThinkingContent, ToolCall, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
@@ -26,9 +26,20 @@ import {
   type WorkerRecord,
   type WorkerStatus,
 } from "./types.ts";
+import {
+  applyRpcMessageUpdate,
+  createStreamingState,
+  materializeStreamingMessage,
+  MAX_HYDRATED_MESSAGES,
+  parseAgentMessage,
+  readBoundedTailUtf8,
+  toJsonObject,
+  type StreamingMessageState,
+} from "./worker-protocol.ts";
+
+export { applyRpcMessageUpdate, parseAgentMessage, toJsonObject } from "./worker-protocol.ts";
 
 const MAX_STORED_STOPPED_WORKERS = 50;
-const MAX_HYDRATED_MESSAGES = 160;
 const MAX_TRACKED_ACTIVE_TOOLS = 64;
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 const VALID_WORKER_STATUSES = new Set<WorkerStatus>(["working", "waiting_input", "idle", "stopped", "error"]);
@@ -78,6 +89,10 @@ export function summarizeWorkerCounts(workers: readonly WorkerRecord[]): WorkerC
       case "stopped":
         stopped++;
         break;
+      default: {
+        const exhaustive: never = w.status;
+        throw new Error(`Unhandled worker status: ${String(exhaustive)}`);
+      }
     }
   }
   const active = working + waitingInput;
@@ -127,6 +142,8 @@ export interface ActiveToolSnapshot {
 }
 
 export interface WorkerLiveSnapshot {
+  /** Monotonic stream sequence number as of this snapshot; events with `seq <= snapshot.seq` are already reflected. */
+  seq: number;
   record: WorkerRecord;
   streamingMessage?: AssistantMessage;
   activeTools: ActiveToolSnapshot[];
@@ -134,7 +151,7 @@ export interface WorkerLiveSnapshot {
   queuedFollowUp: string[];
 }
 
-export type WorkerStreamEvent =
+export type WorkerStreamEventPayload =
   | { type: "agent_start"; record: WorkerRecord }
   | { type: "message_start"; message: AgentMessage }
   | { type: "message_update"; message: AssistantMessage; subType?: string }
@@ -150,19 +167,17 @@ export type WorkerStreamEvent =
   | { type: "status"; record: WorkerRecord }
   | { type: "supervisor_shutdown" };
 
+export type WorkerStreamEvent = WorkerStreamEventPayload & { seq: number };
+
 export type WorkerStreamListener = (event: WorkerStreamEvent) => void;
-
-type AssistantContentBlock = TextContent | ThinkingContent | ToolCall;
-
-interface StreamingMessageState {
-  base: Omit<AssistantMessage, "content">;
-  blocks: Map<number, AssistantContentBlock>;
-  toolJson: Map<number, string>;
-}
 
 interface UserAttachment {
   driving: boolean;
+  /** Set when a competing bot mutation was rejected while owner was driving so detach hands back cleanly. */
+  botBlockedWhileDriving: boolean;
+  /** Set when a needs_input dialog arrived while user was attached and wasn't yet sent to bot. */
   heldDialogRequestId?: string;
+  /** Set when worker settled/errored/paused while user was driving (flushed once on detach). */
   pendingHandback?: {
     kind: "done" | "paused" | "problem";
     detail?: string;
@@ -190,348 +205,6 @@ interface LiveWorker {
   activeTools: Map<string, ActiveToolSnapshot>;
   queuedSteering: string[];
   queuedFollowUp: string[];
-}
-
-function emptyUsage(): Usage {
-  return {
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  };
-}
-
-function parseUsage(raw: unknown): Usage {
-  if (!isPlainObject(raw)) return emptyUsage();
-  const cost = isPlainObject(raw.cost) ? raw.cost : {};
-  return {
-    input: typeof raw.input === "number" ? raw.input : 0,
-    output: typeof raw.output === "number" ? raw.output : 0,
-    cacheRead: typeof raw.cacheRead === "number" ? raw.cacheRead : 0,
-    cacheWrite: typeof raw.cacheWrite === "number" ? raw.cacheWrite : 0,
-    totalTokens: typeof raw.totalTokens === "number" ? raw.totalTokens : 0,
-    cost: {
-      input: typeof cost.input === "number" ? cost.input : 0,
-      output: typeof cost.output === "number" ? cost.output : 0,
-      cacheRead: typeof cost.cacheRead === "number" ? cost.cacheRead : 0,
-      cacheWrite: typeof cost.cacheWrite === "number" ? cost.cacheWrite : 0,
-      total: typeof cost.total === "number" ? cost.total : 0,
-    },
-  };
-}
-
-function toJsonValue(raw: unknown): JsonValue | undefined {
-  if (raw === null || typeof raw === "string" || typeof raw === "boolean") return raw;
-  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
-  if (Array.isArray(raw)) {
-    const out: JsonValue[] = [];
-    for (const item of raw) {
-      const converted = toJsonValue(item);
-      out.push(converted === undefined ? null : converted);
-    }
-    return out;
-  }
-  if (isPlainObject(raw)) {
-    return toJsonObject(raw);
-  }
-  return undefined;
-}
-
-function toJsonObject(raw: unknown): JsonObject {
-  const out: JsonObject = {};
-  if (!isPlainObject(raw)) return out;
-  for (const [k, v] of Object.entries(raw)) {
-    const converted = toJsonValue(v);
-    if (converted !== undefined) out[k] = converted;
-  }
-  return out;
-}
-
-function parseAssistantBlock(raw: unknown): AssistantContentBlock | undefined {
-  if (!isPlainObject(raw) || typeof raw.type !== "string") return undefined;
-  if (raw.type === "text" && typeof raw.text === "string") {
-    return {
-      type: "text",
-      text: raw.text,
-      ...(typeof raw.textSignature === "string" ? { textSignature: raw.textSignature } : {}),
-    };
-  }
-  if (raw.type === "thinking" && typeof raw.thinking === "string") {
-    return {
-      type: "thinking",
-      thinking: raw.thinking,
-      ...(typeof raw.thinkingSignature === "string" ? { thinkingSignature: raw.thinkingSignature } : {}),
-      ...(typeof raw.redacted === "boolean" ? { redacted: raw.redacted } : {}),
-    };
-  }
-  if (raw.type === "toolCall" && typeof raw.id === "string" && typeof raw.name === "string") {
-    return {
-      type: "toolCall",
-      id: raw.id,
-      name: raw.name,
-      arguments: toJsonObject(raw.arguments),
-      ...(typeof raw.thoughtSignature === "string" ? { thoughtSignature: raw.thoughtSignature } : {}),
-    };
-  }
-  return undefined;
-}
-
-/** Validates raw wire/persisted JSON into a typed `AgentMessage` (`user`, `assistant`, or `toolResult`). */
-export function parseAgentMessage(raw: unknown): AgentMessage | undefined {
-  if (!isPlainObject(raw) || typeof raw.role !== "string") return undefined;
-  const timestamp = typeof raw.timestamp === "number" ? raw.timestamp : Date.now();
-
-  if (raw.role === "user") {
-    if (typeof raw.content === "string") {
-      const msg: UserMessage = { role: "user", content: raw.content, timestamp };
-      return msg;
-    }
-    if (Array.isArray(raw.content)) {
-      const blocks: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [];
-      for (const b of raw.content) {
-        if (!isPlainObject(b)) continue;
-        if (b.type === "text" && typeof b.text === "string") {
-          blocks.push({ type: "text", text: b.text });
-        } else if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
-          blocks.push({ type: "image", data: b.data, mimeType: b.mimeType });
-        }
-      }
-      const msg: UserMessage = { role: "user", content: blocks, timestamp };
-      return msg;
-    }
-    return undefined;
-  }
-
-  if (raw.role === "assistant") {
-    const content: AssistantContentBlock[] = [];
-    if (Array.isArray(raw.content)) {
-      for (const item of raw.content) {
-        const block = parseAssistantBlock(item);
-        if (block) content.push(block);
-      }
-    } else if (typeof raw.content === "string" && raw.content.length > 0) {
-      content.push({ type: "text", text: raw.content });
-    }
-    const stopReason =
-      raw.stopReason === "stop" ||
-      raw.stopReason === "length" ||
-      raw.stopReason === "toolUse" ||
-      raw.stopReason === "error" ||
-      raw.stopReason === "aborted"
-        ? raw.stopReason
-        : "stop";
-    const msg: AssistantMessage = {
-      role: "assistant",
-      content,
-      api: typeof raw.api === "string" ? raw.api : "unknown",
-      provider: typeof raw.provider === "string" ? raw.provider : "unknown",
-      model: typeof raw.model === "string" ? raw.model : "unknown",
-      usage: parseUsage(raw.usage),
-      stopReason,
-      timestamp,
-      ...(typeof raw.errorMessage === "string" ? { errorMessage: raw.errorMessage } : {}),
-    };
-    return msg;
-  }
-
-  if (raw.role === "toolResult" && typeof raw.toolCallId === "string" && typeof raw.toolName === "string") {
-    const content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [];
-    if (Array.isArray(raw.content)) {
-      for (const b of raw.content) {
-        if (!isPlainObject(b)) continue;
-        if (b.type === "text" && typeof b.text === "string") {
-          content.push({ type: "text", text: b.text });
-        } else if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
-          content.push({ type: "image", data: b.data, mimeType: b.mimeType });
-        }
-      }
-    } else if (typeof raw.content === "string") {
-      content.push({ type: "text", text: raw.content });
-    }
-    const details = raw.details !== undefined ? toJsonValue(raw.details) : undefined;
-    const msg: ToolResultMessage = {
-      role: "toolResult",
-      toolCallId: raw.toolCallId,
-      toolName: raw.toolName,
-      content,
-      ...(details !== undefined ? { details } : {}),
-      isError: raw.isError === true,
-      timestamp,
-    };
-    return msg;
-  }
-
-  return undefined;
-}
-
-function createStreamingState(initial?: AssistantMessage): StreamingMessageState {
-  const blocks = new Map<number, AssistantContentBlock>();
-  if (initial) {
-    initial.content.forEach((block, idx) => {
-      blocks.set(idx, { ...block });
-    });
-  }
-  const base: Omit<AssistantMessage, "content"> = initial
-    ? {
-        role: "assistant",
-        api: initial.api,
-        provider: initial.provider,
-        model: initial.model,
-        usage: initial.usage,
-        stopReason: initial.stopReason,
-        timestamp: initial.timestamp,
-        ...(initial.errorMessage !== undefined ? { errorMessage: initial.errorMessage } : {}),
-      }
-    : {
-        role: "assistant",
-        api: "unknown",
-        provider: "unknown",
-        model: "unknown",
-        usage: emptyUsage(),
-        stopReason: "stop",
-        timestamp: Date.now(),
-      };
-  return { base, blocks, toolJson: new Map() };
-}
-
-function materializeStreamingMessage(state: StreamingMessageState): AssistantMessage {
-  const orderedKeys = [...state.blocks.keys()].sort((a, b) => a - b);
-  const content: AssistantContentBlock[] = [];
-  for (const key of orderedKeys) {
-    const block = state.blocks.get(key);
-    if (block) content.push(block.type === "toolCall" ? { ...block, arguments: { ...block.arguments } } : { ...block });
-  }
-  return {
-    ...state.base,
-    content,
-  };
-}
-
-/**
- * Pure accumulator for Pi RPC delta-only `message_update` records (`docs/json.md`).
- * Reconstructs a valid cumulative `AssistantMessage` without sparse array holes.
- */
-export function applyRpcMessageUpdate(
-  current: StreamingMessageState | undefined,
-  rawEvent: Record<string, unknown>,
-): { state: StreamingMessageState; message: AssistantMessage; subType?: string } {
-  const state = current ?? createStreamingState();
-  if (isPlainObject(rawEvent.usage)) {
-    state.base = { ...state.base, usage: parseUsage(rawEvent.usage) };
-  }
-
-  // Some SDK-shaped events carry a cumulative message snapshot directly; absorb it if present.
-  if (isPlainObject(rawEvent.message) && rawEvent.message.role === "assistant") {
-    const parsed = parseAgentMessage(rawEvent.message);
-    if (parsed && parsed.role === "assistant") {
-      const nextState = createStreamingState(parsed);
-      const sub = isPlainObject(rawEvent.assistantMessageEvent) && typeof rawEvent.assistantMessageEvent.type === "string"
-        ? rawEvent.assistantMessageEvent.type
-        : undefined;
-      return { state: nextState, message: parsed, ...(sub ? { subType: sub } : {}) };
-    }
-  }
-
-  const sub = isPlainObject(rawEvent.assistantMessageEvent) ? rawEvent.assistantMessageEvent : undefined;
-  const subType = sub && typeof sub.type === "string" ? sub.type : undefined;
-  if (!sub || !subType) {
-    return { state, message: materializeStreamingMessage(state) };
-  }
-
-  const idx = typeof sub.contentIndex === "number" && Number.isInteger(sub.contentIndex) && sub.contentIndex >= 0
-    ? sub.contentIndex
-    : 0;
-
-  switch (subType) {
-    case "text_start": {
-      state.blocks.set(idx, { type: "text", text: "" });
-      break;
-    }
-    case "text_delta": {
-      const delta = typeof sub.delta === "string" ? sub.delta : "";
-      const prev = state.blocks.get(idx);
-      const prevText = prev?.type === "text" ? prev.text : "";
-      state.blocks.set(idx, { type: "text", text: prevText + delta });
-      break;
-    }
-    case "text_end": {
-      const content = typeof sub.content === "string" ? sub.content : undefined;
-      if (content !== undefined) {
-        state.blocks.set(idx, { type: "text", text: content });
-      }
-      break;
-    }
-    case "thinking_start": {
-      state.blocks.set(idx, { type: "thinking", thinking: "" });
-      break;
-    }
-    case "thinking_delta": {
-      const delta = typeof sub.delta === "string" ? sub.delta : "";
-      const prev = state.blocks.get(idx);
-      const prevThinking = prev?.type === "thinking" ? prev.thinking : "";
-      state.blocks.set(idx, { type: "thinking", thinking: prevThinking + delta });
-      break;
-    }
-    case "thinking_end": {
-      const content = typeof sub.content === "string" ? sub.content : undefined;
-      if (content !== undefined) {
-        state.blocks.set(idx, { type: "thinking", thinking: content });
-      }
-      break;
-    }
-    case "toolcall_start": {
-      const id = typeof sub.id === "string" && sub.id.length > 0 ? sub.id : `tc-${idx}`;
-      const name = typeof sub.toolName === "string" && sub.toolName.length > 0 ? sub.toolName : "tool";
-      state.blocks.set(idx, { type: "toolCall", id, name, arguments: {} });
-      state.toolJson.set(idx, "");
-      break;
-    }
-    case "toolcall_delta": {
-      const delta = typeof sub.delta === "string" ? sub.delta : "";
-      const prev = state.blocks.get(idx);
-      const accumulated = (state.toolJson.get(idx) ?? "") + delta;
-      state.toolJson.set(idx, accumulated);
-      if (prev?.type === "toolCall") {
-        try {
-          const parsed: unknown = JSON.parse(accumulated);
-          if (isPlainObject(parsed)) {
-            state.blocks.set(idx, { ...prev, arguments: toJsonObject(parsed) });
-          }
-        } catch {
-          // Incomplete JSON chunk while arguments are still streaming; wait for more deltas or toolcall_end.
-        }
-      }
-      break;
-    }
-    case "toolcall_end": {
-      const toolCall = parseAssistantBlock(sub.toolCall);
-      if (toolCall?.type === "toolCall") {
-        state.blocks.set(idx, toolCall);
-      }
-      state.toolJson.delete(idx);
-      break;
-    }
-    case "done": {
-      const parsed = parseAgentMessage(sub.message);
-      if (parsed && parsed.role === "assistant") {
-        const nextState = createStreamingState(parsed);
-        return { state: nextState, message: parsed, subType };
-      }
-      break;
-    }
-    case "error": {
-      const parsed = parseAgentMessage(sub.error);
-      if (parsed && parsed.role === "assistant") {
-        const nextState = createStreamingState(parsed);
-        return { state: nextState, message: parsed, subType };
-      }
-      break;
-    }
-  }
-
-  return { state, message: materializeStreamingMessage(state), subType };
 }
 
 function extractAssistantText(message: unknown): string {
@@ -627,12 +300,12 @@ export function readWorkerRecords(
   }
 }
 
-/** Reads recent user/assistant messages from a persisted Pi v3 JSONL session file (compact text summary for `bot_session read`). */
+/** Reads recent user/assistant messages from a persisted Pi v3 JSONL session file (bounded tail read for `bot_session read`). */
 export function readSessionTranscriptTail(sessionFile: string, tailMessages = 10): Array<{ role: string; text: string; timestamp?: string }> {
-  if (!existsSync(sessionFile)) return [];
-  const raw = readFileSync(sessionFile, "utf8");
+  const tail = readBoundedTailUtf8(sessionFile);
+  if (!tail) return [];
   const out: Array<{ role: string; text: string; timestamp?: string }> = [];
-  for (const line of raw.split("\n")) {
+  for (const line of tail.text.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
@@ -651,14 +324,14 @@ export function readSessionTranscriptTail(sessionFile: string, tailMessages = 10
 }
 
 /**
- * Reads structured `AgentMessage[]` (`user`, `assistant`, `toolResult`) from a persisted Pi v3 JSONL
- * session file for rich console hydration and read-only tailing.
+ * Reads structured `AgentMessage[]` (`user`, `assistant`, `toolResult`) from the bounded tail of a
+ * persisted Pi v3 JSONL session file for rich console hydration.
  */
 export function readSessionMessages(sessionFile: string, maxMessages = MAX_HYDRATED_MESSAGES): AgentMessage[] {
-  if (!existsSync(sessionFile)) return [];
-  const raw = readFileSync(sessionFile, "utf8");
+  const tail = readBoundedTailUtf8(sessionFile);
+  if (!tail) return [];
   const out: AgentMessage[] = [];
-  for (const line of raw.split("\n")) {
+  for (const line of tail.text.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
@@ -725,6 +398,14 @@ function formatDialogDelivery(rec: WorkerRecord, dialog: PendingWorkerDialog): s
   return details.join("\n");
 }
 
+function setActiveTool(worker: LiveWorker, snap: ActiveToolSnapshot): void {
+  if (!worker.activeTools.has(snap.toolCallId) && worker.activeTools.size >= MAX_TRACKED_ACTIVE_TOOLS) {
+    const oldest = worker.activeTools.keys().next().value;
+    if (oldest !== undefined) worker.activeTools.delete(oldest);
+  }
+  worker.activeTools.set(snap.toolCallId, snap);
+}
+
 export class WorkerSupervisor {
   private readonly store: BotStore;
   private readonly botId: string;
@@ -741,6 +422,7 @@ export class WorkerSupervisor {
   private readonly records = new Map<string, WorkerRecord>();
   private readonly listeners = new Map<string, Set<WorkerStreamListener>>();
   private readonly userAttachments = new Map<string, UserAttachment>();
+  private streamSeq = 0;
   private quietTimer: ReturnType<typeof setInterval> | undefined;
   private closed = false;
 
@@ -803,9 +485,11 @@ export class WorkerSupervisor {
     };
   }
 
-  private emitStream(workerId: string, event: WorkerStreamEvent): void {
+  private emitStream(workerId: string, payload: WorkerStreamEventPayload): void {
+    const seq = ++this.streamSeq;
     const set = this.listeners.get(workerId);
     if (!set || set.size === 0) return;
+    const event: WorkerStreamEvent = { ...payload, seq };
     for (const listener of [...set]) {
       try {
         listener(event);
@@ -819,6 +503,7 @@ export class WorkerSupervisor {
     const worker = this.live.get(workerId);
     if (!worker) return undefined;
     return {
+      seq: this.streamSeq,
       record: { ...worker.record },
       ...(worker.streaming ? { streamingMessage: materializeStreamingMessage(worker.streaming) } : {}),
       activeTools: [...worker.activeTools.values()].map((t) => ({ ...t })),
@@ -837,7 +522,7 @@ export class WorkerSupervisor {
         if (isPlainObject(data) && Array.isArray(data.messages)) {
           const parsed: AgentMessage[] = [];
           for (const item of data.messages) {
-            const msg = parseAgentMessage(item);
+            const msg = parseAgentMessage(item, this.now());
             if (msg) parsed.push(msg);
           }
           return parsed.slice(-Math.max(1, maxMessages));
@@ -852,11 +537,7 @@ export class WorkerSupervisor {
   async clearWorkerQueue(workerId: string): Promise<{ steering: string[]; followUp: string[] }> {
     const worker = this.live.get(workerId);
     if (!worker) return { steering: [], followUp: [] };
-    const data = await this.sendRpcCommand(
-      worker,
-      { type: "clear_queue" },
-      5_000,
-    );
+    const data = await this.sendRpcCommand(worker, { type: "clear_queue" }, 5_000);
     const steering = isPlainObject(data) && Array.isArray(data.steering) ? data.steering.map(String) : [];
     const followUp = isPlainObject(data) && Array.isArray(data.followUp) ? data.followUp.map(String) : [];
     worker.queuedSteering = [];
@@ -868,7 +549,7 @@ export class WorkerSupervisor {
   /** Marks that the owner has opened the live console for `workerId` (starts in passive watch mode). */
   attachUser(workerId: string): void {
     if (!this.userAttachments.has(workerId)) {
-      this.userAttachments.set(workerId, { driving: false });
+      this.userAttachments.set(workerId, { driving: false, botBlockedWhileDriving: false });
     }
   }
 
@@ -878,7 +559,7 @@ export class WorkerSupervisor {
     if (existing) {
       existing.driving = true;
     } else {
-      this.userAttachments.set(workerId, { driving: true });
+      this.userAttachments.set(workerId, { driving: true, botBlockedWhileDriving: false });
     }
   }
 
@@ -887,9 +568,10 @@ export class WorkerSupervisor {
   }
 
   /**
-   * Detaches the owner's console cleanly. Flushes any unanswered held `needs_input` dialog to the
-   * parent bot immediately so dialogs are never stranded, or flushes one concise handback summary
-   * if the worker settled/paused/errored while the owner was actively driving it.
+   * Detaches the owner's console cleanly. Flushes any unanswered `needs_input` dialog to the
+   * parent bot immediately (whether newly held while open or left pending after driving/blocking
+   * the bot), or flushes one concise handback summary if the worker settled/paused/errored while
+   * the owner was actively driving it.
    */
   detachUser(workerId: string): void {
     const att = this.userAttachments.get(workerId);
@@ -898,11 +580,16 @@ export class WorkerSupervisor {
     const rec = this.records.get(workerId);
     if (!rec) return;
 
-    if (rec.pendingDialog && att.heldDialogRequestId === rec.pendingDialog.requestId) {
-      const label = rec.label ?? rec.workerId;
-      this.deliver(formatDialogDelivery(rec, rec.pendingDialog));
-      this.notifier.notify(`Pi worker needs input (${label})`, rec.pendingDialog.title ?? rec.pendingDialog.message ?? rec.pendingDialog.method);
-      return;
+    if (rec.pendingDialog) {
+      const wasHeld = att.heldDialogRequestId === rec.pendingDialog.requestId;
+      if (wasHeld || att.driving || att.botBlockedWhileDriving) {
+        const label = rec.label ?? rec.workerId;
+        this.deliver(formatDialogDelivery(rec, rec.pendingDialog));
+        if (wasHeld) {
+          this.notifier.notify(`Pi worker needs input (${label})`, rec.pendingDialog.title ?? rec.pendingDialog.message ?? rec.pendingDialog.method);
+        }
+        return;
+      }
     }
 
     if (att.driving && att.pendingHandback) {
@@ -924,6 +611,8 @@ export class WorkerSupervisor {
 
   private assertNotOwnerDriving(workerId: string, caller: WorkerMutationCaller): void {
     if (caller === "bot" && this.isUserDriving(workerId)) {
+      const att = this.userAttachments.get(workerId);
+      if (att) att.botBlockedWhileDriving = true;
       throw new ValidationError(
         `Owner is currently interacting with worker "${workerId}" in the console; wait until they close it.`,
       );
@@ -1039,14 +728,19 @@ export class WorkerSupervisor {
     child.on("error", (err) => {
       if (worker.settled) return;
       worker.settled = true;
+      const hadDialog = Boolean(record.pendingDialog);
       worker.streaming = undefined;
       worker.activeTools.clear();
+      worker.queuedSteering = [];
+      worker.queuedFollowUp = [];
       this.rejectAllPending(worker, err);
       this.live.delete(record.workerId);
       record.status = "error";
       record.lastError = err.message;
       record.pendingDialog = undefined;
       this.touch(record);
+      if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
+      this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
       this.emitStream(record.workerId, { type: "notice", level: "error", text: `Failed to spawn Pi RPC worker: ${err.message}` });
       if (!this.closed) {
         const att = this.userAttachments.get(record.workerId);
@@ -1063,6 +757,7 @@ export class WorkerSupervisor {
     child.on("close", (code, signal) => {
       if (worker.settled) return;
       worker.settled = true;
+      const hadDialog = Boolean(record.pendingDialog);
       worker.streaming = undefined;
       worker.activeTools.clear();
       worker.queuedSteering = [];
@@ -1080,6 +775,8 @@ export class WorkerSupervisor {
       if (worker.stopping || this.closed) {
         record.status = "stopped";
         this.touch(record);
+        if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
+        this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
         return;
       }
       if (code !== 0 || wasWorking) {
@@ -1087,6 +784,8 @@ export class WorkerSupervisor {
         record.status = "error";
         record.lastError = errDetail;
         this.touch(record);
+        if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
+        this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
         this.emitStream(record.workerId, { type: "notice", level: "error", text: stripControlChars(errDetail) });
         if (att?.driving) {
           att.pendingHandback = { kind: "problem", detail: errDetail };
@@ -1098,6 +797,8 @@ export class WorkerSupervisor {
       } else {
         record.status = "stopped";
         this.touch(record);
+        if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
+        this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
       }
     });
 
@@ -1159,10 +860,10 @@ export class WorkerSupervisor {
     }
 
     if (event.type === "message_start" && isPlainObject(event.message)) {
-      const parsed = parseAgentMessage(event.message);
+      const parsed = parseAgentMessage(event.message, this.now());
       if (parsed) {
         if (parsed.role === "assistant") {
-          worker.streaming = createStreamingState(parsed);
+          worker.streaming = createStreamingState(parsed, this.now());
         }
         this.emitStream(rec.workerId, { type: "message_start", message: parsed });
       }
@@ -1170,7 +871,7 @@ export class WorkerSupervisor {
     }
 
     if (event.type === "message_update") {
-      const updated = applyRpcMessageUpdate(worker.streaming, event);
+      const updated = applyRpcMessageUpdate(worker.streaming, event, this.now());
       worker.streaming = updated.state;
       this.emitStream(rec.workerId, {
         type: "message_update",
@@ -1181,7 +882,7 @@ export class WorkerSupervisor {
     }
 
     if (event.type === "message_end" && isPlainObject(event.message)) {
-      const parsed = parseAgentMessage(event.message);
+      const parsed = parseAgentMessage(event.message, this.now());
       if (event.message.role === "assistant") {
         worker.streaming = undefined;
         const text = extractAssistantText(event.message);
@@ -1200,11 +901,7 @@ export class WorkerSupervisor {
     }
 
     if (event.type === "tool_execution_start" && typeof event.toolCallId === "string" && typeof event.toolName === "string") {
-      if (worker.activeTools.size >= MAX_TRACKED_ACTIVE_TOOLS) {
-        const oldest = worker.activeTools.keys().next().value;
-        if (oldest !== undefined) worker.activeTools.delete(oldest);
-      }
-      worker.activeTools.set(event.toolCallId, {
+      setActiveTool(worker, {
         toolCallId: event.toolCallId,
         toolName: event.toolName,
         args: event.args,
@@ -1224,7 +921,7 @@ export class WorkerSupervisor {
       if (prev) {
         prev.partialResult = event.partialResult;
       } else {
-        worker.activeTools.set(event.toolCallId, {
+        setActiveTool(worker, {
           toolCallId: event.toolCallId,
           toolName: event.toolName,
           args: event.args,
@@ -1454,7 +1151,12 @@ export class WorkerSupervisor {
         }
       }
     } catch (error) {
-      rec.status = rollbackStatus;
+      // Never resurrect a settled/dead child process back to "idle" or "working" in workerCounts().
+      if (!worker.settled && this.live.get(rec.workerId) === worker) {
+        rec.status = rollbackStatus;
+      } else if (rec.status !== "stopped") {
+        rec.status = "error";
+      }
       rec.lastError = error instanceof Error ? error.message : String(error);
       this.touch(rec);
       if (terminateOnFailure) {

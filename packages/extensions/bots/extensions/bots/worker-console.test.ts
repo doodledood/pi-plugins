@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, stripTerminalSequences, TUI_KEYBINDINGS, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { answerWorkerDialogWithUi, executePanelAction, type BotCommandsHandle } from "./commands.ts";
 import { sendInboxMessage } from "./inbox.ts";
 import { formatStatusBadge, STATUS_BADGE_MAX_WIDTH, STATUS_KEY } from "./index.ts";
 import { BotLockManager } from "./locks.ts";
@@ -147,6 +148,28 @@ function startRun(promptText) {
     send({ type: "tool_execution_start", toolCallId: "tc-live", toolName: "bash", args: { command: "echo hi" } });
     send({ type: "tool_execution_update", toolCallId: "tc-live", toolName: "bash", args: { command: "echo hi" }, partialResult: { content: [{ type: "text", text: "running..." }] } });
     const t = setTimeout(() => {}, 60_000);
+    pendingTimers.push(t);
+    return;
+  }
+
+  if (promptText.includes("ASK_INPUT_DIALOG")) {
+    waitingDialog = { id: "dlg-input-1", method: "input" };
+    send({
+      type: "extension_ui_request",
+      id: "dlg-input-1",
+      method: "input",
+      title: "Target release branch",
+      placeholder: "release/v1.0",
+    });
+    return;
+  }
+
+  if (promptText.includes("CRASH_WITH_TOOL")) {
+    send({ type: "tool_execution_start", toolCallId: "tc-crash", toolName: "bash", args: { command: "psql -f migrate.sql" } });
+    const t = setTimeout(() => {
+      process.stderr.write("worker segfault\\n");
+      process.exit(1);
+    }, 120);
     pendingTimers.push(t);
     return;
   }
@@ -381,33 +404,44 @@ test("AC-2.1/AC-2.2: formatStatusBadge, summarizeWorkerCounts, and sortWorkersAc
     if (sc.paused > 0) assert.match(badge, new RegExp(`${sc.paused}(?: paused|p)`), `paused alert preserved: ${badge}`);
     if (active > 0) assert.match(badge, new RegExp(`${active}(?: active|a)`), `active count preserved: ${badge}`);
   }
+    assert.equal(
+      formatStatusBadge("Orch", { working: 8, waitingInput: 4, idle: 0, active: 12, live: 12, stopped: 0, error: 0, total: 12 }, 2),
+      "bot:Orch · 12 active (4 input) · 2 paused",
+      "short bot name (<6 cells) keeps full readable input/paused labels when fitting <=42 cells",
+    );
+    assert.equal(
+      formatStatusBadge("Builder", { working: 1, waitingInput: 1, idle: 0, active: 2, live: 2, stopped: 0, error: 0, total: 2 }, 1),
+      "bot:Builder · 2 active (1in) · 1p",
+      "medium bot name stays whole before compacting (1in) · 1p",
+    );
 });
 
-test("AC-1.2: applyRpcMessageUpdate reconstructs sparse thinking, text, and chunked toolcall deltas cleanly", () => {
-  let acc = applyRpcMessageUpdate(undefined, {
+test("AC-1.2: applyRpcMessageUpdate is pure (no input mutation) and reconstructs sparse thinking, text, and chunked toolcall deltas cleanly", () => {
+  const acc0 = applyRpcMessageUpdate(undefined, {
     assistantMessageEvent: { type: "thinking_start", contentIndex: 0 },
-  });
-  acc = applyRpcMessageUpdate(acc.state, {
+  }, 1000);
+  const acc1 = applyRpcMessageUpdate(acc0.state, {
     assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "plan " },
-  });
-  acc = applyRpcMessageUpdate(acc.state, {
+  }, 1000);
+  assert.deepEqual(acc0.state.blocks.get(0), { type: "thinking", thinking: "" }, "applyRpcMessageUpdate must not mutate prior state");
+  let acc = applyRpcMessageUpdate(acc1.state, {
     assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "step 1" },
-  });
+  }, 1000);
   acc = applyRpcMessageUpdate(acc.state, {
     assistantMessageEvent: { type: "text_delta", contentIndex: 2, delta: "hello " },
-  });
+  }, 1000);
   acc = applyRpcMessageUpdate(acc.state, {
     assistantMessageEvent: { type: "text_delta", contentIndex: 2, delta: "world" },
-  });
+  }, 1000);
   acc = applyRpcMessageUpdate(acc.state, {
     assistantMessageEvent: { type: "toolcall_start", contentIndex: 3, id: "call-9", toolName: "read" },
-  });
+  }, 1000);
   acc = applyRpcMessageUpdate(acc.state, {
     assistantMessageEvent: { type: "toolcall_delta", contentIndex: 3, delta: '{"path":' },
-  });
+  }, 1000);
   acc = applyRpcMessageUpdate(acc.state, {
     assistantMessageEvent: { type: "toolcall_delta", contentIndex: 3, delta: '"README.md"}' },
-  });
+  }, 1000);
   assert.equal(acc.message.content.length, 3, "sparse content indices collapse without undefined holes");
   assert.deepEqual(acc.message.content[0], { type: "thinking", thinking: "plan step 1" });
   assert.deepEqual(acc.message.content[1], { type: "text", text: "hello world" });
@@ -468,8 +502,7 @@ test("AC-1.1: opening a worker via /bots keeps the bot locked, triggers ticking,
         customCount++;
         const tui = makeFakeTui(30, 100);
         const kb = makeKeybindings();
-        const hideLog: boolean[] = [];
-        customOpts?.onHandle?.({ setHidden: (v: boolean) => hideLog.push(v) });
+        customOpts?.onHandle?.({ setHidden: () => {} });
         if (customCount === 1) {
           // /bots panel: press `w` (jump straight to Workers tab) then Enter (open_worker)!
           await new Promise<void>((resolvePanel) => {
@@ -598,13 +631,18 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
       return "r3";
     });
     await new Promise((r) => setTimeout(r, 15));
+    assert.equal(coord.getHideDepth(), 3, "hide depth reflects all queued overlapping dialogs synchronously");
     assert.deepEqual(events, ["hide", "dlg1-start"], "overlapping dialogs must wait in FIFO queue without running concurrently");
     releaseFirst();
     assert.equal(await p1, "r1");
     await assert.rejects(p2, /dlg2-boom/);
     assert.equal(await p3, "r3");
     assert.equal(coord.getHideDepth(), 0, "hide depth returns strictly to 0 after errors");
-    assert.deepEqual(events, ["hide", "dlg1-start", "dlg1-end", "show", "hide", "dlg2-start", "show", "hide", "dlg3-start", "show"]);
+    assert.deepEqual(
+      events,
+      ["hide", "dlg1-start", "dlg1-end", "dlg2-start", "dlg3-start", "show"],
+      "overlay stays continuously hidden across overlapping queued dialogs with zero flash",
+    );
     unregister();
   }
 
@@ -634,7 +672,6 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
     const tui = makeFakeTui(32, 100);
     const kb = makeKeybindings();
     let closedCount = 0;
-    const dialogPrompts: string[] = [];
     const console1 = new WorkerConsoleOverlay({
       worker: supervisor!.getRecord(wLive.workerId)!,
       mode: {
@@ -642,10 +679,7 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
         supervisor: supervisor!,
         botName: "Orch",
         isBotRunning: () => true,
-        onAnswerDialog: async (d) => {
-          dialogPrompts.push(d.title ?? d.method);
-          return { value: "staging" };
-        },
+        onAnswerDialog: async () => ({ value: "staging" }),
       },
       tui,
       theme: ansiTheme,
@@ -653,11 +687,13 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
       onClose: () => closedCount++,
     });
 
+    await console1.ready;
     await waitUntil(() => console1.render(100).join("\n").includes("Part 1 live stream"), 3000);
     const hydratedFrame = stripTerminalSequences(console1.render(100).join("\n"));
     const occurrences = hydratedFrame.split("Part 1 live stream").length - 1;
     assert.equal(occurrences, 1, "mid-turn hydration must not duplicate in-flight streaming message");
     assert.match(hydratedFrame, /bot:Orch working/, "header shows live parent bot working state");
+    assert.doesNotMatch(hydratedFrame, /· driving/, "watch mode does not show driving tag before intervention");
 
     // Native mouse routing per ADR 20261014-use-pi-native-mouse-routing-for-overlays:
     assert.deepEqual(console1.handleMouse({ type: "wheel", wheelDelta: -3 } as any), { handled: true });
@@ -665,10 +701,13 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
     assert.equal(console1.handleMouse({ type: "press", button: "left" } as any), undefined, "press left unhandled for text selection");
     assert.equal(console1.handleMouse({ type: "drag", button: "left" } as any), undefined, "drag left unhandled for text selection");
 
-    // Steer (Enter) + follow-up (Alt+Enter) while streaming -> appears in queue -> Alt+Up dequeues back into editor!
+    // Steer (Enter) + follow-up (Alt+Enter) while streaming -> driving mode cue appears, queue updates, Alt+Up dequeues!
     for (const ch of "steer note") console1.handleInput(ch);
     console1.handleInput("\r");
     await waitUntil(() => console1.render(100).join("\n").includes("steer: steer note"), 3000);
+    const drivingFrame = stripTerminalSequences(console1.render(100).join("\n"));
+    assert.match(drivingFrame, /· driving/, "header shows unmistakable driving mode cue once owner intervenes");
+    assert.match(drivingFrame, /esc hand back/, "footer changes Esc hint to hand back while driving");
 
     // Owner is now driving -> ALL 5 bot-initiated mutations must be rejected!
     assert.equal(supervisor!.isUserDriving(wLive.workerId), true);
@@ -687,11 +726,11 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
     await waitUntil(() => !console1.render(100).join("\n").includes("steer: steer note"), 3000);
     assert.match(console1.render(100).join("\n"), /steer note/, "dequeued prompts restored to editor");
 
-    // Ctrl+O toggles tool expansion cleanly & explicit Ctrl+X aborts worker turn!
-    console1.handleInput("\x0f"); // Ctrl+O
+    // Explicit Ctrl+X aborts worker turn, and transient "Abort requested" clears once settled!
     const callsBeforeAbort = h.calls.length;
     console1.handleInput("\x18"); // Ctrl+X abort
     await waitUntil(() => supervisor!.getRecord(wLive.workerId)?.status === "idle", 4000);
+    assert.doesNotMatch(stripTerminalSequences(console1.render(100).join("\n")), /Abort requested/, "transient abort notice clears on settle");
     // While driving, intermediate paused handback is held until detach!
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(h.calls.length, callsBeforeAbort, "intermediate paused event held while owner is driving");
@@ -704,7 +743,30 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
       4000,
     );
 
-    // 3. Watch-mode needs_input: held while attached, flushed to bot on Esc if unanswered; OR answered directly by owner!
+    // 3. Watch-mode positive delivery (done reaches bot immediately) + needs_input held while watching & flushed on Esc + dialog answer race!
+    const watchCallsBefore = h.calls.length;
+    const watchConsole = new WorkerConsoleOverlay({
+      worker: supervisor!.getRecord(wLive.workerId)!,
+      mode: {
+        kind: "owned",
+        supervisor: supervisor!,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async () => ({ value: "staging" }),
+      },
+      tui,
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+    });
+    await watchConsole.ready;
+    await supervisor!.sendToWorker(wLive.workerId, "PASSIVE_WATCH_DONE");
+    await waitUntil(
+      () => h.calls.slice(watchCallsBefore).some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("REPLY:PASSIVE_WATCH_DONE")),
+      4000,
+    );
+    watchConsole.handleInput("\x1b");
+
     const callsBeforeDlg = h.calls.length;
     const console2 = new WorkerConsoleOverlay({
       worker: supervisor!.getRecord(wLive.workerId)!,
@@ -720,11 +782,19 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
       keybindings: kb,
       onClose: () => {},
     });
+    await console2.ready;
     await supervisor!.sendToWorker(wLive.workerId, "ASK_DIALOG");
     await waitUntil(() => supervisor!.getRecord(wLive.workerId)?.status === "waiting_input", 4000);
-    // Held while attached!
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(h.calls.length, callsBeforeDlg, "needs_input held while owner has console open");
+
+    // Typing text during a select dialog must NOT silently steer the worker!
+    for (const ch of "staging") console2.handleInput(ch);
+    console2.handleInput("\r");
+    const afterTypedSelect = stripTerminalSequences(console2.render(100).join("\n"));
+    assert.match(afterTypedSelect, /Pending select dialog/, "typed submit during select dialog warns instead of silently steering");
+    assert.equal(supervisor!.getRecord(wLive.workerId)?.status, "waiting_input");
+
     for (const width of [60, 100, 140]) {
       const rendered = console2.render(width);
       assertValidAnsiAndWidth(rendered, width, `dialog-banner@${width}`);
@@ -734,6 +804,43 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
     console2.handleInput("\x1b");
     await waitUntil(
       () => h.calls.slice(callsBeforeDlg).some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("needs_input")),
+      4000,
+    );
+
+    // Pre-dialog driving race + pre-existing pendingDialog handback on dismiss+close (CI-1 + INV-G7 #5)!
+    let releasePicker!: (ans: { value: string } | undefined) => void;
+    const consoleRace = new WorkerConsoleOverlay({
+      worker: supervisor!.getRecord(wLive.workerId)!,
+      mode: {
+        kind: "owned",
+        supervisor: supervisor!,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async () =>
+          await new Promise((r) => {
+            releasePicker = r;
+          }),
+      },
+      tui,
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+    });
+    await consoleRace.ready;
+    const callsBeforeRace = h.calls.length;
+    consoleRace.handleInput("\r"); // empty editor Enter opens picker and sets userDriving BEFORE awaiting!
+    assert.equal(supervisor!.isUserDriving(wLive.workerId), true, "userDriving activates before native dialog resolves");
+    await assert.rejects(
+      () => supervisor!.respondToDialog(wLive.workerId, "dlg-rich-1", { value: "production" }),
+      /Owner is currently interacting/,
+      "bot cannot race pending dialog while owner picker is open",
+    );
+    // Owner dismisses picker (undefined) and closes console -> MUST re-deliver needs_input so bot is never stranded!
+    releasePicker(undefined);
+    await new Promise((r) => setTimeout(r, 20));
+    consoleRace.handleInput("\x1b");
+    await waitUntil(
+      () => h.calls.slice(callsBeforeRace).some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("needs_input")),
       4000,
     );
 
@@ -752,13 +859,37 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
       keybindings: kb,
       onClose: () => {},
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await console3.ready;
     console3.handleInput("\x12"); // Ctrl+R answer dialog
     await waitUntil(() => supervisor!.getRecord(wLive.workerId)?.status === "idle", 4000);
     assert.match(supervisor!.getRecord(wLive.workerId)?.lastAssistantText ?? "", /DIALOG_OK:.*"value":"staging"/);
     console3.handleInput("\x1b");
 
-    // 4. Huge tool output stays bounded + stopped worker lazy-resume (no spawn on peek, spawns on send) + missing .jsonl error!
+    // Pending `input` dialog accepts typed text + Enter directly as dialog response!
+    await supervisor!.sendToWorker(wLive.workerId, "ASK_INPUT_DIALOG");
+    await waitUntil(() => supervisor!.getRecord(wLive.workerId)?.status === "waiting_input", 4000);
+    const inputConsole = new WorkerConsoleOverlay({
+      worker: supervisor!.getRecord(wLive.workerId)!,
+      mode: {
+        kind: "owned",
+        supervisor: supervisor!,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async () => undefined,
+      },
+      tui,
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+    });
+    await inputConsole.ready;
+    for (const ch of "release/v2.0") inputConsole.handleInput(ch);
+    inputConsole.handleInput("\r");
+    await waitUntil(() => supervisor!.getRecord(wLive.workerId)?.status === "idle", 4000);
+    assert.match(supervisor!.getRecord(wLive.workerId)?.lastAssistantText ?? "", /DIALOG_OK:.*"value":"release\/v2\.0"/);
+    inputConsole.handleInput("\x1b");
+
+    // 4. Huge tool output triggers truncation, Ctrl+O visibly expands tool output, wheel & PgUp scroll change viewport!
     await supervisor!.sendToWorker(wLive.workerId, "BIG_TOOL_AND_REPLY");
     await waitUntil(() => supervisor!.getRecord(wLive.workerId)?.lastAssistantText === "DONE:BIG_TOOL_AND_REPLY", 4000);
     await supervisor!.stopWorker(wLive.workerId);
@@ -773,13 +904,36 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
         isBotRunning: () => false,
         onAnswerDialog: async () => undefined,
       },
-      tui,
+      tui: makeFakeTui(32, 100),
       theme: ansiTheme,
       keybindings: kb,
       onClose: () => {},
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await stoppedConsole.ready;
     assert.equal(supervisor!.isLive(wLive.workerId), false, "opening stopped worker must NOT spawn process on peek");
+    const collapsedView = stripTerminalSequences(stoppedConsole.render(100).join("\n"));
+    // Verify steady state emits no double horizontal divider directly above editor.
+    assert.doesNotMatch(collapsedView, /├─+┤\n│ ─+ │/, "no double divider directly above editor when steady");
+    assert.match(collapsedView, /content truncated for display/, "oversized tool output is bounded with truncation marker");
+    assert.match(collapsedView, /more lines/, "collapsed tool output shows expand hint before Ctrl+O");
+    stoppedConsole.handleInput("\x0f"); // Ctrl+O expands tool output
+    const expandedView = stripTerminalSequences(stoppedConsole.render(100).join("\n"));
+    assert.notEqual(expandedView, collapsedView, "Ctrl+O visibly expands/changes tool output rendering");
+    assert.doesNotMatch(expandedView, /more lines/, "expanded tool output removes collapsed more-lines hint");
+    // Scroll to the top of the expanded huge tool output to verify MAX_PROJECTED_LINES projection cap!
+    stoppedConsole.scrollBy(10_000);
+    const expandedTop = stripTerminalSequences(stoppedConsole.render(100).join("\n"));
+    assert.match(expandedTop, /older worker transcript omitted/, "expanded multi-thousand-line output is capped at MAX_PROJECTED_LINES");
+    stoppedConsole.scrollBy(-10_000);
+
+    // Verify wheel scroll and PgUp/PgDn actually move the transcript viewport and show ↑ N older!
+    stoppedConsole.handleMouse({ type: "wheel", wheelDelta: -4 } as any);
+    const scrolledWheel = stripTerminalSequences(stoppedConsole.render(100).join("\n"));
+    assert.match(scrolledWheel, /↑ \d+ older · PgDn latest/, "mouse wheel scrolls up into older transcript lines");
+    stoppedConsole.handleInput("\x1b[6~"); // PageDown back to bottom
+    const backBottom = stripTerminalSequences(stoppedConsole.render(100).join("\n"));
+    assert.doesNotMatch(backBottom, /↑ \d+ older/, "PageDown returns viewport to latest lines");
+
     for (const width of [60, 100, 140]) {
       const rendered = stoppedConsole.render(width);
       assertValidAnsiAndWidth(rendered, width, `stopped-console@${width}`);
@@ -793,7 +947,9 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
     assert.equal(supervisor!.isLive(wLive.workerId), true);
     stoppedConsole.handleInput("\x1b");
 
-    // 5. Unowned read-only console (simulating other-bot tab AND non-bot tab) + live stat tailing!
+    // 5. Unowned read-only console + incremental live tail + owner-offline stop polling!
+    let ownerOnline = true;
+    let pollCalls = 0;
     const roConsole = new WorkerConsoleOverlay({
       worker: supervisor!.getRecord(wLive.workerId)!,
       mode: {
@@ -801,6 +957,10 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
         ownerBotId: "orch",
         ownerBotName: "Orch",
         ownerBotActive: true,
+        onPollRecord: () => {
+          pollCalls++;
+          return { record: supervisor!.getRecord(wLive.workerId), ownerBotActive: ownerOnline };
+        },
       },
       tui,
       theme: ansiTheme,
@@ -808,13 +968,13 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
       onClose: () => {},
       readOnlyPollMs: 40,
     });
+    await roConsole.ready;
     for (const width of [60, 100, 140]) {
       const roLines = roConsole.render(width);
       assertValidAnsiAndWidth(roLines, width, `readonly-console@${width}`);
       assert.match(roLines.join("\n"), /read-only/);
       assert.doesNotMatch(roLines.join("\n"), /enter send|enter steer/);
     }
-    // Appending a new message to the session file triggers stat-based live tail!
     appendFileSync(
       wLive.sessionFile,
       JSON.stringify({
@@ -827,9 +987,15 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
       "utf8",
     );
     await waitUntil(() => roConsole.render(100).join("\n").includes("LIVE_TAILED_UPDATE"), 2000);
+    // When owner bot goes offline, read-only banner updates and polling stops!
+    ownerOnline = false;
+    await waitUntil(() => stripTerminalSequences(roConsole.render(100).join("\n")).includes("/resume_bot orch"), 2000);
+    const pollsAtOffline = pollCalls;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(pollCalls, pollsAtOffline, "read-only timer stops once owning bot goes offline");
     roConsole.dispose();
 
-    // Missing sessionFile on stopped worker surfaces clear inline error instead of crashing.
+    // Missing sessionFile on stopped worker shows honest state, omits resume hint, and restores draft on error.
     await supervisor!.stopWorker(wLive.workerId);
     unlinkSync(wLive.sessionFile);
     const missingConsole = new WorkerConsoleOverlay({
@@ -846,13 +1012,22 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
       keybindings: kb,
       onClose: () => {},
     });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.match(missingConsole.render(100).join("\n"), /session file is missing/i);
+    await missingConsole.ready;
+    const missingFrame = stripTerminalSequences(missingConsole.render(100).join("\n"));
+    assert.match(missingFrame, /session file missing · cannot resume/i);
+    assert.match(missingFrame, /Worker session file not found on disk\./);
+    assert.doesNotMatch(missingFrame, /enter resume & send/);
+    // Draft is preserved if user tries to submit against a missing session file.
+    for (const ch of "keep my draft") missingConsole.handleInput(ch);
+    missingConsole.handleInput("\r");
+    await waitUntil(() => stripTerminalSequences(missingConsole.render(100).join("\n")).includes("keep my draft"), 1500);
     missingConsole.dispose();
 
-    // 6. Teardown cleanup: supervisor.stopAll() auto-closes any open WorkerConsoleOverlay!
+    // 6. Teardown cleanup: supervisor.stopAll() auto-closes open WorkerConsoleOverlay AND aborts active dialog signal!
     let autoClosedOnShutdown = false;
-    const wTear = await supervisor!.startWorker({ label: "teardown-check", prompt: "STREAM_STAY_OPEN" });
+    let dialogSignalAborted = false;
+    const wTear = await supervisor!.startWorker({ label: "teardown-check", prompt: "ASK_DIALOG" });
+    await waitUntil(() => supervisor!.getRecord(wTear.workerId)?.status === "waiting_input", 4000);
     const tearConsole = new WorkerConsoleOverlay({
       worker: supervisor!.getRecord(wTear.workerId)!,
       mode: {
@@ -860,7 +1035,13 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
         supervisor: supervisor!,
         botName: "Orch",
         isBotRunning: () => false,
-        onAnswerDialog: async () => undefined,
+        onAnswerDialog: async (_d, signal) =>
+          await new Promise((resolve) => {
+            signal.addEventListener("abort", () => {
+              dialogSignalAborted = true;
+              resolve(undefined);
+            });
+          }),
       },
       tui,
       theme: ansiTheme,
@@ -869,9 +1050,11 @@ test("AC-1.2/AC-1.3: live console mid-turn hydration, steer/follow-up/dequeue, d
         autoClosedOnShutdown = true;
       },
     });
-    assert.ok(tearConsole);
+    await tearConsole.ready;
+    tearConsole.handleInput("\x12"); // open pending dialog
     await h.dispose();
     assert.equal(autoClosedOnShutdown, true, "open WorkerConsoleOverlay must close cleanly on parent session_shutdown / stopAll");
+    assert.equal(dialogSignalAborted, true, "active native dialog AbortSignal aborts on supervisor stopAll");
   } finally {
     await h.dispose().catch(() => {});
     rmSync(root, { recursive: true, force: true });
@@ -1006,9 +1189,48 @@ test("AC-1.3: background bot tool approval hides an active worker console overla
       await nonBot.prompt("/bots");
       assert.equal(nonBotCustomCalls, 2);
       assert.match(nonBotConsoleRendered, /read-only/);
-      assert.match(nonBotConsoleRendered, /Owned by Orch in another tab/);
+      assert.match(nonBotConsoleRendered, /Active in another tab · tailing live/);
     } finally {
       await nonBot.dispose();
+    }
+
+    // Cross-bot tab (another active bot with its own live supervisor) opening Orch's worker also opens strictly read-only!
+    store.createBot({ id: "other", name: "Other", role: "Sibling bot", cwd: workspace });
+    let otherBotRendered = "";
+    let otherCustomCalls = 0;
+    const otherBot = await createBotHarness({
+      agentDir,
+      workspace,
+      sessionFile: getSingleBotPaths(agentDir, "other").session,
+      ui: {
+        onCustom: async (factory) => {
+          otherCustomCalls++;
+          const tui = makeFakeTui(30, 100);
+          const kb = makeKeybindings();
+          if (otherCustomCalls === 1) {
+            await new Promise<void>((resolvePanel) => {
+              const panel = factory(tui, ansiTheme, kb, () => resolvePanel()) as BotsPanel;
+              // Bot 0 is "orch" (sorted by id); press w -> Enter!
+              panel.handleInput("w");
+              panel.handleInput("\r");
+            });
+            return;
+          }
+          await new Promise<void>((resolveConsole) => {
+            const comp = factory(tui, ansiTheme, kb, () => resolveConsole()) as WorkerConsoleOverlay;
+            otherBotRendered = stripTerminalSequences(comp.render(100).join("\n"));
+            comp.handleInput("\x1b");
+          });
+        },
+      },
+    });
+    try {
+      await otherBot.prompt("/bots");
+      assert.equal(otherCustomCalls, 2);
+      assert.match(otherBotRendered, /read-only · Orch/);
+      assert.match(otherBotRendered, /Active in another tab · tailing live/);
+    } finally {
+      await otherBot.dispose();
     }
   } finally {
     await h.dispose();
@@ -1161,3 +1383,306 @@ export default function(pi: any) {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Regression checks: answerWorkerDialogWithUi all 4 methods, short-terminal dialog height cap, dead-child rollback safety, mid-turn crash queue restore, transcript eviction, and abort/stop panel actions", async () => {
+  // 1. answerWorkerDialogWithUi covers select, confirm, input (value / keep / cancel), editor (value / cancel), hasUI:false, and aborted signal.
+  const baseDialog = { requestId: "req-1", requestedAt: "2026-12-08T12:00:00Z" };
+  assert.equal(
+    await answerWorkerDialogWithUi({ hasUI: false } as any, "w1", { ...baseDialog, method: "select", options: ["a"] }),
+    undefined,
+  );
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(
+    await answerWorkerDialogWithUi({ hasUI: true, ui: {} } as any, "w1", { ...baseDialog, method: "select", options: ["a"] }, aborted.signal),
+    undefined,
+  );
+
+  // select: option / cancel / dismiss
+  assert.deepEqual(
+    await answerWorkerDialogWithUi(
+      { hasUI: true, ui: { select: async () => "staging" } } as any,
+      "w1",
+      { ...baseDialog, method: "select", title: "Env", options: ["staging", "prod"] },
+    ),
+    { value: "staging" },
+  );
+  assert.deepEqual(
+    await answerWorkerDialogWithUi(
+      { hasUI: true, ui: { select: async (_t: string, opts: string[]) => opts[opts.length - 1] } } as any,
+      "w1",
+      { ...baseDialog, method: "select", title: "Env", options: ["staging"] },
+    ),
+    { cancelled: true },
+  );
+  assert.equal(
+    await answerWorkerDialogWithUi(
+      { hasUI: true, ui: { select: async () => undefined } } as any,
+      "w1",
+      { ...baseDialog, method: "select", title: "Env", options: ["staging"] },
+    ),
+    undefined,
+  );
+
+  // confirm: Yes / No / Cancel
+  assert.deepEqual(
+    await answerWorkerDialogWithUi({ hasUI: true, ui: { select: async () => "Yes" } } as any, "w1", { ...baseDialog, method: "confirm", title: "Go?" }),
+    { confirmed: true },
+  );
+  assert.deepEqual(
+    await answerWorkerDialogWithUi({ hasUI: true, ui: { select: async () => "No" } } as any, "w1", { ...baseDialog, method: "confirm", title: "Go?" }),
+    { confirmed: false },
+  );
+  assert.deepEqual(
+    await answerWorkerDialogWithUi(
+      { hasUI: true, ui: { select: async (_t: string, opts: string[]) => opts[2] } } as any,
+      "w1",
+      { ...baseDialog, method: "confirm", title: "Go?" },
+    ),
+    { cancelled: true },
+  );
+
+  // input: value / dismiss -> Keep waiting / dismiss -> Cancel dialog in worker
+  assert.deepEqual(
+    await answerWorkerDialogWithUi(
+      { hasUI: true, ui: { input: async () => "branch-x" } } as any,
+      "w1",
+      { ...baseDialog, method: "input", title: "Branch" },
+    ),
+    { value: "branch-x" },
+  );
+  assert.equal(
+    await answerWorkerDialogWithUi(
+      { hasUI: true, ui: { input: async () => undefined, select: async () => "Keep waiting" } } as any,
+      "w1",
+      { ...baseDialog, method: "input", title: "Branch" },
+    ),
+    undefined,
+  );
+  assert.deepEqual(
+    await answerWorkerDialogWithUi(
+      { hasUI: true, ui: { input: async () => undefined, select: async () => "Cancel dialog in worker" } } as any,
+      "w1",
+      { ...baseDialog, method: "input", title: "Branch" },
+    ),
+    { cancelled: true },
+  );
+
+  // editor: value / dismiss -> Cancel dialog in worker
+  assert.deepEqual(
+    await answerWorkerDialogWithUi(
+      { hasUI: true, ui: { editor: async () => "multi\nline" } } as any,
+      "w1",
+      { ...baseDialog, method: "editor", title: "Body" },
+    ),
+    { value: "multi\nline" },
+  );
+  assert.deepEqual(
+    await answerWorkerDialogWithUi(
+      { hasUI: true, ui: { editor: async () => undefined, select: async () => "Cancel dialog in worker" } } as any,
+      "w1",
+      { ...baseDialog, method: "editor", title: "Body" },
+    ),
+    { cancelled: true },
+  );
+
+  // 2. Short-terminal height bound (18/20/24 rows at 60/100 cols) with 5-option select dialog + pluralization + >160 item eviction!
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-console-reg-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const hugeSession = join(root, "huge.jsonl");
+  const header = JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: "2026-12-08T12:00:00Z", cwd: workspace });
+  const lines = [header];
+  for (let i = 0; i < 185; i++) {
+    lines.push(
+      JSON.stringify({
+        type: "message",
+        id: `m-${i}`,
+        parentId: null,
+        timestamp: "2026-12-08T12:00:00Z",
+        message: { role: i % 2 === 0 ? "user" : "assistant", content: [{ type: "text", text: `Msg ${i} ${"x".repeat(400)}` }], timestamp: 1000 + i },
+      }),
+    );
+  }
+  writeFileSync(hugeSession, lines.join("\n") + "\n", "utf8");
+
+  const kb = makeKeybindings();
+  const dialogWorker: WorkerRecord = {
+    schemaVersion: 1,
+    workerId: "w-short1",
+    label: "short-term",
+    cwd: workspace,
+    sessionFile: hugeSession,
+    status: "waiting_input",
+    createdAt: "2026-12-08T12:00:00Z",
+    updatedAt: "2026-12-08T12:00:00Z",
+    lastActivityAt: "2026-12-08T12:00:00Z",
+    pendingDialog: {
+      requestId: "d-5",
+      method: "select",
+      title: "Choose migration path",
+      message: "Select how to roll out schema change",
+      options: ["Opt 1", "Opt 2", "Opt 3", "Opt 4", "Opt 5"],
+      requestedAt: "2026-12-08T12:00:00Z",
+    },
+  };
+
+  for (const rows of [18, 20, 24]) {
+    const targetMax = Math.max(10, Math.min(Math.floor(rows * 0.92), rows - 2));
+    const shortComp = new WorkerConsoleOverlay({
+      worker: dialogWorker,
+      mode: { kind: "readonly", ownerBotId: "orch", ownerBotName: "Orch", ownerBotActive: false },
+      tui: makeFakeTui(rows, 60),
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+    });
+    await shortComp.ready;
+    for (const width of [60, 100]) {
+      const rendered = shortComp.render(width);
+      assertValidAnsiAndWidth(rendered, width, `short-${rows}x${width}`);
+      assert.ok(rendered.length <= targetMax, `rendered ${rendered.length} lines > targetHeight ${targetMax} on ${rows}x${width}`);
+      assert.match(stripTerminalSequences(rendered.join("\n")), /esc back/, `exit hint stays visible on ${rows}x${width}`);
+    }
+    shortComp.dispose();
+  }
+
+  // Verify singular `+1 more option` when 5 options fit 4 shown rows on a tall terminal + transcript eviction marker!
+  const tallComp = new WorkerConsoleOverlay({
+    worker: dialogWorker,
+    mode: { kind: "readonly", ownerBotId: "orch", ownerBotName: "Orch", ownerBotActive: false },
+    tui: makeFakeTui(36, 100),
+    theme: ansiTheme,
+    keybindings: kb,
+    onClose: () => {},
+  });
+  await tallComp.ready;
+  const tallPlain = stripTerminalSequences(tallComp.render(100).join("\n"));
+  assert.match(tallPlain, /\+1 more option\b/, "singular +1 more option (not +1 more options)");
+  assert.doesNotMatch(tallPlain, /\+1 more options/);
+  // Scroll to top of hugeSession (>160 messages) -> eviction omission marker appears!
+  tallComp.scrollBy(10_000);
+  const topPlain = stripTerminalSequences(tallComp.render(100).join("\n"));
+  assert.match(topPlain, /older worker transcript omitted/, "transcript item/byte eviction marker shown on oversized history");
+  tallComp.dispose();
+
+  // 3. Dead-child rollback safety on lazy-resume crash + mid-turn crash clears queued prompts (restoring to editor) + abort_worker/stop_worker panel actions!
+  const fakeBin = writeRichFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Main", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+  let supervisor: WorkerSupervisor | undefined;
+
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      workerSpawnConfig: { piBin: fakeBin },
+      onWorkers: (s) => {
+        supervisor = s;
+      },
+    },
+  });
+  try {
+    assert.ok(supervisor);
+    // Start a worker that runs a tool then crashes -> queued steer prompt is cleared from queue and restored into empty editor!
+    const wCrash = await supervisor!.startWorker({ label: "crasher", prompt: "CRASH_WITH_TOOL" });
+    const crashComp = new WorkerConsoleOverlay({
+      worker: supervisor!.getRecord(wCrash.workerId)!,
+      mode: {
+        kind: "owned",
+        supervisor: supervisor!,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async () => undefined,
+      },
+      tui: makeFakeTui(30, 100),
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+    });
+    await crashComp.ready;
+    for (const ch of "dry run first") crashComp.handleInput(ch);
+    crashComp.handleInput("\r");
+    await waitUntil(() => supervisor!.getRecord(wCrash.workerId)?.status === "error", 4000);
+    const afterCrashPlain = stripTerminalSequences(crashComp.render(100).join("\n"));
+    assert.doesNotMatch(afterCrashPlain, /↳ steer:/, "stale queued rows cleared after worker crash");
+    assert.match(afterCrashPlain, /dry run first/, "lost queued prompt restored into empty editor on crash");
+    assert.equal(supervisor!.workerCounts().live, 0, "crashed worker is not counted as live");
+    crashComp.handleInput("\x1b");
+
+    // Verify executePanelAction abort_worker and stop_worker (owned + unowned warning).
+    const wPanel = await supervisor!.startWorker({ label: "panel-act", prompt: "STREAM_STAY_OPEN" });
+    await waitUntil(() => supervisor!.getRecord(wPanel.workerId)?.status === "working", 4000);
+    const locks = new BotLockManager({ instanceId: "reg-act" });
+    const cmdHandle: BotCommandsHandle = {
+      store,
+      locks,
+      now: Date.now,
+      getActiveBotId: () => "orch",
+      getTriggerScheduler: () => undefined,
+      getWorkerSupervisor: () => supervisor,
+      notify: () => {},
+      refreshStatusBadge: () => {},
+    };
+    const abortRes = await executePanelAction(
+      cmdHandle,
+      { kind: "abort_worker", botId: "orch", workerId: wPanel.workerId },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.match(abortRes.feedback?.text ?? "", /Abort requested/);
+    await waitUntil(() => supervisor!.getRecord(wPanel.workerId)?.status === "idle", 4000);
+
+    const stopRes = await executePanelAction(
+      cmdHandle,
+      { kind: "stop_worker", botId: "orch", workerId: wPanel.workerId },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.match(stopRes.feedback?.text ?? "", /Stopped worker/);
+    assert.equal(supervisor!.getRecord(wPanel.workerId)?.status, "stopped");
+
+    const unownedStop = await executePanelAction(
+      { ...cmdHandle, getActiveBotId: () => "other" },
+      { kind: "stop_worker", botId: "orch", workerId: wPanel.workerId },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.equal(unownedStop.feedback?.level, "warning");
+  } finally {
+    await h.dispose();
+  }
+
+  // Verify dead-child crash during lazy resumeWorker does NOT resurrect status to "idle" in workerCounts()!
+  const dyingBin = join(root, "dying-rpc.mjs");
+  writeFileSync(dyingBin, `#!/usr/bin/env node\nprocess.stderr.write("boom on start\\n");\nprocess.exit(1);\n`, { mode: 0o755 });
+  let dyingSup: WorkerSupervisor | undefined;
+  const hDie = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      workerSpawnConfig: { piBin: dyingBin },
+      onWorkers: (s) => {
+        dyingSup = s;
+      },
+    },
+  });
+  try {
+    assert.ok(dyingSup);
+    const existing = dyingSup!.listRecords().find((w) => w.status === "stopped");
+    assert.ok(existing);
+    await assert.rejects(() => dyingSup!.resumeWorker(existing!.workerId, "wake up", "owner"));
+    assert.equal(dyingSup!.getRecord(existing!.workerId)?.status, "error", "dead child on resume must stay error, never resurrect to idle");
+    assert.equal(dyingSup!.workerCounts().live, 0, "dead child must never be counted as live in workerCounts()");
+  } finally {
+    await hDie.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
