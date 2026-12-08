@@ -131,6 +131,50 @@ export function wrapPlain(text: string, width: number): string[] {
   return lines.length > 0 ? lines : [""];
 }
 
+function wrapPathLines(filePath: string, width: number): string[] {
+  const clean = sanitizeSingleLine(filePath);
+  if (width <= 0) return [""];
+  if (visibleWidth(clean) <= width) return [clean];
+  const tokens = clean.match(/[^/]+\/|[^/]+|\//g) ?? [clean];
+  const lines: string[] = [];
+  let current = "";
+  const pushHardWrapped = (token: string) => {
+    let chunk = "";
+    for (const ch of token) {
+      if (visibleWidth(chunk + ch) > width && chunk.length > 0) {
+        lines.push(chunk);
+        chunk = ch;
+      } else {
+        chunk += ch;
+      }
+    }
+    current = chunk;
+  };
+  for (const token of tokens) {
+    if (!current) {
+      if (visibleWidth(token) <= width) current = token;
+      else pushHardWrapped(token);
+      continue;
+    }
+    if (visibleWidth(current + token) <= width) {
+      current += token;
+    } else {
+      lines.push(current);
+      if (visibleWidth(token) <= width) current = token;
+      else {
+        current = "";
+        pushHardWrapped(token);
+      }
+    }
+  }
+  if (current) lines.push(current);
+  return lines.length > 0 ? lines : [""];
+}
+
+function isWorkerUnlinkableStatus(status: WorkerRecord["status"]): boolean {
+  return status === "idle" || status === "stopped" || status === "error";
+}
+
 /** Wraps ` · `-separated key hints onto multiple lines without ever slicing a hint mid-word. */
 export function wrapKeyHints(items: readonly string[], width: number): string[] {
   if (items.length === 0) return [];
@@ -263,6 +307,7 @@ export type BotsPanelAction =
   | { kind: "open_worker"; botId: string; workerId: string }
   | { kind: "abort_worker"; botId: string; workerId: string }
   | { kind: "stop_worker"; botId: string; workerId: string }
+  | { kind: "unlink_worker"; botId: string; workerId: string }
   | { kind: "create_bot" }
   | { kind: "setup_bots" }
   | { kind: "edit_bot"; botId: string }
@@ -278,7 +323,7 @@ export type BotsPanelAction =
   | ({ kind: "add_rule" } & RuleActionScope)
   | ({ kind: "remove_rule"; ruleId: string } & RuleActionScope);
 
-export type PanelMode = "list" | "detail" | "shared" | "confirm-delete";
+export type PanelMode = "list" | "detail" | "shared" | "confirm-delete" | "confirm-unlink-worker";
 export type DetailSection = "triggers" | "workers" | "rules";
 export type SharedSection = "rules" | "triggers";
 
@@ -373,6 +418,7 @@ export class BotsPanel implements Component {
   mode: PanelMode = "list";
   private returnMode: "list" | "detail" = "list";
   private sharedReturnMode: "list" | "detail" = "list";
+  private pendingUnlinkWorkerId?: string;
   selectedBotIdx = 0;
   detailSection: DetailSection = "triggers";
   detailItemIdx = 0;
@@ -403,7 +449,10 @@ export class BotsPanel implements Component {
     if (feedback !== undefined) this.inlineFeedback = feedback;
     if (this.snapshot.bots.length === 0) {
       this.selectedBotIdx = 0;
-      if (this.mode === "detail" || this.mode === "confirm-delete") this.mode = "list";
+      if (this.mode === "detail" || this.mode === "confirm-delete" || this.mode === "confirm-unlink-worker") {
+        this.mode = "list";
+      }
+      this.pendingUnlinkWorkerId = undefined;
       if (this.sharedReturnMode === "detail") this.sharedReturnMode = "list";
     } else if (this.selectedBotIdx >= this.snapshot.bots.length) {
       this.selectedBotIdx = this.snapshot.bots.length - 1;
@@ -423,8 +472,16 @@ export class BotsPanel implements Component {
       const detailLen = this.detailListLength(bot);
       if (detailLen === 0) this.detailItemIdx = 0;
       else if (this.detailItemIdx >= detailLen) this.detailItemIdx = detailLen - 1;
+      if (
+        this.mode === "confirm-unlink-worker" &&
+        (!this.pendingUnlinkWorkerId || !bot.workers.some((w) => w.workerId === this.pendingUnlinkWorkerId))
+      ) {
+        this.mode = "detail";
+        this.pendingUnlinkWorkerId = undefined;
+      }
     } else {
       this.detailItemIdx = 0;
+      this.pendingUnlinkWorkerId = undefined;
     }
 
     this.requestRender();
@@ -489,6 +546,32 @@ export class BotsPanel implements Component {
       if (data === "y" || data === "Y") {
         this.mode = "list";
         this.run({ kind: "delete_bot", botId: bot.config.id });
+      }
+      return;
+    }
+
+    if (this.mode === "confirm-unlink-worker") {
+      const bot = this.selectedBot();
+      if (matchesKey(data, Key.escape) || data === "n" || data === "N") {
+        this.mode = "detail";
+        this.pendingUnlinkWorkerId = undefined;
+        this.inlineFeedback = undefined;
+        this.requestRender();
+        return;
+      }
+      const worker = bot?.workers.find((w) => w.workerId === this.pendingUnlinkWorkerId);
+      if (!bot || !worker) {
+        this.mode = bot ? "detail" : "list";
+        this.pendingUnlinkWorkerId = undefined;
+        this.requestRender();
+        return;
+      }
+      // Require explicit `y` (never reflexive Enter) to unlink a worker from workers.json.
+      if (data === "y" || data === "Y") {
+        const workerId = worker.workerId;
+        this.mode = "detail";
+        this.pendingUnlinkWorkerId = undefined;
+        this.run({ kind: "unlink_worker", botId: bot.config.id, workerId });
       }
       return;
     }
@@ -637,6 +720,29 @@ export class BotsPanel implements Component {
             return;
           }
           this.run({ kind: "stop_worker", botId: bot.config.id, workerId: w.workerId });
+          return;
+        }
+        if (data === "u" && w) {
+          if (bot.active && !bot.isCurrent) {
+            this.inlineFeedback = {
+              level: "warning",
+              text: `Bot "${bot.config.id}" is open in another session (PID ${bot.lockPid ?? "?"}); switch to that tab to unlink its workers.`,
+            };
+            this.requestRender();
+            return;
+          }
+          if (!isWorkerUnlinkableStatus(w.status)) {
+            this.inlineFeedback = {
+              level: "warning",
+              text: `Cannot unlink worker "${w.workerId}" while ${formatWorkerStatusHuman(w.status)}; stop it first with x or bot_session.`,
+            };
+            this.requestRender();
+            return;
+          }
+          this.pendingUnlinkWorkerId = w.workerId;
+          this.mode = "confirm-unlink-worker";
+          this.inlineFeedback = undefined;
+          this.requestRender();
           return;
         }
       }
@@ -795,11 +901,13 @@ export class BotsPanel implements Component {
     const layout: PanelLayout =
       this.mode === "confirm-delete"
         ? this.buildConfirmDelete(inner)
-        : this.mode === "shared"
-          ? this.buildShared(inner)
-          : this.mode === "detail"
-            ? this.buildDetail(inner, maxBodyRows)
-            : this.buildList(inner);
+        : this.mode === "confirm-unlink-worker"
+          ? this.buildConfirmUnlinkWorker(inner)
+          : this.mode === "shared"
+            ? this.buildShared(inner)
+            : this.mode === "detail"
+              ? this.buildDetail(inner, maxBodyRows)
+              : this.buildList(inner);
 
     const rawFooter = layout.footer;
     const footerWithBlank = rawFooter.length > 0 ? ["", ...rawFooter] : [];
@@ -1200,6 +1308,9 @@ export class BotsPanel implements Component {
           selectedWorker &&
           (selectedWorker.status === "working" || selectedWorker.status === "waiting_input" || selectedWorker.status === "idle"),
       );
+      const canUnlink = Boolean(
+        selectedWorker && isWorkerUnlinkableStatus(selectedWorker.status) && (!bot.active || bot.isCurrent),
+      );
       return {
         header: workersHeader,
         blocks,
@@ -1209,6 +1320,7 @@ export class BotsPanel implements Component {
             bot.isCurrent ? "enter open" : "enter view",
             ...(canAbort ? ["a abort"] : []),
             ...(canStop ? ["x stop"] : []),
+            ...(canUnlink ? ["u unlink"] : []),
             ...resumeHint,
             "e edit",
             "d delete",
@@ -1458,6 +1570,47 @@ export class BotsPanel implements Component {
           : []),
       ],
       footer: [`${this.paint.bold(this.paint.fg("error", "y delete"))}  ${this.paint.fg("muted", "n/esc cancel")}`],
+    };
+  }
+
+  private buildConfirmUnlinkWorker(width: number): { header: string[]; staticBody: string[]; footer: string[] } {
+    const bot = this.selectedBot();
+    const worker = bot?.workers.find((w) => w.workerId === this.pendingUnlinkWorkerId);
+    if (!bot || !worker) {
+      return { header: [this.paint.fg("muted", "No worker selected.")], staticBody: [], footer: [this.paint.fg("dim", cut("esc/n back", width))] };
+    }
+    const targetRaw = worker.label ? `${worker.label} (${worker.workerId})` : worker.workerId;
+    const targetLines =
+      worker.label && visibleWidth(targetRaw) <= width
+        ? [`${this.paint.bold(this.paint.fg("text", worker.label))} ${this.paint.fg("dim", `(${worker.workerId})`)}`]
+        : worker.label
+          ? [
+              this.paint.bold(this.paint.fg("text", cut(worker.label, width))),
+              this.paint.fg("dim", cut(`id: ${worker.workerId}`, width)),
+            ]
+          : [this.paint.bold(this.paint.fg("text", cut(worker.workerId, width)))];
+
+    const effectText =
+      worker.status === "idle"
+        ? "Stops this idle worker process and unlinks its record from workers.json."
+        : worker.status === "error" && bot.isCurrent
+          ? "Stops this worker's process if still running and unlinks its record from workers.json."
+          : "Unlinks this worker record from workers.json.";
+
+    return {
+      header: [
+        this.paint.bold(this.paint.fg("warning", cut("Confirm worker unlink", width))),
+        this.paint.fg("borderMuted", "─".repeat(width)),
+      ],
+      staticBody: [
+        ...targetLines,
+        "",
+        ...wrapPlain(effectText, width).map((l) => this.paint.fg("muted", l)),
+        "",
+        this.paint.fg("text", cut("Session .jsonl preserved on disk:", width)),
+        ...wrapPathLines(worker.sessionFile, width).map((l) => this.paint.fg("dim", l)),
+      ],
+      footer: [`${this.paint.bold(this.paint.fg("warning", "y unlink"))}  ${this.paint.fg("muted", "n/esc cancel")}`],
     };
   }
 }

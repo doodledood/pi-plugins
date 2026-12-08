@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,7 +8,7 @@ import { buildPanelSnapshot, executePanelAction, type BotCommandsHandle } from "
 import { BotLockManager } from "./locks.ts";
 import { escapeAppleScriptString } from "./notify.ts";
 import { createBotHarness } from "./pi-harness.ts";
-import { BotStore, getSingleBotPaths } from "./store.ts";
+import { BotStore, getSingleBotPaths, writeJsonAtomic } from "./store.ts";
 import { BotsPanel, type BotsPanelAction, type BotsPanelSnapshot, type Paint } from "./ui.ts";
 
 const plainPaint: Paint = {
@@ -1003,3 +1003,256 @@ test("AC-2.3/AC-2.4: /bots counts active/needs-input/idle workers consistently a
   assert.doesNotMatch(stopMsg, /with o first/);
 });
 
+test("/bots Workers tab filters stale >3d workers, supports u unlink with target-named confirmation (preserving a/x shortcuts), guards active/locked workers, and preserves .jsonl", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-ui-worker-unlink-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const DAY = 24 * 60 * 60 * 1000;
+  const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
+  const store = new BotStore(agentDir, () => nowMs);
+  const locks = new BotLockManager({ instanceId: "ui-worker-unlink", now: () => nowMs });
+  store.createBot({ id: "ops", name: "Ops", role: "Worker UI test", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "ops");
+  mkdirSync(bp.workersDir, { recursive: true });
+
+  const freshPath = join(bp.workersDir, "w-fresh001.jsonl");
+  const stalePath = join(bp.workersDir, "w-stale001.jsonl");
+  const errPath = join(bp.workersDir, "w-error001.jsonl");
+  const freshContent = `{"type":"session","version":3,"id":"fresh"}\n{"keep":"fresh"}\n`;
+  const staleContent = `{"type":"session","version":3,"id":"stale"}\n{"keep":"stale"}\n`;
+  const errContent = `{"type":"session","version":3,"id":"err"}\n{"keep":"err"}\n`;
+  writeFileSync(freshPath, freshContent, "utf8");
+  writeFileSync(stalePath, staleContent, "utf8");
+  writeFileSync(errPath, errContent, "utf8");
+
+  writeJsonAtomic(bp.workersRegistry, {
+    schemaVersion: 1,
+    workers: [
+      {
+        schemaVersion: 1,
+        workerId: "w-fresh001",
+        label: "finished-deploy-audit",
+        cwd: workspace,
+        sessionFile: freshPath,
+        status: "stopped",
+        createdAt: new Date(nowMs - 2 * DAY).toISOString(),
+        updatedAt: new Date(nowMs - 2 * 60 * 60 * 1000).toISOString(),
+        lastActivityAt: new Date(nowMs - 2 * 60 * 60 * 1000).toISOString(),
+      },
+      {
+        schemaVersion: 1,
+        workerId: "w-error001",
+        label: "failed-check",
+        cwd: workspace,
+        sessionFile: errPath,
+        status: "error",
+        lastError: "rate limit",
+        createdAt: new Date(nowMs - 2 * DAY).toISOString(),
+        updatedAt: new Date(nowMs - 1 * DAY).toISOString(),
+        lastActivityAt: new Date(nowMs - 1 * DAY).toISOString(),
+      },
+      {
+        schemaVersion: 1,
+        workerId: "w-stale001",
+        label: "ancient-stopped",
+        cwd: workspace,
+        sessionFile: stalePath,
+        status: "stopped",
+        createdAt: new Date(nowMs - 6 * DAY).toISOString(),
+        updatedAt: new Date(nowMs - 4 * DAY).toISOString(),
+        lastActivityAt: new Date(nowMs - 4 * DAY).toISOString(),
+      },
+    ],
+  });
+
+  const handle: BotCommandsHandle = {
+    store,
+    locks,
+    now: () => nowMs,
+    getActiveBotId: () => undefined,
+    getTriggerScheduler: () => undefined,
+    getWorkerSupervisor: () => undefined,
+    notify: () => {},
+    refreshStatusBadge: () => {},
+  };
+
+  try {
+    // 1. buildPanelSnapshot hides >=3d stale stopped workers while keeping fresh error & stopped records (sorted active-first: error before stopped).
+    const snap = buildPanelSnapshot(handle);
+    assert.deepEqual(
+      snap.bots[0]!.workers.map((w) => w.workerId),
+      ["w-error001", "w-fresh001"],
+      "buildPanelSnapshot must hide >=3d stale stopped workers",
+    );
+    assert.equal(readFileSync(stalePath, "utf8"), staleContent, "stale .jsonl preserved");
+
+    // 2. Render Workers tab and target-named confirm-unlink-worker across 60/100/140 cols with real ANSI paint!
+    for (const width of [60, 100, 140]) {
+      const fired: BotsPanelAction[] = [];
+      const panel = new BotsPanel(
+        () => buildPanelSnapshot(handle),
+        async (a) => {
+          fired.push(a);
+        },
+        () => {},
+        ansiPaint,
+        () => {},
+      );
+      panel.handleInput("w"); // jump directly to detail:workers
+      panel.handleInput("j"); // move to w-fresh001 (index 1, after w-error001)
+
+      const workerLines = panel.render(width);
+      assertValidAnsiAndWidth(workerLines, width, `workers-unlink-hint@${width}`);
+      assert.match(workerLines.join("\n"), /u unlink/, `footer must show u unlink for stopped worker at ${width} cols`);
+
+      // Press u -> opens target-named confirm screen; reflexive Enter does NOT unlink; n/esc returns to detail:workers.
+      panel.handleInput("u");
+      assert.equal(panel.mode, "confirm-unlink-worker", "u on stopped worker opens confirm-unlink-worker mode");
+      const confirmLines = panel.render(width);
+      assertValidAnsiAndWidth(confirmLines, width, `confirm-unlink-worker@${width}`);
+      const confirmText = confirmLines.join("\n");
+      assert.match(confirmText, /Confirm worker unlink/);
+      assert.match(confirmText, /finished-deploy-audit/);
+      assert.match(confirmText, /w-fresh001/);
+      assert.match(confirmText, /w-fresh001\.jsonl/, `preserved .jsonl filename must be visible even at ${width} cols`);
+      assert.match(confirmText, /y unlink/);
+      assert.match(confirmText, /n\/esc cancel/);
+
+      panel.handleInput("\r");
+      assert.equal(fired.length, 0, "reflexive Enter must not confirm worker unlink");
+      panel.handleInput("n");
+      assert.equal(panel.mode, "detail", "n returns to detail:workers");
+      assert.equal(panel.detailSection, "workers");
+
+      // Re-open confirm and press y -> dispatches unlink_worker action!
+      panel.handleInput("u");
+      panel.handleInput("y");
+      assert.equal(panel.mode, "detail");
+      assert.deepEqual(fired, [{ kind: "unlink_worker", botId: "ops", workerId: "w-fresh001" }]);
+      await new Promise((r) => setImmediate(r));
+    }
+
+    // 3. Guarding working/waiting_input workers in BotsPanel: footer keeps a abort & x stop, hides u unlink, and pressing u shows inline guidance.
+    const richSnap = makeRichSnapshot(); // bots[0].workers[0] is waiting_input
+    const guardFired: BotsPanelAction[] = [];
+    const guardPanel = new BotsPanel(
+      () => richSnap,
+      async (a) => {
+        guardFired.push(a);
+      },
+      () => {},
+      ansiPaint,
+      () => {},
+    );
+    guardPanel.handleInput("w"); // detail:workers (selected worker is waiting_input)
+    const waitingView = guardPanel.render(100);
+    assertValidAnsiAndWidth(waitingView, 100, "waiting-worker-no-unlink");
+    assert.match(waitingView.join("\n"), /a abort/);
+    assert.match(waitingView.join("\n"), /x stop/);
+    assert.doesNotMatch(waitingView.join("\n"), /u unlink/, "footer hides u unlink for waiting_input worker");
+    guardPanel.handleInput("u");
+    assert.equal(guardPanel.mode, "detail", "u on waiting_input stays in detail mode");
+    assert.equal(guardFired.length, 0);
+    assert.match(guardPanel.render(100).join(" "), /stop it first/i);
+
+    // Bot online in ANOTHER tab: footer omits u unlink, pressing u warns inline pointing to PID without opening confirm.
+    const otherLiveSnap = makeRichSnapshot();
+    otherLiveSnap.bots[1]!.workers = [
+      {
+        schemaVersion: 1,
+        workerId: "w-remote01",
+        label: "remote-idle",
+        cwd: "/workspace",
+        sessionFile: "/tmp/w-remote01.jsonl",
+        status: "idle",
+        createdAt: "2026-12-08T10:00:00.000Z",
+        updatedAt: "2026-12-08T10:00:00.000Z",
+        lastActivityAt: "2026-12-08T10:00:00.000Z",
+      },
+    ];
+    const remotePanel = new BotsPanel(() => otherLiveSnap, async () => {}, () => {}, ansiPaint, () => {});
+    remotePanel.handleInput("j"); // Builder (active: true, isCurrent: false, lockPid: 99999)
+    remotePanel.handleInput("w"); // detail:workers
+    assert.doesNotMatch(remotePanel.render(100).join("\n"), /u unlink/);
+    remotePanel.handleInput("u");
+    assert.equal(remotePanel.mode, "detail");
+    assert.match(remotePanel.render(100).join(" "), /PID 99999|another session/i);
+
+    // 4. executePanelAction("unlink_worker"): active-bot path delegates to workerSupervisor.deleteWorker("owner"),
+    //    live-locked other tab refuses, and offline bot unlinks cleanly while preserving .jsonl!
+    const deletedCalls: Array<{ id: string; caller?: string }> = [];
+    const activeHandle: BotCommandsHandle = {
+      ...handle,
+      getActiveBotId: () => "ops",
+      getWorkerSupervisor: () =>
+        ({
+          deleteWorker: async (workerId: string, caller?: string) => {
+            deletedCalls.push({ id: workerId, caller });
+            return {
+              schemaVersion: 1 as const,
+              workerId,
+              cwd: workspace,
+              sessionFile: freshPath,
+              status: "idle" as const,
+              createdAt: new Date(nowMs).toISOString(),
+              updatedAt: new Date(nowMs).toISOString(),
+              lastActivityAt: new Date(nowMs).toISOString(),
+            };
+          },
+        }) as any,
+    };
+    const activeRes = await executePanelAction(
+      activeHandle,
+      { kind: "unlink_worker", botId: "ops", workerId: "w-fresh001" },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.deepEqual(deletedCalls, [{ id: "w-fresh001", caller: "owner" }]);
+    assert.ok((activeRes.feedback?.text ?? "").includes(freshPath));
+
+    const otherLocks = new BotLockManager({ instanceId: "other-ui-tab", now: () => nowMs });
+    assert.equal(otherLocks.acquire(bp.lock).ok, true);
+    try {
+      await assert.rejects(
+        () =>
+          executePanelAction(
+            handle,
+            { kind: "unlink_worker", botId: "ops", workerId: "w-fresh001" },
+            { cwd: workspace, hasUI: true } as any,
+            async (fn) => await fn(),
+          ),
+        /open in|another|active/i,
+      );
+    } finally {
+      otherLocks.release(bp.lock);
+    }
+
+    const res = await executePanelAction(
+      handle,
+      { kind: "unlink_worker", botId: "ops", workerId: "w-fresh001" },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.match(res.feedback?.text ?? "", /w-fresh001/);
+    assert.ok((res.feedback?.text ?? "").includes(freshPath), "inline feedback reports preserved .jsonl path");
+    assert.equal(existsSync(freshPath), true, ".jsonl must stay on disk after /bots unlink");
+    assert.equal(readFileSync(freshPath, "utf8"), freshContent);
+
+    // Remaining snapshot only holds w-error001 (stale w-stale001 was pruned on write too!).
+    assert.deepEqual(
+      buildPanelSnapshot(handle).bots[0]!.workers.map((w) => w.workerId),
+      ["w-error001"],
+    );
+    const persistedAfter = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: Array<{ workerId: string }> };
+    assert.deepEqual(
+      persistedAfter.workers.map((w) => w.workerId),
+      ["w-error001"],
+    );
+    assert.equal(readFileSync(stalePath, "utf8"), staleContent, "stale .jsonl still preserved on disk");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

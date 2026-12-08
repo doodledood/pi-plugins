@@ -9,12 +9,15 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import type { BotLockManager } from "./locks.ts";
 import type { DesktopNotifier } from "./notify.ts";
 import { initPiSessionFile, writeJsonAtomic, type BotStore } from "./store.ts";
 import {
   assertNonEmptyString,
   assertThinkingLevel,
+  DEFAULT_WORKER_IDLE_STOP_MS,
   DEFAULT_WORKER_QUIET_MS,
+  DEFAULT_WORKER_STALE_UNLINK_MS,
   isPlainObject,
   SCHEMA_VERSION,
   stripControlChars,
@@ -128,6 +131,8 @@ export interface WorkerSupervisorDeps {
   now?: () => number;
   quietMs?: number;
   quietCheckMs?: number;
+  idleStopMs?: number;
+  staleUnlinkMs?: number;
   spawnConfig?: WorkerSpawnConfig;
 }
 
@@ -196,6 +201,7 @@ interface LiveWorker {
   pendingRequests: Map<string, PendingRpcRequest>;
   reqSeq: number;
   stopping: boolean;
+  stopPromise?: Promise<void>;
   aborting: boolean;
   settled: boolean;
   stderrTail: string;
@@ -236,20 +242,55 @@ function parsePendingDialog(raw: unknown): PendingWorkerDialog | undefined {
   };
 }
 
+function parseWorkerTimestampMs(record: Pick<WorkerRecord, "updatedAt" | "lastActivityAt">): number {
+  const updatedMs = Date.parse(record.updatedAt);
+  const activityMs = Date.parse(record.lastActivityAt);
+  if (Number.isFinite(updatedMs) && Number.isFinite(activityMs)) return Math.max(updatedMs, activityMs);
+  if (Number.isFinite(updatedMs)) return updatedMs;
+  if (Number.isFinite(activityMs)) return activityMs;
+  return NaN;
+}
+
+/**
+ * Pure staleness predicate for `workers.json` auto-unlinking.
+ * Only `stopped` and `error` records ever become stale; live records (`working`, `waiting_input`, `idle`) never do.
+ */
+export function isWorkerRecordStale(
+  record: Pick<WorkerRecord, "status" | "updatedAt" | "lastActivityAt">,
+  nowMs: number,
+  staleUnlinkMs: number = DEFAULT_WORKER_STALE_UNLINK_MS,
+): boolean {
+  if (record.status !== "stopped" && record.status !== "error") return false;
+  if (!Number.isFinite(staleUnlinkMs) || staleUnlinkMs <= 0) return false;
+  const refMs = parseWorkerTimestampMs(record);
+  if (!Number.isFinite(refMs)) return false;
+  return nowMs - refMs >= staleUnlinkMs;
+}
+
 /**
  * Stateless read of `<bot>/state/workers.json`. When `isBotLive` is true (the bot is actively open
  * in another tab), preserves persisted live statuses (`working`, `waiting_input`, `idle`) and any
  * `pendingDialog`; when `isBotLive` is false, normalizes non-error statuses to `"stopped"`.
+ * Filters out stale `stopped`/`error` records (`>= staleUnlinkMs`) unless `includeStale` is true.
  * Returned records are sorted active-first.
  */
 export function readWorkerRecords(
   store: BotStore,
   botId: string,
-  options: { isBotLive: boolean; now?: () => number; onCorrupt?: (message: string) => void },
+  options: {
+    isBotLive: boolean;
+    now?: () => number;
+    staleUnlinkMs?: number;
+    includeStale?: boolean;
+    onCorrupt?: (message: string) => void;
+  },
 ): WorkerRecord[] {
   const bp = store.botPaths(botId);
   if (!existsSync(bp.workersRegistry)) return [];
   const nowFn = options.now ?? Date.now;
+  const nowMs = nowFn();
+  const staleUnlinkMs = options.staleUnlinkMs ?? DEFAULT_WORKER_STALE_UNLINK_MS;
+  const includeStale = options.includeStale === true;
   let defaultCwd: string;
   try {
     defaultCwd = store.requireConfig(botId).cwd;
@@ -275,8 +316,16 @@ export function readWorkerRecords(
           ? (item.thinking as BotThinkingLevel)
           : undefined;
       const pendingDialog = options.isBotLive ? parsePendingDialog(item.pendingDialog) : undefined;
-      const nowIso = new Date(nowFn()).toISOString();
-      out.push({
+      const nowIso = new Date(nowMs).toISOString();
+      const createdAt = typeof item.createdAt === "string" ? item.createdAt : nowIso;
+      const updatedAt =
+        typeof item.updatedAt === "string"
+          ? item.updatedAt
+          : typeof item.lastActivityAt === "string"
+            ? item.lastActivityAt
+            : createdAt;
+      const lastActivityAt = typeof item.lastActivityAt === "string" ? item.lastActivityAt : updatedAt;
+      const record: WorkerRecord = {
         schemaVersion: SCHEMA_VERSION,
         workerId: item.workerId,
         ...(typeof item.label === "string" ? { label: item.label } : {}),
@@ -285,19 +334,58 @@ export function readWorkerRecords(
         ...(thinking !== undefined ? { thinking } : {}),
         sessionFile: item.sessionFile,
         status,
-        createdAt: typeof item.createdAt === "string" ? item.createdAt : nowIso,
-        updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : nowIso,
-        lastActivityAt: typeof item.lastActivityAt === "string" ? item.lastActivityAt : nowIso,
+        createdAt,
+        updatedAt,
+        lastActivityAt,
         ...(typeof item.lastAssistantText === "string" ? { lastAssistantText: item.lastAssistantText } : {}),
         ...(typeof item.lastError === "string" ? { lastError: item.lastError } : {}),
         ...(pendingDialog ? { pendingDialog } : {}),
-      });
+      };
+      if (!includeStale && isWorkerRecordStale(record, nowMs, staleUnlinkMs)) continue;
+      out.push(record);
     }
     return sortWorkersActiveFirst(out);
   } catch (error) {
     options.onCorrupt?.(`Corrupt worker registry at ${bp.workersRegistry}: ${(error as Error).message}`);
     return [];
   }
+}
+
+/**
+ * Unlinks a single worker record from an offline bot's `<bot>/state/workers.json`, refusing if
+ * another live Pi session holds the bot's `.lock`. Also prunes stale records on write.
+ * Preserves the worker's `.jsonl` session file on disk.
+ */
+export function unlinkOfflineWorkerRecord(
+  store: BotStore,
+  botId: string,
+  workerId: string,
+  locks: BotLockManager,
+  options: { now?: () => number; staleUnlinkMs?: number } = {},
+): WorkerRecord {
+  const bp = store.botPaths(botId);
+  const other = locks.heldByOther(bp.lock);
+  if (other.held) {
+    const who = other.holder ? `PID ${other.holder.pid}` : "another active session";
+    throw new ValidationError(
+      `Bot "${botId}" is currently open in ${who}; open that session to unlink its workers.`,
+    );
+  }
+  const nowFn = options.now ?? Date.now;
+  const nowMs = nowFn();
+  const staleUnlinkMs = options.staleUnlinkMs ?? DEFAULT_WORKER_STALE_UNLINK_MS;
+  const all = readWorkerRecords(store, botId, { isBotLive: false, now: nowFn, includeStale: true });
+  const target = all.find((r) => r.workerId === workerId);
+  if (!target) {
+    throw new ValidationError(`Worker "${workerId}" not found.`);
+  }
+  const remaining = all
+    .filter((r) => r.workerId !== workerId && !isWorkerRecordStale(r, nowMs, staleUnlinkMs))
+    .slice(0, MAX_STORED_STOPPED_WORKERS);
+  if (!store.isTombstoned(botId) && existsSync(bp.dir)) {
+    writeJsonAtomic(bp.workersRegistry, { schemaVersion: SCHEMA_VERSION, workers: remaining });
+  }
+  return target;
 }
 
 /** Reads recent user/assistant messages from a persisted Pi v3 JSONL session file (bounded tail read for `bot_session read`). */
@@ -416,6 +504,8 @@ export class WorkerSupervisor {
   private readonly now: () => number;
   private readonly quietMs: number;
   private readonly quietCheckMs: number;
+  private readonly idleStopMs: number;
+  private readonly staleUnlinkMs: number;
   private readonly spawnConfig: WorkerSpawnConfig;
 
   private readonly live = new Map<string, LiveWorker>();
@@ -435,14 +525,24 @@ export class WorkerSupervisor {
     this.onStateChange = deps.onStateChange;
     this.now = deps.now ?? Date.now;
     this.quietMs = deps.quietMs ?? DEFAULT_WORKER_QUIET_MS;
-    this.quietCheckMs = deps.quietCheckMs ?? Math.min(30_000, Math.max(50, Math.floor(this.quietMs / 2)));
+    this.idleStopMs = deps.idleStopMs ?? DEFAULT_WORKER_IDLE_STOP_MS;
+    this.staleUnlinkMs = deps.staleUnlinkMs ?? DEFAULT_WORKER_STALE_UNLINK_MS;
+    const positiveWindows = [this.quietMs, this.idleStopMs, this.staleUnlinkMs].filter(
+      (v) => Number.isFinite(v) && v > 0,
+    );
+    const fastestWindow = positiveWindows.length > 0 ? Math.min(...positiveWindows) : DEFAULT_WORKER_QUIET_MS;
+    this.quietCheckMs = deps.quietCheckMs ?? Math.min(30_000, Math.max(25, Math.floor(fastestWindow / 2)));
     this.spawnConfig = deps.spawnConfig ?? {};
     for (const rec of readWorkerRecords(this.store, this.botId, {
       isBotLive: false,
       now: this.now,
+      includeStale: true,
       onCorrupt: (msg) => this.onNotify?.("warning", msg),
     })) {
       this.records.set(rec.workerId, rec);
+    }
+    if (this.pruneStaleInMemory()) {
+      this.saveRegistry();
     }
   }
 
@@ -450,6 +550,7 @@ export class WorkerSupervisor {
     if (this.quietTimer || this.closed) return;
     this.quietTimer = setInterval(() => {
       this.checkQuietStalls();
+      void this.sweepLifecycle();
     }, this.quietCheckMs);
     this.quietTimer.unref?.();
   }
@@ -459,11 +560,31 @@ export class WorkerSupervisor {
   }
 
   isLive(workerId: string): boolean {
-    return this.live.has(workerId);
+    const worker = this.live.get(workerId);
+    return Boolean(worker && !worker.stopping);
+  }
+
+  private sortedRecords(): WorkerRecord[] {
+    return sortWorkersActiveFirst([...this.records.values()]);
+  }
+
+  private pruneStaleInMemory(nowMs = this.now()): boolean {
+    let pruned = false;
+    for (const [id, rec] of [...this.records.entries()]) {
+      if (this.live.has(id) || this.userAttachments.has(id)) continue;
+      if (isWorkerRecordStale(rec, nowMs, this.staleUnlinkMs)) {
+        this.records.delete(id);
+        pruned = true;
+      }
+    }
+    return pruned;
   }
 
   listRecords(): WorkerRecord[] {
-    return sortWorkersActiveFirst([...this.records.values()]);
+    if (this.pruneStaleInMemory()) {
+      this.saveRegistry();
+    }
+    return this.sortedRecords();
   }
 
   getRecord(workerId: string): WorkerRecord | undefined {
@@ -626,7 +747,8 @@ export class WorkerSupervisor {
   private saveRegistry(): void {
     const bp = this.store.botPaths(this.botId);
     if (this.store.isTombstoned(this.botId) || !existsSync(bp.dir)) return;
-    const all = this.listRecords();
+    this.pruneStaleInMemory();
+    const all = this.sortedRecords();
     const liveOnes = all.filter((r) => this.live.has(r.workerId));
     const inactiveOnes = all.filter((r) => !this.live.has(r.workerId)).slice(0, MAX_STORED_STOPPED_WORKERS);
     const kept = [...liveOnes, ...inactiveOnes];
@@ -741,6 +863,7 @@ export class WorkerSupervisor {
       if (this.live.get(record.workerId) !== worker) return;
       const hadDialog = Boolean(record.pendingDialog);
       this.live.delete(record.workerId);
+      if (this.records.get(record.workerId) !== record) return;
       record.status = "error";
       record.lastError = err.message;
       record.pendingDialog = undefined;
@@ -762,6 +885,10 @@ export class WorkerSupervisor {
     });
     child.on("close", (code, signal) => {
       if (worker.settled) return;
+      if (worker.stopping && worker.stopPromise) {
+        // terminateWorker's finalize() owns record mutation, stream cleanup, and single registry save.
+        return;
+      }
       worker.settled = true;
       worker.streaming = undefined;
       worker.activeTools.clear();
@@ -779,9 +906,13 @@ export class WorkerSupervisor {
       record.pendingDialog = undefined;
       const att = this.userAttachments.get(record.workerId);
       if (att) att.heldDialogRequestId = undefined;
+      if (this.records.get(record.workerId) !== record) return;
       if (worker.stopping || this.closed) {
         record.status = "stopped";
-        this.touch(record);
+        record.updatedAt = new Date(this.now()).toISOString();
+        this.saveRegistry();
+        this.onStateChange?.();
+        this.emitStream(record.workerId, { type: "status", record: { ...record } });
         if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
         this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
         return;
@@ -803,7 +934,10 @@ export class WorkerSupervisor {
         }
       } else {
         record.status = "stopped";
-        this.touch(record);
+        record.updatedAt = new Date(this.now()).toISOString();
+        this.saveRegistry();
+        this.onStateChange?.();
+        this.emitStream(record.workerId, { type: "status", record: { ...record } });
         if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
         this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
       }
@@ -821,7 +955,7 @@ export class WorkerSupervisor {
   }
 
   private handleRpcLine(worker: LiveWorker, line: string): void {
-    if (worker.stopping || worker.settled) return;
+    if (worker.stopping || worker.settled || this.records.get(worker.record.workerId) !== worker.record) return;
     let event: unknown;
     try {
       event = JSON.parse(line);
@@ -1123,6 +1257,63 @@ export class WorkerSupervisor {
     }
   }
 
+  /**
+   * Periodic worker lifecycle maintenance:
+   * 1. Auto-stops live `idle` child processes inactive for >= `idleStopMs` (30m default),
+   *    transitioning silently to `status: "stopped"` while keeping `workers.json` + `.jsonl` intact.
+   *    Also stops idle live `error` child processes (e.g. after provider errors) while preserving
+   *    `status: "error"` and `lastError` (or unlinking them once `>= staleUnlinkMs`).
+   *    Never touches `working`, `waiting_input`, or owner-attached console workers.
+   * 2. Auto-unlinks stale `stopped`/`error` records (`>= staleUnlinkMs`, 3d default) from
+   *    `workers.json` while always preserving `.jsonl` session files on disk.
+   */
+  async sweepLifecycle(): Promise<void> {
+    if (this.closed) return;
+    const nowMs = this.now();
+    const idleChecksEnabled = Number.isFinite(this.idleStopMs) && this.idleStopMs > 0;
+    const stops: Array<Promise<void>> = [];
+    let unlinkedAny = false;
+
+    for (const worker of [...this.live.values()]) {
+      if (worker.stopping) continue;
+      const rec = worker.record;
+      if (rec.status === "working" || rec.status === "waiting_input") continue;
+      if (this.userAttachments.has(rec.workerId)) continue;
+
+      if (rec.status === "idle") {
+        if (!idleChecksEnabled) continue;
+        const idleSinceMs = parseWorkerTimestampMs(rec);
+        if (Number.isFinite(idleSinceMs) && nowMs - idleSinceMs >= this.idleStopMs) {
+          stops.push(this.terminateWorker(worker));
+        }
+        continue;
+      }
+
+      if (rec.status === "error") {
+        if (isWorkerRecordStale(rec, nowMs, this.staleUnlinkMs)) {
+          this.records.delete(rec.workerId);
+          worker.stopping = true;
+          unlinkedAny = true;
+          stops.push(this.terminateWorker(worker, { skipRecordSave: true, preserveErrorStatus: true }));
+        } else if (idleChecksEnabled) {
+          const errSinceMs = parseWorkerTimestampMs(rec);
+          if (Number.isFinite(errSinceMs) && nowMs - errSinceMs >= this.idleStopMs) {
+            stops.push(this.terminateWorker(worker, { preserveErrorStatus: true }));
+          }
+        }
+      }
+    }
+
+    if (stops.length > 0) {
+      await Promise.all(stops);
+    }
+    if (this.closed) return;
+    if (this.pruneStaleInMemory(this.now()) || unlinkedAny) {
+      this.saveRegistry();
+      this.onStateChange?.();
+    }
+  }
+
   private async submitPrompt(
     worker: LiveWorker,
     message: string,
@@ -1211,7 +1402,17 @@ export class WorkerSupervisor {
       lastActivityAt: nowIso,
     };
     this.records.set(workerId, record);
-    const worker = this.spawnForRecord(record);
+    let worker: LiveWorker;
+    try {
+      worker = this.spawnForRecord(record);
+    } catch (error) {
+      this.records.delete(workerId);
+      const leaked = this.live.get(workerId);
+      if (leaked) {
+        await this.terminateWorker(leaked, { skipRecordSave: true });
+      }
+      throw error;
+    }
     await this.submitPrompt(worker, prompt, "followUp", "error", true);
     return record;
   }
@@ -1224,10 +1425,16 @@ export class WorkerSupervisor {
   ): Promise<WorkerRecord> {
     this.assertNotOwnerDriving(workerId, caller);
     const text = assertNonEmptyString(message, "message");
+    if (!this.records.has(workerId)) throw new ValidationError(`Worker "${workerId}" not found.`);
+    let worker = this.live.get(workerId);
+    if (worker?.stopping) {
+      await worker.stopPromise;
+      worker = this.live.get(workerId);
+    }
+    this.assertNotOwnerDriving(workerId, caller);
     const record = this.records.get(workerId);
     if (!record) throw new ValidationError(`Worker "${workerId}" not found.`);
     const prevStatus = record.status;
-    let worker = this.live.get(workerId);
     const freshlySpawned = !worker;
     if (!worker) {
       worker = this.spawnForRecord(record);
@@ -1340,21 +1547,70 @@ export class WorkerSupervisor {
     const worker = this.live.get(workerId);
     if (!worker) {
       record.status = "stopped";
-      this.touch(record);
+      record.updatedAt = new Date(this.now()).toISOString();
+      this.saveRegistry();
+      this.onStateChange?.();
+      this.emitStream(record.workerId, { type: "status", record: { ...record } });
       return record;
     }
     await this.terminateWorker(worker);
+    if (this.records.get(workerId) === record && record.status !== "stopped") {
+      record.status = "stopped";
+      record.updatedAt = new Date(this.now()).toISOString();
+      this.saveRegistry();
+      this.onStateChange?.();
+      this.emitStream(record.workerId, { type: "status", record: { ...record } });
+    }
+    return record;
+  }
+
+  /**
+   * Unlinks a finished worker record (`idle`, `stopped`, or `error`) from `workers.json`, stopping
+   * its child process first if still running, while strictly preserving its `.jsonl` session file
+   * on disk. Refuses `working`, `waiting_input`, and console-attached workers until stopped/closed.
+   */
+  async deleteWorker(workerId: string, caller: WorkerMutationCaller = "bot"): Promise<WorkerRecord> {
+    this.assertNotOwnerDriving(workerId, caller);
+    if (this.userAttachments.has(workerId)) {
+      throw new ValidationError(
+        `Worker "${workerId}" is currently open in the worker console; close the console before deleting it.`,
+      );
+    }
+    const record = this.records.get(workerId);
+    if (!record) throw new ValidationError(`Worker "${workerId}" not found.`);
+    if (record.status === "working" || record.status === "waiting_input") {
+      throw new ValidationError(
+        `Cannot delete worker "${workerId}" while status is "${record.status}". Stop it first with bot_session({ action: "stop", workerId: "${workerId}" }).`,
+      );
+    }
+    const liveWorker = this.live.get(workerId);
+    this.records.delete(workerId);
+    if (liveWorker) {
+      liveWorker.stopping = true;
+    }
+    this.saveRegistry();
+    this.onStateChange?.();
+    if (liveWorker) {
+      await this.terminateWorker(liveWorker, { skipRecordSave: true });
+    }
+    this.listeners.delete(workerId);
     return record;
   }
 
   async resumeWorker(workerId: string, prompt?: string, caller: WorkerMutationCaller = "bot"): Promise<WorkerRecord> {
+    this.assertNotOwnerDriving(workerId, caller);
+    if (!this.records.has(workerId)) throw new ValidationError(`Worker "${workerId}" not found.`);
+    let worker = this.live.get(workerId);
+    if (worker?.stopping) {
+      await worker.stopPromise;
+      worker = this.live.get(workerId);
+    }
     this.assertNotOwnerDriving(workerId, caller);
     const record = this.records.get(workerId);
     if (!record) throw new ValidationError(`Worker "${workerId}" not found.`);
     if (!existsSync(record.sessionFile)) {
       throw new ValidationError(`Worker "${workerId}" session file is missing: ${record.sessionFile}`);
     }
-    let worker = this.live.get(workerId);
     const freshlySpawned = !worker;
     if (!worker) {
       worker = this.spawnForRecord(record);
@@ -1365,9 +1621,13 @@ export class WorkerSupervisor {
     return record;
   }
 
-  private terminateWorker(worker: LiveWorker): Promise<void> {
-    if (worker.settled) return Promise.resolve();
+  private terminateWorker(
+    worker: LiveWorker,
+    options: { skipRecordSave?: boolean; preserveErrorStatus?: boolean } = {},
+  ): Promise<void> {
+    if (worker.settled) return worker.stopPromise ?? Promise.resolve();
     worker.stopping = true;
+    if (worker.stopPromise) return worker.stopPromise;
     const finalize = () => {
       if (worker.settled) return;
       worker.settled = true;
@@ -1376,18 +1636,36 @@ export class WorkerSupervisor {
       worker.queuedSteering = [];
       worker.queuedFollowUp = [];
       this.rejectAllPending(worker, new Error(`Worker "${worker.record.workerId}" stopped.`));
-      if (this.live.get(worker.record.workerId) === worker) {
+      const att = this.userAttachments.get(worker.record.workerId);
+      if (att) att.heldDialogRequestId = undefined;
+      const isCurrentLive = this.live.get(worker.record.workerId) === worker;
+      if (isCurrentLive) {
         this.live.delete(worker.record.workerId);
-        worker.record.status = "stopped";
-        worker.record.pendingDialog = undefined;
-        this.touch(worker.record);
+      }
+      const hadDialog = Boolean(worker.record.pendingDialog);
+      worker.record.pendingDialog = undefined;
+      if (isCurrentLive && this.records.get(worker.record.workerId) === worker.record) {
+        if (!(options.preserveErrorStatus && worker.record.status === "error")) {
+          worker.record.status = "stopped";
+          worker.record.updatedAt = new Date(this.now()).toISOString();
+        }
+        if (!options.skipRecordSave) {
+          this.saveRegistry();
+          this.onStateChange?.();
+          this.emitStream(worker.record.workerId, { type: "status", record: { ...worker.record } });
+        }
+      }
+      if (isCurrentLive) {
+        if (hadDialog) this.emitStream(worker.record.workerId, { type: "dialog_cleared" });
+        this.emitStream(worker.record.workerId, { type: "queue_update", steering: [], followUp: [] });
       }
     };
     if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
       finalize();
-      return Promise.resolve();
+      worker.stopPromise = Promise.resolve();
+      return worker.stopPromise;
     }
-    return new Promise<void>((resolvePromise) => {
+    worker.stopPromise = new Promise<void>((resolvePromise) => {
       let resolved = false;
       const done = () => {
         if (resolved) return;
@@ -1418,6 +1696,7 @@ export class WorkerSupervisor {
       }, 2000);
       killTimer.unref?.();
     });
+    return worker.stopPromise;
   }
 
   async stopAll(): Promise<void> {
