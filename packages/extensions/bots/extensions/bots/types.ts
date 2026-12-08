@@ -8,6 +8,8 @@ export const MAX_TRIGGER_HISTORY = 20;
 export const DEFAULT_TRIGGER_ERROR_PAUSE_STREAK = 5;
 export const DEFAULT_TRIGGER_TIMEOUT_MS = 60_000;
 export const DEFAULT_WORKER_QUIET_MS = 10 * 60 * 1000;
+export const DEFAULT_WORKER_IDLE_STOP_MS = 30 * 60 * 1000;
+export const DEFAULT_WORKER_STALE_UNLINK_MS = 3 * 24 * 60 * 60 * 1000;
 
 export const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type BotThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];

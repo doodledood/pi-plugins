@@ -44,6 +44,8 @@ export interface BotsOverrides {
   triggerTickMs?: number;
   inboxPollMs?: number;
   workerQuietMs?: number;
+  workerIdleStopMs?: number;
+  workerStaleUnlinkMs?: number;
   workerSpawnConfig?: WorkerSpawnConfig;
   onNotify?: (level: "info" | "warning" | "error", text: string) => void;
   onScheduler?: (scheduler: TriggerScheduler | undefined) => void;
@@ -417,6 +419,8 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
       onStateChange: () => refreshStatusBadge(),
       now,
       ...(overrides.workerQuietMs !== undefined ? { quietMs: overrides.workerQuietMs } : {}),
+      ...(overrides.workerIdleStopMs !== undefined ? { idleStopMs: overrides.workerIdleStopMs } : {}),
+      ...(overrides.workerStaleUnlinkMs !== undefined ? { staleUnlinkMs: overrides.workerStaleUnlinkMs } : {}),
       ...(overrides.workerSpawnConfig ? { spawnConfig: overrides.workerSpawnConfig } : {}),
     });
     workerSupervisor.startMonitoring();

@@ -5,9 +5,10 @@ import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { STATUS_KEY } from "./index.ts";
+import { BotLockManager } from "./locks.ts";
 import { createBotHarness, textOf, waitUntil } from "./pi-harness.ts";
-import { BotStore, getSingleBotPaths } from "./store.ts";
-import { attachLfLineReader, readWorkerRecords, type WorkerSupervisor } from "./workers.ts";
+import { BotStore, getSingleBotPaths, writeJsonAtomic } from "./store.ts";
+import { attachLfLineReader, readWorkerRecords, unlinkOfflineWorkerRecord, WorkerSupervisor } from "./workers.ts";
 
 /** Writes a standalone fake Pi RPC binary speaking Pi's LF-delimited JSONL protocol. */
 function writeFakeRpcBin(dir: string): string {
@@ -23,6 +24,9 @@ const sessionFile = sessionIdx >= 0 ? args[sessionIdx + 1] : undefined;
 if (process.env.PI_BOT_WORKER !== "1") {
   process.stderr.write("missing PI_BOT_WORKER=1\\n");
   process.exit(2);
+}
+if (process.env.FAKE_RPC_WRITE_PID === "1" && sessionFile) {
+  appendFileSync(sessionFile + ".pids", String(process.pid) + "\\n", "utf8");
 }
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -350,4 +354,548 @@ test("attachLfLineReader preserves multi-byte UTF-8 split across chunks and neve
   stream.end();
   stop();
   assert.deepEqual(lines, [`{"text":"hello — 🚀 \u2028 line\u2029sep"}`, `{"n":2}`]);
+});
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function readPidsForSession(sessionFile: string): number[] {
+  const path = `${sessionFile}.pids`;
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((s) => Number(s));
+}
+
+test("worker lifecycle: idle auto-stop (timer + 30m default), keeps working/waiting_input/attached live, cleans PROVIDER_ERR child, preserves .jsonl and resumes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-idle-stop-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Worker lifecycle test", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+
+  // Part A: real timer-driven auto-stop with short configurable workerIdleStopMs.
+  let supervisor: WorkerSupervisor | undefined;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      workerQuietMs: 60_000,
+      workerIdleStopMs: 350,
+      workerSpawnConfig: { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1" } },
+      onWorkers: (s) => {
+        supervisor = s;
+      },
+    },
+  });
+
+  try {
+    assert.ok(supervisor);
+    const [idleRec, attachedIdleRec, workingRec, waitingRec, errRec] = await Promise.all([
+      supervisor!.startWorker({ label: "idle-worker", prompt: "quick task" }),
+      supervisor!.startWorker({ label: "attached-idle", prompt: "quick attached" }),
+      supervisor!.startWorker({ label: "busy-worker", prompt: "STAY_QUIET" }),
+      supervisor!.startWorker({ label: "ask-worker", prompt: "ASK_SELECT" }),
+      supervisor!.startWorker({ label: "err-worker", prompt: "PROVIDER_ERR" }),
+    ]);
+
+    // Owner has attached-idle open in the worker console overlay -> must NOT be auto-stopped while open!
+    supervisor!.attachUser(attachedIdleRec.workerId);
+
+    await waitUntil(
+      () =>
+        supervisor!.getRecord(idleRec.workerId)?.status === "idle" &&
+        supervisor!.getRecord(attachedIdleRec.workerId)?.status === "idle" &&
+        supervisor!.getRecord(workingRec.workerId)?.status === "working" &&
+        supervisor!.getRecord(waitingRec.workerId)?.status === "waiting_input" &&
+        supervisor!.getRecord(errRec.workerId)?.status === "error",
+      5000,
+    );
+
+    const idleJsonlBefore = readFileSync(idleRec.sessionFile, "utf8");
+    const idlePidBefore = readPidsForSession(idleRec.sessionFile)[0]!;
+    const attachedPid = readPidsForSession(attachedIdleRec.sessionFile)[0]!;
+    const errPidBefore = readPidsForSession(errRec.sessionFile)[0]!;
+    const workingPid = readPidsForSession(workingRec.sessionFile)[0]!;
+    const waitingPid = readPidsForSession(waitingRec.sessionFile)[0]!;
+    assert.ok(isPidAlive(idlePidBefore), "idle worker child should initially be alive");
+    assert.ok(isPidAlive(errPidBefore), "PROVIDER_ERR child should initially be alive");
+    const callsBeforeIdleStop = h.calls.length;
+    const alertsBeforeIdleStop = h.desktopAlerts.length;
+
+    // Wait for real setInterval auto-stop to fire on the unattached idle worker and PROVIDER_ERR child.
+    await waitUntil(
+      () =>
+        supervisor!.getRecord(idleRec.workerId)?.status === "stopped" &&
+        !isPidAlive(idlePidBefore) &&
+        !isPidAlive(errPidBefore),
+      5000,
+    );
+
+    // Idle auto-stop is silent (no LLM wake, no desktop alert), updates counts & badge, keeps record + .jsonl intact.
+    assert.equal(h.calls.length, callsBeforeIdleStop, "idle auto-stop must not wake parent bot LLM");
+    assert.equal(h.desktopAlerts.length, alertsBeforeIdleStop, "idle auto-stop must not emit desktop alert");
+    assert.equal(supervisor!.workerCounts().live, 3, "working + waiting_input + attached-idle remain live");
+    assert.equal(supervisor!.workerCounts().stopped, 1);
+    assert.equal(existsSync(idleRec.sessionFile), true, "idle worker .jsonl must remain on disk");
+    assert.equal(readFileSync(idleRec.sessionFile, "utf8"), idleJsonlBefore, ".jsonl bytes must remain untouched");
+
+    // Registry on disk reflects status=stopped for idle worker and keeps error status/lastError for PROVIDER_ERR worker.
+    const persisted = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: Array<Record<string, unknown>> };
+    const persistedIdle = persisted.workers.find((w) => w.workerId === idleRec.workerId);
+    const persistedErr = persisted.workers.find((w) => w.workerId === errRec.workerId);
+    assert.equal(persistedIdle?.status, "stopped");
+    assert.equal(persistedErr?.status, "error");
+    assert.equal(persistedErr?.lastError, "rate limit");
+
+    // Working, waiting_input, and console-attached workers MUST remain untouched past idleStopMs!
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(supervisor!.getRecord(workingRec.workerId)?.status, "working");
+    assert.equal(supervisor!.getRecord(waitingRec.workerId)?.status, "waiting_input");
+    assert.equal(supervisor!.getRecord(attachedIdleRec.workerId)?.status, "idle");
+    assert.ok(isPidAlive(workingPid), "working worker process must never be auto-stopped");
+    assert.ok(isPidAlive(waitingPid), "waiting_input worker process must never be auto-stopped");
+    assert.ok(isPidAlive(attachedPid), "console-attached idle worker must not be auto-stopped while open");
+
+    // Detaching the owner console allows attached-idle to auto-stop on the next sweep!
+    supervisor!.detachUser(attachedIdleRec.workerId);
+    await waitUntil(() => supervisor!.getRecord(attachedIdleRec.workerId)?.status === "stopped" && !isPidAlive(attachedPid), 5000);
+    assert.equal(supervisor!.workerCounts().live, 2);
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch · 2 active (1 input)");
+
+    // Resuming the auto-stopped worker continues the exact same .jsonl session!
+    await supervisor!.resumeWorker(idleRec.workerId, "resumed after auto-stop");
+    await waitUntil(() => {
+      const rec = supervisor!.getRecord(idleRec.workerId);
+      return rec?.lastAssistantText === "ECHO:resumed after auto-stop" && rec.status === "idle";
+    }, 5000);
+    const pidsAfterResume = readPidsForSession(idleRec.sessionFile);
+    assert.equal(pidsAfterResume.length, 2, "resume spawned a fresh RPC process");
+    assert.notEqual(pidsAfterResume[1], idlePidBefore);
+    const resumedJsonl = readFileSync(idleRec.sessionFile, "utf8");
+    assert.ok(resumedJsonl.startsWith(idleJsonlBefore), "prior .jsonl history preserved verbatim");
+    assert.match(resumedJsonl, /ECHO:resumed after auto-stop/);
+
+    // Concurrent resumeWorker during an in-flight stopWorker waits cleanly and respawns without failing.
+    const stopPromise = supervisor!.stopWorker(idleRec.workerId);
+    const resumePromise = supervisor!.resumeWorker(idleRec.workerId, "after concurrent stop");
+    await Promise.all([stopPromise, resumePromise]);
+    await waitUntil(() => {
+      const rec = supervisor!.getRecord(idleRec.workerId);
+      return rec?.lastAssistantText === "ECHO:after concurrent stop" && rec.status === "idle";
+    }, 5000);
+    assert.equal(supervisor!.getRecord(idleRec.workerId)?.status, "idle");
+
+    await h.dispose();
+
+    // Part B: default 30-minute idle threshold with fake clock (not stopped at 29m59s, stopped at 30m00s).
+    let clockMs = Date.parse("2026-12-08T10:00:00.000Z");
+    const sup30m = new WorkerSupervisor({
+      store,
+      botId: "orch",
+      notifier: { notify() {} },
+      deliver() {},
+      now: () => clockMs,
+      spawnConfig: { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1" } },
+    });
+    try {
+      const w30 = await sup30m.startWorker({ label: "default-30m", prompt: "hello 30m" });
+      await waitUntil(() => sup30m.getRecord(w30.workerId)?.status === "idle", 5000);
+      const pid30 = readPidsForSession(w30.sessionFile)[0]!;
+
+      clockMs += 30 * 60 * 1000 - 1000; // 29m 59s
+      await sup30m.sweepLifecycle();
+      assert.equal(sup30m.getRecord(w30.workerId)?.status, "idle", "must NOT auto-stop before 30m");
+      assert.ok(isPidAlive(pid30));
+
+      clockMs += 1000; // exact 30m 00s
+      await sup30m.sweepLifecycle();
+      assert.equal(sup30m.getRecord(w30.workerId)?.status, "stopped", "must auto-stop at default 30m");
+      assert.equal(isPidAlive(pid30), false);
+      assert.equal(existsSync(w30.sessionFile), true, ".jsonl preserved after 30m auto-stop");
+    } finally {
+      await sup30m.stopAll();
+    }
+  } finally {
+    await h.dispose().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worker lifecycle: stale stopped/error records auto-unlink after 3d default on startup/sweep/write/read while preserving .jsonl files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-stale-unlink-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Stale cleanup test", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+  mkdirSync(bp.workersDir, { recursive: true });
+
+  const DAY = 24 * 60 * 60 * 1000;
+  let clockMs = Date.parse("2026-12-08T12:00:00.000Z");
+
+  const makeFixture = (id: string, status: "stopped" | "error", updatedOffsetMs: number, activityOffsetMs?: number) => {
+    const sessionFile = join(bp.workersDir, `${id}.jsonl`);
+    const content = `{"type":"session","version":3,"id":"${id}","cwd":"${workspace}"}\n{"marker":"keep-${id}"}\n`;
+    writeFileSync(sessionFile, content, "utf8");
+    return {
+      sessionFile,
+      content,
+      rawRecord: {
+        schemaVersion: 1,
+        workerId: id,
+        label: id,
+        cwd: workspace,
+        sessionFile,
+        status,
+        createdAt: new Date(clockMs - 5 * DAY).toISOString(),
+        updatedAt: new Date(clockMs - updatedOffsetMs).toISOString(),
+        ...(activityOffsetMs !== undefined ? { lastActivityAt: new Date(clockMs - activityOffsetMs).toISOString() } : {}),
+        ...(status === "error" ? { lastError: "old error" } : {}),
+      },
+    };
+  };
+
+  // w-stale-stopped omits lastActivityAt to verify cross-defaulting from updatedAt (not nowIso).
+  const staleStopped = makeFixture("w-stale-stopped", "stopped", 3 * DAY + 1000, undefined);
+  const staleError = makeFixture("w-stale-error", "error", 4 * DAY, 4 * DAY);
+  const freshStopped = makeFixture("w-fresh-stopped", "stopped", 3 * DAY - 60 * 60 * 1000, 3 * DAY - 60 * 60 * 1000);
+  const freshError = makeFixture("w-fresh-error", "error", 1 * DAY, 1 * DAY);
+  const recentlyStoppedOldAct = makeFixture("w-recent-stop", "stopped", 60 * 60 * 1000, 4 * DAY);
+  const allFixtures = [staleStopped, staleError, freshStopped, freshError, recentlyStoppedOldAct];
+
+  writeJsonAtomic(bp.workersRegistry, {
+    schemaVersion: 1,
+    workers: allFixtures.map((f) => f.rawRecord),
+  });
+
+  try {
+    // 1. Stateless readWorkerRecords filters stale entries without modifying workers.json on disk.
+    const stateless = readWorkerRecords(store, "orch", { isBotLive: false, now: () => clockMs });
+    assert.deepEqual(
+      stateless.map((r) => r.workerId).sort(),
+      ["w-fresh-error", "w-fresh-stopped", "w-recent-stop"],
+      "readWorkerRecords must filter >=3d stopped/error records (including records omitting lastActivityAt)",
+    );
+    const diskBeforeStartup = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: unknown[] };
+    assert.equal(diskBeforeStartup.workers.length, 5, "stateless readWorkerRecords must not mutate disk");
+
+    // 2. Startup auto-unlinks stale stopped/error records and persists workers.json immediately, keeping all .jsonl files!
+    const sup = new WorkerSupervisor({
+      store,
+      botId: "orch",
+      notifier: { notify() {} },
+      deliver() {},
+      now: () => clockMs,
+      spawnConfig: { piBin: fakeBin },
+    });
+    try {
+      assert.deepEqual(
+        sup.listRecords().map((r) => r.workerId).sort(),
+        ["w-fresh-error", "w-fresh-stopped", "w-recent-stop"],
+      );
+      const diskAfterStartup = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: Array<{ workerId: string }> };
+      assert.deepEqual(
+        diskAfterStartup.workers.map((r) => r.workerId).sort(),
+        ["w-fresh-error", "w-fresh-stopped", "w-recent-stop"],
+        "startup must immediately persist unlinked stale records to workers.json",
+      );
+      for (const f of allFixtures) {
+        assert.equal(existsSync(f.sessionFile), true, `.jsonl must be preserved on startup: ${f.sessionFile}`);
+        assert.equal(readFileSync(f.sessionFile, "utf8"), f.content);
+      }
+
+      // 3. Advance clock 2h so w-fresh-stopped crosses 3 days while a live working worker stays alive -> sweep unlinks only w-fresh-stopped!
+      const liveWorking = await sup.startWorker({ label: "live-long", prompt: "STAY_QUIET" });
+      await waitUntil(() => sup.getRecord(liveWorking.workerId)?.status === "working", 5000);
+
+      clockMs += 2 * 60 * 60 * 1000; // w-fresh-stopped is now 3d + 1h old
+      await sup.sweepLifecycle();
+      assert.equal(sup.getRecord("w-fresh-stopped"), undefined, "sweep must auto-unlink newly stale stopped record");
+      assert.ok(sup.getRecord("w-fresh-error"), "1d+2h error record must remain");
+      assert.ok(sup.getRecord("w-recent-stop"), "3h stopped record must remain");
+      assert.equal(sup.getRecord(liveWorking.workerId)?.status, "working", "live working worker must remain");
+
+      const diskAfterSweep = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: Array<{ workerId: string }> };
+      assert.equal(diskAfterSweep.workers.some((w) => w.workerId === "w-fresh-stopped"), false);
+      assert.equal(readFileSync(freshStopped.sessionFile, "utf8"), freshStopped.content, "unlinked .jsonl preserved");
+
+      // 4. Write-path pruning: advance clock past 3d for w-fresh-error (without calling sweep first) -> stopping live worker saves & prunes w-fresh-error too!
+      clockMs += 2 * DAY;
+      await sup.stopWorker(liveWorking.workerId);
+      const diskAfterWrite = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: Array<{ workerId: string }> };
+      assert.equal(diskAfterWrite.workers.some((w) => w.workerId === "w-fresh-error"), false, "write path must prune stale error record");
+      assert.ok(diskAfterWrite.workers.some((w) => w.workerId === liveWorking.workerId), "just-stopped worker stays");
+      assert.equal(readFileSync(freshError.sessionFile, "utf8"), freshError.content, "stale error .jsonl preserved");
+    } finally {
+      await sup.stopAll();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bot_session delete & WorkerSupervisor.deleteWorker unlink idle/stopped/error while refusing working/waiting_input/console-attached and preserving .jsonl", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-delete-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Delete action test", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+
+  let supervisor: WorkerSupervisor | undefined;
+  let nextToolArgs: Record<string, unknown> | undefined;
+  const toolResults: Array<{ text: string; isError?: boolean; details?: unknown }> = [];
+
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      workerSpawnConfig: { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1" } },
+      onWorkers: (s) => {
+        supervisor = s;
+      },
+    },
+    replies: (ctx) => {
+      const lastMsg = (ctx.messages as any[]).at(-1);
+      if (lastMsg?.role === "toolResult") {
+        toolResults.push({
+          text: textOf(lastMsg.content),
+          isError: lastMsg.isError,
+          details: lastMsg.details,
+        });
+        return { kind: "text", text: "done" };
+      }
+      if (nextToolArgs) {
+        const args = nextToolArgs;
+        nextToolArgs = undefined;
+        return { kind: "tool", name: "bot_session", args };
+      }
+      return { kind: "text", text: "ok" };
+    },
+  });
+
+  const runBotSession = async (args: Record<string, unknown>) => {
+    const before = toolResults.length;
+    nextToolArgs = args;
+    await h.prompt(`call bot_session ${String(args.action)}`);
+    assert.equal(toolResults.length, before + 1);
+    return toolResults.at(-1)!;
+  };
+
+  try {
+    assert.ok(supervisor);
+    const idleW = await supervisor!.startWorker({ label: "idle-del", prompt: "quick" });
+    const stoppedW = await supervisor!.startWorker({ label: "stopped-del", prompt: "quick2" });
+    const errW = await supervisor!.startWorker({ label: "err-del", prompt: "CRASH_NOW" });
+    const workingW = await supervisor!.startWorker({ label: "working-del", prompt: "STAY_QUIET" });
+    const waitingW = await supervisor!.startWorker({ label: "waiting-del", prompt: "ASK_SELECT" });
+
+    await waitUntil(
+      () =>
+        supervisor!.getRecord(idleW.workerId)?.status === "idle" &&
+        supervisor!.getRecord(stoppedW.workerId)?.status === "idle" &&
+        supervisor!.getRecord(errW.workerId)?.status === "error" &&
+        supervisor!.getRecord(workingW.workerId)?.status === "working" &&
+        supervisor!.getRecord(waitingW.workerId)?.status === "waiting_input",
+      5000,
+    );
+    await supervisor!.stopWorker(stoppedW.workerId);
+
+    const idlePid = readPidsForSession(idleW.sessionFile)[0]!;
+    const idleBytes = readFileSync(idleW.sessionFile, "utf8");
+    const stoppedBytes = readFileSync(stoppedW.sessionFile, "utf8");
+    const errBytes = readFileSync(errW.sessionFile, "utf8");
+
+    // 1. Refuses working, waiting_input, and console-attached workers clearly without unlinking or killing them.
+    const workingRes = await runBotSession({ action: "delete", workerId: workingW.workerId });
+    assert.equal(workingRes.isError, true, "delete on working worker must fail");
+    assert.match(workingRes.text, /working/i);
+    assert.match(workingRes.text, /stop/i);
+    assert.ok(supervisor!.getRecord(workingW.workerId));
+
+    const waitingRes = await runBotSession({ action: "delete", workerId: waitingW.workerId });
+    assert.equal(waitingRes.isError, true, "delete on waiting_input worker must fail");
+    assert.match(waitingRes.text, /waiting_input/i);
+    assert.match(waitingRes.text, /stop/i);
+    assert.ok(supervisor!.getRecord(waitingW.workerId));
+
+    supervisor!.attachUser(idleW.workerId);
+    const attachedRes = await runBotSession({ action: "delete", workerId: idleW.workerId });
+    assert.equal(attachedRes.isError, true, "delete on console-attached worker must fail");
+    assert.match(attachedRes.text, /console/i);
+    assert.ok(supervisor!.getRecord(idleW.workerId));
+    supervisor!.detachUser(idleW.workerId);
+
+    // 2. Missing / unknown workerId fails clearly.
+    const missingIdRes = await runBotSession({ action: "delete" });
+    assert.equal(missingIdRes.isError, true);
+    assert.match(missingIdRes.text, /workerId/i);
+
+    const unknownRes = await runBotSession({ action: "delete", workerId: "w-missing" });
+    assert.equal(unknownRes.isError, true);
+    assert.match(unknownRes.text, /not found/i);
+
+    // 3. Idle worker: stops child process, unlinks from workers.json & list, reports preserved .jsonl path, keeps .jsonl intact!
+    const idleRes = await runBotSession({ action: "delete", workerId: idleW.workerId });
+    assert.notEqual(idleRes.isError, true, `expected idle delete to succeed, got: ${idleRes.text}`);
+    assert.ok(idleRes.text.includes(idleW.sessionFile), "tool response must report preserved .jsonl path");
+    assert.equal((idleRes.details as Record<string, unknown>)?.unlinked, true);
+    assert.equal((idleRes.details as Record<string, unknown>)?.sessionFile, idleW.sessionFile);
+    assert.equal((idleRes.details as Record<string, unknown>)?.sessionFilePreserved, true);
+    assert.equal(isPidAlive(idlePid), false, "idle worker child process must be terminated on delete");
+    assert.equal(supervisor!.getRecord(idleW.workerId), undefined);
+    assert.equal(existsSync(idleW.sessionFile), true, "idle worker .jsonl MUST stay on disk");
+    assert.equal(readFileSync(idleW.sessionFile, "utf8"), idleBytes);
+
+    // 4. Stopped & error workers: unlink cleanly, report preserved .jsonl path, keep .jsonl intact!
+    const stoppedRes = await runBotSession({ action: "delete", workerId: stoppedW.workerId });
+    assert.notEqual(stoppedRes.isError, true, `expected stopped delete to succeed, got: ${stoppedRes.text}`);
+    assert.ok(stoppedRes.text.includes(stoppedW.sessionFile));
+    assert.equal(readFileSync(stoppedW.sessionFile, "utf8"), stoppedBytes);
+
+    const errRes = await runBotSession({ action: "delete", workerId: errW.workerId });
+    assert.notEqual(errRes.isError, true, `expected error delete to succeed, got: ${errRes.text}`);
+    assert.ok(errRes.text.includes(errW.sessionFile));
+    assert.equal(readFileSync(errW.sessionFile, "utf8"), errBytes);
+
+    // Confirm bot_session list and workers.json on disk contain ONLY workingW and waitingW.
+    const listRes = await runBotSession({ action: "list" });
+    assert.doesNotMatch(listRes.text, new RegExp(`${idleW.workerId}|${stoppedW.workerId}|${errW.workerId}`));
+    assert.match(listRes.text, new RegExp(workingW.workerId));
+    assert.match(listRes.text, new RegExp(waitingW.workerId));
+    const disk = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: Array<{ workerId: string }> };
+    assert.deepEqual(
+      disk.workers.map((w) => w.workerId).sort(),
+      [workingW.workerId, waitingW.workerId].sort(),
+    );
+
+    // 5. After disposing (bot offline), verify offline unlink helper & live-lock refusal & INV-G2 source lock.
+    await h.dispose();
+
+    // Live lock from another instance refuses offline unlink!
+    const otherLocks = new BotLockManager({ instanceId: "other-tab" });
+    const ownLocks = new BotLockManager({ instanceId: "this-tab" });
+    assert.equal(otherLocks.acquire(bp.lock).ok, true);
+    try {
+      assert.throws(() => unlinkOfflineWorkerRecord(store, "orch", workingW.workerId, ownLocks), /another|active|open/i);
+    } finally {
+      otherLocks.release(bp.lock);
+    }
+
+    // When offline (unlocked), unlinks record cleanly while keeping .jsonl intact!
+    const workingBytes = readFileSync(workingW.sessionFile, "utf8");
+    const unlinked = unlinkOfflineWorkerRecord(store, "orch", workingW.workerId, ownLocks);
+    assert.equal(unlinked.sessionFile, workingW.sessionFile);
+    assert.equal(existsSync(workingW.sessionFile), true);
+    assert.equal(readFileSync(workingW.sessionFile, "utf8"), workingBytes);
+    assert.deepEqual(
+      readWorkerRecords(store, "orch", { isBotLive: false }).map((w) => w.workerId),
+      [waitingW.workerId],
+    );
+
+    // INV-G2 structural lock: workers.ts must NEVER import or call fs file-deletion primitives.
+    const workersSource = readFileSync(join(import.meta.dirname, "workers.ts"), "utf8");
+    assert.doesNotMatch(
+      workersSource,
+      /\b(?:unlinkSync|rmSync|rmdirSync)\b|from\s+["']node:fs(?:\/promises)?["'][^;\n]*\b(?:unlink|rm|rmdir)\b|\b(?:fs|fsPromises)\.(?:unlink|rm|rmdir)\b|\b(?:unlink|rm|rmdir)\s*\(/,
+      "workers.ts must never import or invoke filesystem deletion primitives (INV-G2)",
+    );
+  } finally {
+    await h.dispose().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worker lifecycle edge cases: stale live PROVIDER_ERR auto-unlinks cleanly and startWorker rolls back on synchronous spawn failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-repairs-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Repair checks", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+
+  const DAY = 24 * 60 * 60 * 1000;
+  let clockMs = Date.parse("2026-12-08T10:00:00.000Z");
+
+  const sup = new WorkerSupervisor({
+    store,
+    botId: "orch",
+    notifier: { notify() {} },
+    deliver() {},
+    now: () => clockMs,
+    idleStopMs: 30 * 60 * 1000,
+    staleUnlinkMs: 3 * DAY,
+    spawnConfig: { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1" } },
+  });
+
+  try {
+    // 1. Live PROVIDER_ERR worker whose clock jumps straight past staleUnlinkMs (e.g. laptop sleep > 3d)
+    //    must BOTH terminate its child process AND unlink from memory + workers.json while keeping .jsonl!
+    const errW = await sup.startWorker({ label: "stale-live-err", prompt: "PROVIDER_ERR" });
+    await waitUntil(() => sup.getRecord(errW.workerId)?.status === "error", 5000);
+    const errPid = readPidsForSession(errW.sessionFile)[0]!;
+    const errBytes = readFileSync(errW.sessionFile, "utf8");
+    assert.ok(isPidAlive(errPid));
+
+    clockMs += 4 * DAY;
+    await sup.sweepLifecycle();
+    assert.equal(isPidAlive(errPid), false, "stale live PROVIDER_ERR child process must be terminated");
+    assert.equal(sup.getRecord(errW.workerId), undefined, "stale live PROVIDER_ERR record must be unlinked from memory");
+    const disk = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: Array<{ workerId: string }> };
+    assert.equal(disk.workers.some((w) => w.workerId === errW.workerId), false, "stale live PROVIDER_ERR must be unlinked from workers.json");
+    assert.equal(existsSync(errW.sessionFile), true, ".jsonl must be preserved on disk");
+    assert.equal(readFileSync(errW.sessionFile, "utf8"), errBytes);
+
+    // 2. Synchronous failure inside spawnForRecord (e.g. session/workers path blocked by a regular file)
+    //    must roll back the in-memory record so no phantom idle worker remains!
+    const blockedStore = new BotStore(join(root, "blocked-agent"));
+    blockedStore.createBot({ id: "blk", name: "Blk", role: "Blocked spawn", cwd: workspace });
+    const blockedBp = getSingleBotPaths(join(root, "blocked-agent"), "blk");
+    writeFileSync(join(blockedBp.dir, "session"), "not-a-dir", "utf8");
+    const blockedSup = new WorkerSupervisor({
+      store: blockedStore,
+      botId: "blk",
+      notifier: { notify() {} },
+      deliver() {},
+      now: () => clockMs,
+      spawnConfig: { piBin: fakeBin },
+    });
+    try {
+      await assert.rejects(() => blockedSup.startWorker({ label: "phantom", prompt: "hi" }));
+      assert.deepEqual(blockedSup.listRecords(), [], "failed startWorker must leave zero phantom records");
+    } finally {
+      await blockedSup.stopAll();
+    }
+  } finally {
+    await sup.stopAll();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -32,8 +32,9 @@ Proves: the package works standalone (zero dependency on other `pi-plugins` pack
   triggers (`outputGuard` spill files, `origin: "script"` policy, live reload, error backoff), and
   two-way bot-to-bot messaging (`inbox/` atomic claims, live & offline catch-up, no hop cutoff).
 - Managed persisted Pi RPC worker sessions (`bot_session`: `start`, `send`, `respond`, `list`,
-  `read`, `abort`, `stop`, `resume`, `done`/`needs_input`/`problem`/`paused`/`quiet` relays, clean
-  shutdown).
+  `read`, `abort`, `stop`, `resume`, `delete`, `done`/`needs_input`/`problem`/`paused`/`quiet`
+  relays, 30m idle auto-stop keeping `working`/`waiting_input`/console-attached workers live, 3d
+  stale `stopped`/`error` auto-unlink, clean shutdown, and strict `.jsonl` preservation on disk).
 - Live in-tab worker console overlay (`worker-console.ts`) wired directly to `WorkerSupervisor`
   (fake + real `pi --mode rpc` delta streaming, `get_messages` hydration, steer/follow-up/dequeue,
   native dialog answering, explicit `Ctrl+X` abort, `Esc` returning to the bot without aborting,
@@ -41,9 +42,10 @@ Proves: the package works standalone (zero dependency on other `pi-plugins` pack
   concurrency handback, serialized overlay-hide background approval coordination, and clean
   teardown on `stopAll()`/`session_shutdown`).
 - Unified active/needs-input/idle worker session status across the 42-cell-bounded footer badge
-  and all `/bots` surfaces (list header, bot row, active-first `Workers` tab with `w`/`a`/`x`
-  shortcuts, and delete confirmation), plus directory-wide static scans enforcing standalone
-  operation, zero daemon/tab spawners, native mouse routing, and single-writer worker safety.
+  and all `/bots` surfaces (list header, bot row, active-first `Workers` tab with `w`/`a`/`x`/`u`
+  shortcuts, target-named worker unlink confirmation, stale-worker filtering, and bot delete
+  confirmation), plus directory-wide static scans enforcing standalone operation, zero daemon/tab
+  spawners, native mouse routing, and single-writer worker safety.
 - `/bots` and worker console interactive TUI overlays render cleanly at 60, 100, and 140 columns
   with real ANSI paint and target-named delete confirmation.
 

@@ -954,7 +954,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
     name: "bot_session",
     label: "bot_session",
     description:
-      "Active bot sessions only. Start, message, respond to input dialogs, inspect, pause (abort), stop, or resume persisted child Pi worker sessions. Workers notify this bot automatically on done, needs_input, problem, paused, and quiet events.",
+      "Active bot sessions only. Start, message, respond to input dialogs, inspect, pause (abort), stop, resume, or delete (unlink from workers.json while preserving the .jsonl file on disk) persisted child Pi worker sessions. Workers notify this bot automatically on done, needs_input, problem, paused, and quiet events; idle worker processes auto-stop after 30 minutes and stopped/error records auto-unlink after 3 days (.jsonl files are never deleted).",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("start"),
@@ -965,8 +965,11 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
         Type.Literal("abort"),
         Type.Literal("stop"),
         Type.Literal("resume"),
+        Type.Literal("delete"),
       ]),
-      workerId: Type.Optional(Type.String({ description: "Worker session id (required for send, respond, read, abort, stop, resume)." })),
+      workerId: Type.Optional(
+        Type.String({ description: "Worker session id (required for send, respond, read, abort, stop, resume, delete)." }),
+      ),
       prompt: Type.Optional(Type.String({ description: "Initial prompt (start) or optional follow-up prompt (resume)." })),
       message: Type.Optional(Type.String({ description: "Message to send to the worker (send)." })),
       deliverAs: Type.Optional(Type.Union([Type.Literal("followUp"), Type.Literal("steer")])),
@@ -1080,6 +1083,26 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             if (!id) throw new ValidationError('bot_session "resume" requires `workerId`.');
             const record = await workerSupervisor.resumeWorker(id, params.prompt);
             return { content: [{ type: "text", text: `Resumed worker ${record.workerId} (status: ${record.status}).` }], details: { worker: record } };
+          }
+
+          case "delete": {
+            const id = params.workerId?.trim();
+            if (!id) throw new ValidationError('bot_session "delete" requires `workerId`.');
+            const removed = await workerSupervisor.deleteWorker(id, "bot");
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Unlinked worker ${removed.workerId}${removed.label ? ` ("${removed.label}")` : ""} from workers.json; session file preserved on disk at ${removed.sessionFile}.`,
+                },
+              ],
+              details: {
+                worker: removed,
+                unlinked: true,
+                sessionFile: removed.sessionFile,
+                sessionFilePreserved: true,
+              },
+            };
           }
         }
       } catch (error) {

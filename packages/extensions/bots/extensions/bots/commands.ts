@@ -46,7 +46,7 @@ import {
   type WorkerConsoleMode,
   type WorkerDialogAnswer,
 } from "./worker-console.ts";
-import { readWorkerRecords, type WorkerSupervisor } from "./workers.ts";
+import { readWorkerRecords, unlinkOfflineWorkerRecord, type WorkerSupervisor } from "./workers.ts";
 
 export interface BotCommandsHandle {
   store: BotStore;
@@ -515,6 +515,20 @@ export async function executePanelAction(
         feedback: {
           level: "info" as const,
           text: `Stopped worker "${action.workerId}"; session preserved on disk.`,
+        },
+      };
+    }
+
+    case "unlink_worker": {
+      const removed =
+        activeBotId === action.botId && workerSupervisor
+          ? await workerSupervisor.deleteWorker(action.workerId, "owner")
+          : unlinkOfflineWorkerRecord(store, action.botId, action.workerId, locks, { now: handle.now });
+      handle.refreshStatusBadge(ctx);
+      return {
+        feedback: {
+          level: "info" as const,
+          text: `Unlinked worker "${removed.workerId}"; .jsonl preserved at ${removed.sessionFile}.`,
         },
       };
     }
