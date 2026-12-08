@@ -135,7 +135,7 @@ export async function run(ctx) {
       activeThreads: {},
       ...readJsonSafe(statePath, {}),
     };
-    if (state.initialized && !isManual && nowMs - Number(state.lastPollAtMs || 0) < (config.selfDmMinPollIntervalMs || 18_000)) return;
+    if (state.initialized && !isManual && nowMs - Number(state.lastPollAtMs || 0) < (config.selfDmMinPollIntervalMs ?? 18_000)) return;
 
     const { selfDmChannelId: channelId, ownerUserId: ownerId, ownerName, workspaceUrl } = config;
     if (!channelId || !ownerId) {

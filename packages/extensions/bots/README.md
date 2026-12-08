@@ -122,6 +122,7 @@ Rules live solely in `_shared/rules.json` and optional per-bot `<id>/rules.json`
 
 ## Optional integrations
 
+- **Portable fleet templates (`setup/bots/`):** For ready-to-fill hot/cold playbooks and memory skeletons, ask-first Slack safety rules, zero-token GitHub PR / Slack / morning-brief / memory-prune triggers, and an agent-guided setup runbook, see [`setup/bots/README.md`](../../../setup/bots/README.md) in the `pi-plugins` repository.
 - **[pi-mcp-adapter](https://github.com/nicobailon/pi-mcp-adapter):** Enables zero-token `ctx.mcp.call(tool, args, server?)` inside `.mjs` triggers (through `pi-mcp-adapter:runtime-tool-call:v1`) and single-evaluation MCP rule brokering (`pi-mcp-adapter:tool-approval-request`). Without `pi-mcp-adapter`, everything else — bots, crons, shell triggers, rules on built-in tools, bot-to-bot messaging, and `bot_session` — works standalone.
 - **`manifest-dev`:** Editable `_shared/INSTRUCTIONS.md` recommends starting heavy coding/research `bot_session` runs with `/figure-out` or `/auto` *when `manifest-dev` is available*. This is an editable, non-exclusive default: bots remain free to use other session platforms or tools whenever instructed or appropriate.
 - **Coexistence with `slack-companion`:** `@doodledood/pi-bots` has zero coupling to `slack-companion`. If you install both packages and attach a custom Slack watcher trigger to a bot, avoid watching the same Slack thread in `slack-companion` at the same time so both do not reply to the same message.

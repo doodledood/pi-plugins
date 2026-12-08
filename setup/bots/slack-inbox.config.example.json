@@ -4,12 +4,12 @@
   "workspaceUrl": "https://YOUR-WORKSPACE.slack.com",
   "selfDmChannelId": "D_YOUR_SELF_DM_CHANNEL_ID",
   "defaultBotId": "chief-of-staff",
+  "replyPolicyMode": "ask-first",
   "minPollIntervalMs": 90000,
   "selfDmMinPollIntervalMs": 18000,
   "selfDmThreadMaxAgeHours": 24,
   "selfDmBotPostMaxAgeHours": 4,
   "selfDmMaxActiveThreads": 10,
-  "trackedThreadsRefreshMs": 600000,
   "trackedThreadsPollEveryNTicks": 2,
   "maxTrackedThreads": 10,
   "trackedThreadMaxAgeHours": 48,
@@ -22,9 +22,18 @@
     "enabled": true,
     "model": "google/gemini-2.5-flash",
     "thinking": "off",
+    "serviceTier": "",
     "timeoutMs": 35000,
     "extraExtensions": [],
     "fallbackModels": []
+  },
+  "morningBrief": {
+    "timeZone": "",
+    "workdays": [1, 2, 3, 4, 5],
+    "startHour": 9,
+    "catchupEndHour": 15,
+    "includeGitHubPrs": true,
+    "extraChecks": []
   },
   "noiseBotUserIds": [],
   "noiseBotNames": [
@@ -32,11 +41,12 @@
     "Slackbot"
   ],
   "noiseChannelNames": [
-    "#staging-deploys",
-    "#production-deploys"
+    "#example-staging-deploys",
+    "#example-prod-deploys"
   ],
   "ignoreUsernotedTypes": [
-    "jitcal"
+    "jitcal",
+    "saved"
   ],
   "botAlertRegex": "\\b(fail(ed|ure|ing)?|error(s)?|crash(ed)?|rollback|rolled back|reverted|outage|incident|sev[012]|500|502|503|504|400 errors|blocked|urgent|assigned( to)? you|mentioned you|commented on)\\b",
   "immediateUrgencyChannelPrefixes": [

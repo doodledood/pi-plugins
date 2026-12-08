@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const DEFAULT_AGENT_DIR = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 export const DEFAULT_BOTS_ROOT = join(DEFAULT_AGENT_DIR, "bots");
@@ -62,6 +63,21 @@ export function writeJsonAtomic(filePath, data) {
   renameSync(tmp, filePath);
 }
 
+export const VALID_REPLY_POLICY_MODES = new Set(["ask-first", "three-tier"]);
+
+export function resolveReplyPolicyMode(value) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return "ask-first";
+  }
+  const normalized = String(value).trim();
+  if (!VALID_REPLY_POLICY_MODES.has(normalized)) {
+    throw new Error(
+      `Invalid replyPolicyMode "${normalized}" in slack-inbox.config.json (expected "ask-first" or "three-tier").`,
+    );
+  }
+  return normalized;
+}
+
 export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
   const defaults = {
     ownerUserId: "",
@@ -69,6 +85,7 @@ export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
     workspaceUrl: "",
     selfDmChannelId: "",
     defaultBotId: "chief-of-staff",
+    replyPolicyMode: "ask-first",
     minPollIntervalMs: 90_000,
     selfDmMinPollIntervalMs: 18_000,
     selfDmThreadMaxAgeHours: 24,
@@ -86,6 +103,7 @@ export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
       enabled: true,
       model: "",
       thinking: "off",
+      serviceTier: "",
       timeoutMs: 35_000,
       extraExtensions: [],
       fallbackModels: [],
@@ -93,7 +111,7 @@ export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
     noiseBotUserIds: [],
     noiseBotNames: [],
     noiseChannelNames: [],
-    ignoreUsernotedTypes: ["jitcal"],
+    ignoreUsernotedTypes: ["jitcal", "saved"],
     botAlertRegex: "",
     immediateUrgencyChannelPrefixes: ["#ext-"],
     immediateUrgencyRegex: "",
@@ -474,10 +492,13 @@ export function releasePollLease(lockPath) {
 // Stateless headless Pi JSON triage helper (provider-agnostic fallback ladder)
 // ---------------------------------------------------------------------------
 
+const SERVICE_TIER_EXT = fileURLToPath(new URL("./pi-service-tier.mjs", import.meta.url));
+
 /**
  * Builds deterministic CLI arguments for a stateless headless Pi triage/routing subprocess.
  * Always passes `--no-extensions` so standard catalog models never pay extension or MCP server
- * boot overhead on poll ticks, while allowing opt-in `-e` entries via `triage.extraExtensions`.
+ * boot overhead on poll ticks, while allowing opt-in `-e` entries via `triage.extraExtensions`
+ * and optional sibling `pi-service-tier.mjs` when `serviceTier` is set.
  */
 export function buildHeadlessPiArgs({ sysPrompt, userPrompt, model = "", thinking = "off", extraExts = [] }) {
   return [
@@ -501,19 +522,34 @@ export function buildHeadlessPiArgs({ sysPrompt, userPrompt, model = "", thinkin
 }
 
 export function buildTriageAttempts(triageConfig = {}) {
-  const primary = { model: triageConfig.model || "", thinking: triageConfig.thinking || "off" };
+  const primary = {
+    model: triageConfig.model || "",
+    thinking: triageConfig.thinking || "off",
+    serviceTier: String(triageConfig.serviceTier || "").trim(),
+  };
   const attempts = [primary];
-  const seen = new Set([`${primary.model}|${primary.thinking}`]);
-  for (const fb of Array.isArray(triageConfig.fallbackModels) ? triageConfig.fallbackModels : []) {
+  const seen = new Set([`${primary.model}|${primary.thinking}|${primary.serviceTier}`]);
+  const pushAttempt = (entry) => {
     const norm =
-      typeof fb === "string"
-        ? { model: fb, thinking: primary.thinking }
-        : { model: fb?.model || "", thinking: fb?.thinking ?? primary.thinking };
-    const key = `${norm.model}|${norm.thinking}`;
+      typeof entry === "string"
+        ? { model: entry, thinking: primary.thinking, serviceTier: "" }
+        : {
+            model: entry?.model || "",
+            thinking: entry?.thinking ?? primary.thinking,
+            serviceTier: String(entry?.serviceTier || "").trim(),
+          };
+    const key = `${norm.model}|${norm.thinking}|${norm.serviceTier}`;
     if (!seen.has(key)) {
       seen.add(key);
       attempts.push(norm);
     }
+  };
+  // Always auto-fallback from flex/priority to standard on the same model before switching models.
+  if (primary.serviceTier) {
+    pushAttempt({ model: primary.model, thinking: primary.thinking, serviceTier: "" });
+  }
+  for (const fb of Array.isArray(triageConfig.fallbackModels) ? triageConfig.fallbackModels : []) {
+    pushAttempt(fb);
   }
   return attempts;
 }
@@ -543,11 +579,27 @@ export function extractAssistantFromPiJsonLines(stdout) {
   return { text, usage };
 }
 
-async function invokePiOnce({ sysPrompt, userPrompt, model, thinking, extraExts, timeoutMs, signal, piBin = "pi" }) {
-  const args = buildHeadlessPiArgs({ sysPrompt, userPrompt, model, thinking, extraExts });
+async function invokePiOnce({
+  sysPrompt,
+  userPrompt,
+  model,
+  thinking,
+  serviceTier = "",
+  extraExts = [],
+  timeoutMs,
+  signal,
+  piBin = "pi",
+}) {
+  const tier = String(serviceTier || "").trim();
+  const effectiveExts = [
+    ...extraExts,
+    ...(tier && existsSync(SERVICE_TIER_EXT) && !extraExts.includes(SERVICE_TIER_EXT) ? [SERVICE_TIER_EXT] : []),
+  ];
+  const args = buildHeadlessPiArgs({ sysPrompt, userPrompt, model, thinking, extraExts: effectiveExts });
+  const env = { ...process.env, PI_SERVICE_TIER: tier };
   const stdout = await new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) return rejectPromise(new Error("aborted"));
-    const child = spawn(piBin, args, { stdio: ["ignore", "pipe", "pipe"], env: process.env });
+    const child = spawn(piBin, args, { stdio: ["ignore", "pipe", "pipe"], env });
     let out = "", err = "", settled = false;
     const done = (fn, val) => {
       if (settled) return;
@@ -569,7 +621,7 @@ async function invokePiOnce({ sysPrompt, userPrompt, model, thinking, extraExts,
   });
 
   const { text, usage } = extractAssistantFromPiJsonLines(stdout);
-  return { text, usage, model };
+  return { text, usage, model, serviceTier: tier || "standard" };
 }
 
 export async function runPiFlashJson({ sysPrompt, userPrompt, config, signal, maxTimeoutMs = 45_000, invoke = invokePiOnce }) {
@@ -589,7 +641,7 @@ export async function runPiFlashJson({ sysPrompt, userPrompt, config, signal, ma
     try {
       return await invoke({ sysPrompt, userPrompt, ...attempt, extraExts, timeoutMs, signal });
     } catch (err) {
-      errors.push(`${attempt.model || "default"}: ${err instanceof Error ? err.message : String(err)}`);
+      errors.push(`${attempt.model || "default"}(${attempt.serviceTier || "std"}): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   throw new Error(errors.join(" -> "));

@@ -15,6 +15,7 @@ const expectedSkills = [
   "design-principles",
   "product-principles",
   "security-principles",
+  "sync-bots-setup",
   "sync-pi-setup",
   "working-practice-principles",
   "writing-principles",
