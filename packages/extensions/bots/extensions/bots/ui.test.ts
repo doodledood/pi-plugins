@@ -924,7 +924,7 @@ test("AC-2.3/AC-2.4: /bots counts active/needs-input/idle workers consistently a
     assert.doesNotMatch(delIdleOnly.join(" "), /active worker/, "delete confirm must never label idle workers as active");
   }
 
-  // Short split-pane heights (18x60 & 20x60) must keep selected worker row AND pinned `esc back` visible!
+  // Short split-pane heights (18x60 & 20x60) must keep selected worker row, complete worker summary counts, AND pinned `esc back` visible!
   for (const termRows of [18, 20]) {
     const maxRows = Math.max(8, Math.floor((termRows * 80) / 100));
     const shortPanel = new BotsPanel(() => snap, async () => {}, () => {}, ansiPaint, () => {}, () => maxRows);
@@ -934,7 +934,32 @@ test("AC-2.3/AC-2.4: /bots counts active/needs-input/idle workers consistently a
     assert.ok(lines.length <= maxRows, `short panel ${lines.length} > maxRows ${maxRows} at ${termRows}x60`);
     const plain = lines.join("\n");
     assert.match(plain, /blocked-dialog/, `selected worker stays visible on ${termRows}x60`);
+    assert.match(plain, /1 stopped/, `wrapped Workers summary preserves trailing stopped count on ${termRows}x60`);
     assert.match(plain, /esc back/, `pinned esc back footer stays visible on ${termRows}x60`);
+  }
+
+  // Detail -> Rules with feedback on tight heights (18x60, 20x60, 24x80) must keep the selected inherited shared rule visible!
+  const inheritedRuleSnap: BotsPanelSnapshot = {
+    ...makeRichSnapshot(),
+    notice: { level: "info", text: "Bot default policy set to ask." },
+  };
+  inheritedRuleSnap.bots[0]!.botRules = [];
+  for (const [termRows, cols] of [
+    [18, 60],
+    [20, 60],
+    [24, 80],
+  ] as const) {
+    const maxRows = Math.max(8, Math.floor((termRows * 80) / 100));
+    const rulesPanel = new BotsPanel(() => inheritedRuleSnap, async () => {}, () => {}, ansiPaint, () => {}, () => maxRows);
+    rulesPanel.handleInput("i");
+    rulesPanel.handleInput("\t");
+    rulesPanel.handleInput("\t"); // detail -> rules, cursor on first inherited shared rule (bash [*rm -rf*])
+    const lines = rulesPanel.render(cols);
+    assertValidAnsiAndWidth(lines, cols, `short-detail-rules-${termRows}x${cols}`);
+    assert.ok(lines.length <= maxRows);
+    const plain = lines.join("\n");
+    assert.match(plain, /bash \[\*rm -rf\*\]/, `selected inherited rule stays visible with feedback on ${termRows}x${cols}`);
+    assert.match(plain, /esc back/, `pinned esc back stays visible on ${termRows}x${cols}`);
   }
 });
 

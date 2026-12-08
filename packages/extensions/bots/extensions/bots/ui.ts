@@ -1127,10 +1127,10 @@ export class BotsPanel implements Component {
         ...(wc.error > 0 ? [`${wc.error} error`] : []),
         ...(wc.stopped > 0 ? [`${wc.stopped} stopped`] : []),
       ];
-      // Group summary with the Workers tab header, separated from the list by one blank line when height permits.
+      // Group summary with the Workers tab header, omitting only the trailing blank line when height is tight.
       const summaryLines = wrapKeyHints(summaryParts, width).map((l) => this.paint.fg("muted", l));
       const workersHeader = compactDetail
-        ? [...baseHeader, ...summaryLines.slice(0, 1)]
+        ? [...baseHeader, ...summaryLines]
         : [...baseHeader, ...summaryLines, ""];
 
       const blocks: ScrollBlock[] = ordered.map((w, idx) => {
@@ -1219,15 +1219,16 @@ export class BotsPanel implements Component {
     }
 
     if (bot.config.inheritSharedRules && this.snapshot.sharedRules.rules.length > 0) {
+      // Emit the heading as its own non-selected block so layoutScrollBlocks never clips the first selected rule.
+      blocks.push({
+        lines: ["", this.paint.fg("dim", cut(`Inherited shared rules (${this.snapshot.sharedRules.rules.length}):`, width))],
+        selected: false,
+      });
       this.snapshot.sharedRules.rules.forEach((sr, idx) => {
         const absoluteIdx = bot.botRules.length + idx;
         const selected = absoluteIdx === this.detailItemIdx;
-        const prefixLines =
-          idx === 0
-            ? ["", this.paint.fg("dim", cut(`Inherited shared rules (${this.snapshot.sharedRules.rules.length}):`, width))]
-            : [];
         blocks.push({
-          lines: [...prefixLines, ...formatRuleBlockLines(sr, width, this.paint, { selected, inherited: true })],
+          lines: formatRuleBlockLines(sr, width, this.paint, { selected, inherited: true }),
           selected,
         });
       });
