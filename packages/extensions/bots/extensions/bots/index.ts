@@ -25,9 +25,25 @@ import {
 import { botIdFromSessionFile, BotStore, normalizePath } from "./store.ts";
 import { registerBotTools } from "./tools.ts";
 import { TriggerScheduler } from "./triggers.ts";
-import { isPlainObject, stripControlChars, WORKER_ENV_FLAG, type BotConfig, type BotThinkingLevel } from "./types.ts";
+import {
+  DEFAULT_WORKER_RELOAD_HANDOFF_TTL_MS,
+  isPlainObject,
+  stripControlChars,
+  WORKER_ENV_FLAG,
+  type BotConfig,
+  type BotThinkingLevel,
+} from "./types.ts";
 import { cut, OverlayUiCoordinator } from "./ui.ts";
-import { summarizeWorkerCounts, WorkerSupervisor, type WorkerCounts, type WorkerSpawnConfig } from "./workers.ts";
+import {
+  abortReloadHandoff,
+  claimReloadHandoff,
+  createReloadHandoffKey,
+  RELOAD_HANDOFF_SCHEMA_VERSION,
+  summarizeWorkerCounts,
+  WorkerSupervisor,
+  type WorkerCounts,
+  type WorkerSpawnConfig,
+} from "./workers.ts";
 
 export const STATUS_KEY = "pi-bots";
 /** Matches simple-statusline's 42-cell row-2 width budget so live session counts are never clipped. */
@@ -46,6 +62,7 @@ export interface BotsOverrides {
   workerQuietMs?: number;
   workerIdleStopMs?: number;
   workerStaleUnlinkMs?: number;
+  workerReloadHandoffTtlMs?: number;
   workerSpawnConfig?: WorkerSpawnConfig;
   onNotify?: (level: "info" | "warning" | "error", text: string) => void;
   onScheduler?: (scheduler: TriggerScheduler | undefined) => void;
@@ -160,6 +177,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
   let activeBotId: string | undefined;
   let pendingDeferredDeleteBotId: string | undefined;
   let activeLockPath: string | undefined;
+  let activeSessionFile: string | undefined;
   let promptSnapshot: BotPromptSnapshot | undefined;
   let appliedConfigModel: string | undefined;
   let appliedConfigThinking: BotThinkingLevel | undefined;
@@ -202,6 +220,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
   };
 
   const refreshStatusBadge = (ctx?: ExtensionContext) => {
+    if (!live) return;
     const target = ctx ?? currentCtx;
     if (!target?.hasUI) return;
     if (!activeBotId) {
@@ -249,8 +268,19 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     }
   };
 
-  /** Stops all in-process timers/watchers first, then awaits worker RPC shutdown cleanly. */
-  const stopRuntimeLoops = async (ctx?: ExtensionContext) => {
+  /**
+   * Stops in-process trigger/inbox loops and either parks live worker RPC processes for `/reload`
+   * handoff or shuts them down via `stopAll()`. Returns `true` iff a reload handoff was parked
+   * (so the caller keeps `<bot>/.lock` owned by the handoff until reclaim or fallback).
+   */
+  const stopRuntimeLoops = async (
+    ctx?: ExtensionContext,
+    reloadPark?: {
+      botId: string;
+      sessionFile: string;
+      lockPath?: string;
+    },
+  ): Promise<boolean> => {
     triggerScheduler?.stop();
     triggerScheduler = undefined;
     overrides.onScheduler?.(undefined);
@@ -260,9 +290,21 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     workerSupervisor = undefined;
     overrides.onWorkers?.(undefined);
     if (ctx?.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
-    if (prevWorkers) {
-      await prevWorkers.stopAll();
+    if (!prevWorkers) return false;
+    if (reloadPark) {
+      const parked = await prevWorkers.parkForReload({
+        key: createReloadHandoffKey(agentDir, reloadPark.botId, reloadPark.sessionFile),
+        agentDir,
+        botId: reloadPark.botId,
+        sessionFile: reloadPark.sessionFile,
+        ...(reloadPark.lockPath ? { lockPath: reloadPark.lockPath, lockHolderInstanceId: locks.self.instanceId } : {}),
+        ...(overrides.lockDeps ? { lockDeps: overrides.lockDeps } : {}),
+        ttlMs: overrides.workerReloadHandoffTtlMs ?? DEFAULT_WORKER_RELOAD_HANDOFF_TTL_MS,
+      });
+      if (parked) return true;
     }
+    await prevWorkers.stopAll();
+    return false;
   };
 
   const beginDeferredSelfDelete = async (botId: string, ctx: ExtensionContext) => {
@@ -270,6 +312,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     // never crash looking up the tombstoned bot, while keeping activeLockPath until session_shutdown.
     pendingDeferredDeleteBotId = botId;
     activeBotId = undefined;
+    activeSessionFile = undefined;
     promptSnapshot = undefined;
     await stopRuntimeLoops(ctx);
   };
@@ -279,14 +322,45 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     shutdownMeta?: { reason?: string; targetSessionFile?: string },
   ) => {
     const deferredId = pendingDeferredDeleteBotId;
+    const prevBotId = activeBotId;
     const prevLock = activeLockPath;
+    const prevSessionFile = activeSessionFile;
     pendingDeferredDeleteBotId = undefined;
     activeBotId = undefined;
     activeLockPath = undefined;
+    activeSessionFile = undefined;
     promptSnapshot = undefined;
     appliedConfigModel = undefined;
     appliedConfigThinking = undefined;
-    await stopRuntimeLoops(ctx);
+
+    const canHandoffOnReload =
+      shutdownMeta?.reason === "reload" &&
+      !deferredId &&
+      Boolean(prevBotId) &&
+      Boolean(prevSessionFile) &&
+      !store.isTombstoned(prevBotId!) &&
+      existsSync(store.botPaths(prevBotId!).config);
+
+    const parkedForReload = await stopRuntimeLoops(
+      ctx,
+      canHandoffOnReload
+        ? {
+            botId: prevBotId!,
+            sessionFile: prevSessionFile!,
+            ...(prevLock ? { lockPath: prevLock } : {}),
+          }
+        : undefined,
+    );
+
+    if (parkedForReload) {
+      // Lock stays held by the parked handoff bundle until the reloaded extension transfers it
+      // atomically on session_start or the safety fallback timer releases it after stopAll().
+      return;
+    }
+
+    if (prevBotId && prevSessionFile) {
+      await abortReloadHandoff(createReloadHandoffKey(agentDir, prevBotId, prevSessionFile));
+    }
 
     if (deferredId && store.isTombstoned(deferredId)) {
       if (shutdownMeta?.reason === "reload") {
@@ -384,28 +458,44 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     live = true;
     const sessionFile = ctx.sessionManager.getSessionFile();
     const botId = botIdFromSessionFile(agentDir, sessionFile);
-    if (!botId) {
+    if (!botId || !sessionFile) {
       await teardownActiveBot(ctx);
       return;
     }
+
+    const normalizedSessionFile = normalizePath(sessionFile);
+    const handoffKey = createReloadHandoffKey(agentDir, botId, normalizedSessionFile);
 
     let cfg: BotConfig | undefined;
     try {
       cfg = store.getConfig(botId);
     } catch (error) {
+      await abortReloadHandoff(handoffKey);
       await teardownActiveBot(ctx);
       notify("error", `Could not activate bot "${botId}": ${error instanceof Error ? error.message : String(error)}`, ctx);
       return;
     }
     if (!cfg) {
+      await abortReloadHandoff(handoffKey);
       await teardownActiveBot(ctx);
       notify("warning", `Session file belongs to unknown or deleted bot "${botId}".`, ctx);
       return;
     }
 
+    let claimedHandoff = claimReloadHandoff(handoffKey);
+    if (claimedHandoff && claimedHandoff.version !== RELOAD_HANDOFF_SCHEMA_VERSION) {
+      await claimedHandoff.runFallbackNow();
+      claimedHandoff = undefined;
+    }
+
     const bp = store.botPaths(botId);
-    const acquired = locks.acquire(bp.lock);
+    const acquired = claimedHandoff?.lockHolderInstanceId
+      ? locks.transferFrom(bp.lock, claimedHandoff.lockHolderInstanceId)
+      : locks.acquire(bp.lock);
     if (!acquired.ok) {
+      if (claimedHandoff) {
+        await claimedHandoff.runFallbackNow();
+      }
       await teardownActiveBot(ctx);
       const who = "holder" in acquired ? `PID ${acquired.holder.pid}` : "another active session";
       notify("error", `Bot "${cfg.name}" (${botId}) is already open in ${who}; bot runtime disabled in this session.`, ctx);
@@ -414,15 +504,12 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
 
     activeBotId = botId;
     activeLockPath = bp.lock;
+    activeSessionFile = normalizedSessionFile;
     appliedConfigModel = cfg.model;
     appliedConfigThinking = cfg.thinking;
-    refreshPromptSnapshot(botId, cfg, ctx);
-    await applyBotModel(cfg, ctx);
-    applyBotThinking(cfg, ctx);
 
-    // Guard against session_shutdown or session replacement racing while setModel awaited.
-    if (!live || activeBotId !== botId) return;
-
+    // Construct WorkerSupervisor synchronously right after lock acquisition/transfer so any
+    // session_shutdown racing with `await applyBotModel(...)` cleanly parks or stops reclaimed workers.
     workerSupervisor = new WorkerSupervisor({
       store,
       botId,
@@ -435,7 +522,16 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
       ...(overrides.workerIdleStopMs !== undefined ? { idleStopMs: overrides.workerIdleStopMs } : {}),
       ...(overrides.workerStaleUnlinkMs !== undefined ? { staleUnlinkMs: overrides.workerStaleUnlinkMs } : {}),
       ...(overrides.workerSpawnConfig ? { spawnConfig: overrides.workerSpawnConfig } : {}),
+      ...(claimedHandoff ? { reloadHandoff: claimedHandoff } : {}),
     });
+
+    refreshPromptSnapshot(botId, cfg, ctx);
+    await applyBotModel(cfg, ctx);
+    applyBotThinking(cfg, ctx);
+
+    // Guard against session_shutdown or session replacement racing while setModel awaited.
+    if (!live || activeBotId !== botId) return;
+
     workerSupervisor.startMonitoring();
     overrides.onWorkers?.(workerSupervisor);
     refreshStatusBadge(ctx);

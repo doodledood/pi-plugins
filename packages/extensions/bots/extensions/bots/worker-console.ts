@@ -1477,7 +1477,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       } else if (this.record.status === "interrupted") {
         const prevNote = this.record.interruptedFrom ? ` (was ${this.record.interruptedFrom})` : "";
         headerLines.push(
-          framedLine(this.theme.fg("warning", cut(`Interrupted by reload/shutdown${prevNote} · send a message to resume`, contentWidth))),
+          framedLine(this.theme.fg("warning", cut(`Interrupted by shutdown/crash${prevNote} · send a message to resume`, contentWidth))),
         );
       }
     }

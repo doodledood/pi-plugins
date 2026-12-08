@@ -966,7 +966,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
     name: "bot_session",
     label: "bot_session",
     description:
-      "Active bot sessions only. Start, message, respond to input dialogs, inspect, pause (abort), stop, resume, or delete (unlink from workers.json while preserving the .jsonl file on disk) persisted child Pi worker sessions. Workers notify this bot automatically on done, needs_input, problem, paused, and quiet events; workers actively running during /reload or shutdown are marked interrupted and surfaced once on restart (clear via resume, stop, or delete); idle worker processes auto-stop after 30 minutes and non-live records auto-unlink after 3 days (.jsonl files are never deleted).",
+      "Active bot sessions only. Start, message, respond to input dialogs, inspect, pause (abort), stop, resume, or delete (unlink from workers.json while preserving the .jsonl file on disk) persisted child Pi worker sessions. Workers notify this bot automatically on done, needs_input, problem, paused, and quiet events; live workers survive /reload seamlessly while workers actively running during a tab exit, session switch, or crash are marked interrupted and surfaced once on restart (clear via resume, stop, or delete); idle worker processes auto-stop after 30 minutes and non-live records auto-unlink after 3 days (.jsonl files are never deleted).",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("start"),

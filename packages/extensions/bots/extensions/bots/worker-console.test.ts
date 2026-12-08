@@ -2203,7 +2203,7 @@ test("WorkerConsoleOverlay renders interrupted status + resume hint cleanly acro
       }
       const plain = stripTerminalSequences(lines.join("\n"));
       assert.match(plain, /○ interrupted/);
-      assert.match(plain, /Interrupted by reload\/shutdown/);
+      assert.match(plain, /Interrupted by shutdown\/crash/);
       assert.match(plain, /enter resume & send/);
     }
 
@@ -2216,6 +2216,136 @@ test("WorkerConsoleOverlay renders interrupted status + resume hint cleanly acro
     consoleOverlay.dispose();
   } finally {
     await h2.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Invariant (docs/adr/20261208-hand-off-live-bot-workers-across-reload.md): /reload closes attached
+// overlays cleanly without killing the underlying child process and forwards held dialogs to the new closure.
+test("WorkerConsoleOverlay across /reload: closes old UI overlay (watch-only and driving/dialog) cleanly without killing worker, and hands held needs_input to the new closure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-console-reload-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeRichFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Console reload check", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+
+  let currentSup: WorkerSupervisor | undefined;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      triggerTickMs: 60_000,
+      workerSpawnConfig: { piBin: fakeBin },
+      onWorkers: (s) => {
+        if (s) currentSup = s;
+      },
+    },
+  });
+
+  try {
+    assert.ok(currentSup);
+    const supBefore = currentSup!;
+    const w = await supBefore.startWorker({ label: "console-reload-w", prompt: "hello" });
+    await waitUntil(() => supBefore.getRecord(w.workerId)?.status === "idle", 4000);
+
+    // Attach WorkerConsoleOverlay to the live working worker BEFORE a dialog arrives so the dialog is HELD by the console.
+    let overlayClosed = false;
+    let dialogAborted = false;
+    const overlay = new WorkerConsoleOverlay({
+      worker: supBefore.getRecord(w.workerId)!,
+      mode: {
+        kind: "owned",
+        supervisor: supBefore,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async (_d, signal) =>
+          await new Promise((resolve) => {
+            signal.addEventListener("abort", () => {
+              dialogAborted = true;
+              resolve(undefined);
+            });
+          }),
+      },
+      tui: makeFakeTui(24, 100),
+      theme: ansiTheme,
+      keybindings: makeKeybindings(),
+      onClose: () => {
+        overlayClosed = true;
+      },
+    });
+    await overlay.ready;
+
+    // Trigger a dialog while the console is open -> held for owner first-dibs (NOT sent to bot yet).
+    const callsBeforeDialog = h.calls.length;
+    await supBefore.sendToWorker(w.workerId, "ASK_DIALOG", "steer", "owner");
+    await waitUntil(() => supBefore.getRecord(w.workerId)?.status === "waiting_input", 4000);
+    // Open the native dialog prompt inside the console so an AbortSignal is active.
+    overlay.handleInput("\x12"); // Ctrl+R
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.calls.length, callsBeforeDialog, "dialog held while owner console is open");
+
+    // Run real Pi /reload while the console overlay is attached!
+    await h.session().reload();
+
+    assert.equal(overlayClosed, true, "old WorkerConsoleOverlay must close cleanly on /reload");
+    assert.equal(dialogAborted, true, "old overlay's pending native UI dialog AbortSignal must abort cleanly on /reload");
+    assert.ok(currentSup && currentSup !== supBefore, "reloaded bot uses fresh WorkerSupervisor");
+    assert.equal(currentSup!.isLive(w.workerId), true, "underlying worker child MUST remain live across /reload");
+    assert.equal(currentSup!.getRecord(w.workerId)?.status, "waiting_input", "worker keeps waiting_input status across /reload");
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch · 1 active (1 input)", "reloaded footer badge is accurate and not wiped by old overlay cleanup");
+
+    // Held needs_input dialog is NOT dropped when the console closed for /reload: it flushes to the NEW closure!
+    await waitUntil(
+      () =>
+        h.calls
+          .slice(callsBeforeDialog)
+          .some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("needs_input")),
+      4000,
+    );
+    await h.session().waitForIdle();
+
+    // Answering the dialog through the new supervisor completes cleanly on the SAME live worker!
+    const reqId = currentSup!.getRecord(w.workerId)!.pendingDialog!.requestId;
+    await currentSup!.respondToDialog(w.workerId, reqId, { value: "staging" });
+    await waitUntil(() => currentSup!.getRecord(w.workerId)?.status === "idle", 4000);
+
+    // Watch-only overlay (no driving, no pending dialog) across /reload: closes cleanly without
+    // killing the worker and causes zero duplicate or dropped events on subsequent work.
+    const wWatch = await currentSup!.startWorker({ label: "watch-only-w", prompt: "STREAM_STAY_OPEN" });
+    await waitUntil(() => currentSup!.getRecord(wWatch.workerId)?.status === "working", 4000);
+    let watchOverlayClosed = false;
+    const watchOverlay = new WorkerConsoleOverlay({
+      worker: currentSup!.getRecord(wWatch.workerId)!,
+      mode: {
+        kind: "owned",
+        supervisor: currentSup!,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async () => undefined,
+      },
+      tui: makeFakeTui(24, 100),
+      theme: ansiTheme,
+      keybindings: makeKeybindings(),
+      onClose: () => {
+        watchOverlayClosed = true;
+      },
+    });
+    await watchOverlay.ready;
+    const supBeforeWatchReload = currentSup!;
+    await h.session().reload();
+    assert.equal(watchOverlayClosed, true, "watch-only WorkerConsoleOverlay closes cleanly on /reload");
+    assert.ok(currentSup && currentSup !== supBeforeWatchReload);
+    assert.equal(currentSup!.isLive(wWatch.workerId), true, "watch-only reload keeps worker process live");
+    assert.equal(currentSup!.getRecord(wWatch.workerId)?.status, "working");
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch · 1 active · 1 idle");
+  } finally {
+    await h.dispose().catch(() => {});
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -10,6 +10,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -302,6 +303,53 @@ export class BotLockManager {
     }
     if (finalInspect.holder) return { ok: false, holder: finalInspect.holder };
     return { ok: false, unreadable: true };
+  }
+
+  /**
+   * Atomically transfers `lockPath` from `expectedHolderInstanceId` (held by this same PID) to
+   * `this.self` via write-temp + `renameSync`, leaving zero unlocked gap where another session
+   * could steal the bot lock during `/reload`. Falls back to `acquire()` if the lock is absent or
+   * provably stale, and refuses if held by any other live owner.
+   */
+  transferFrom(lockPath: string, expectedHolderInstanceId: string): LockAcquireResult {
+    mkdirSync(dirname(lockPath), { recursive: true });
+    let raw: string;
+    try {
+      raw = readFileSync(lockPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return this.acquire(lockPath);
+      }
+      return { ok: false, unreadable: true };
+    }
+    const holder = parseLockHolder(raw);
+    if (!holder) {
+      return this.acquire(lockPath);
+    }
+    if (this.isSameInstance(holder)) {
+      return { ok: true, holder };
+    }
+    if (holder.pid === this.self.pid && holder.instanceId === expectedHolderInstanceId) {
+      const freshHolder: BotLockHolder = {
+        ...this.self,
+        acquiredAt: new Date(this.now()).toISOString(),
+      };
+      const payload = `${JSON.stringify(freshHolder)}\n`;
+      const tmpPath = `${lockPath}.tmp.${this.self.pid}.${randomUUID().slice(0, 8)}`;
+      try {
+        writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+        renameSync(tmpPath, lockPath);
+        return { ok: true, holder: freshHolder };
+      } catch (error) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup errors.
+        }
+        throw error;
+      }
+    }
+    return this.acquire(lockPath);
   }
 
   /** Release `lockPath` only when owned by `this.self` (never removes another live owner's lock). */

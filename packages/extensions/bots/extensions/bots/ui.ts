@@ -1335,7 +1335,7 @@ export class BotsPanel implements Component {
         const rowLines = [`${cursor} ${padRight(labelStyled, leftBudget)} ${this.paint.fg(color, statusText)}`];
         if (w.status === "interrupted") {
           const prevPart = w.interruptedFrom ? ` (was ${w.interruptedFrom})` : "";
-          rowLines.push(`  ${this.paint.fg("warning", cut(`interrupted by reload/shutdown${prevPart}`, width - 2))}`);
+          rowLines.push(`  ${this.paint.fg("warning", cut(`interrupted by shutdown/crash${prevPart}`, width - 2))}`);
         }
         if (w.pendingDialog) {
           rowLines.push(`  ${this.paint.fg("warning", cut(`waiting: ${w.pendingDialog.title ?? w.pendingDialog.method}`, width - 2))}`);
