@@ -14,6 +14,69 @@ import {
   type TriggerRuntimeState,
   type WorkerRecord,
 } from "./types.ts";
+import { sortWorkersActiveFirst, summarizeWorkerCounts } from "./workers.ts";
+
+export interface OverlayHideHandle {
+  setHidden(hidden: boolean): void;
+}
+
+/**
+ * Coordinates Pi's single `editorContainer` dialog slot against active `pi-bots` overlays
+ * (`/bots` and `WorkerConsoleOverlay`). Serializes concurrent dialogs in FIFO order and uses
+ * reference-counted hide depth so overlapping foreground prompts and background bot tool
+ * approvals never clobber each other or unhide an overlay prematurely.
+ */
+export class OverlayUiCoordinator {
+  private readonly overlays = new Set<OverlayHideHandle>();
+  private hideDepth = 0;
+  private queue: Promise<void> = Promise.resolve();
+
+  registerOverlay(handle: OverlayHideHandle): () => void {
+    this.overlays.add(handle);
+    if (this.hideDepth > 0) {
+      handle.setHidden(true);
+    }
+    return () => {
+      this.overlays.delete(handle);
+    };
+  }
+
+  hasActiveOverlays(): boolean {
+    return this.overlays.size > 0;
+  }
+
+  getHideDepth(): number {
+    return this.hideDepth;
+  }
+
+  runDialog<T>(fn: () => Promise<T>): Promise<T> {
+    const run = async (): Promise<T> => {
+      this.hideDepth++;
+      if (this.hideDepth === 1) {
+        for (const overlay of this.overlays) {
+          overlay.setHidden(true);
+        }
+      }
+      try {
+        return await fn();
+      } finally {
+        this.hideDepth = Math.max(0, this.hideDepth - 1);
+        if (this.hideDepth === 0) {
+          for (const overlay of this.overlays) {
+            overlay.setHidden(false);
+          }
+        }
+      }
+    };
+
+    const result = this.queue.then(run, run);
+    this.queue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+}
 
 export type PaintColor = "accent" | "dim" | "muted" | "warning" | "error" | "success" | "text" | "border" | "borderMuted";
 
@@ -200,7 +263,9 @@ export type RuleActionScope =
 
 export type BotsPanelAction =
   | { kind: "resume_bot"; botId: string }
-  | { kind: "open_worker"; sessionFile: string; label: string }
+  | { kind: "open_worker"; botId: string; workerId: string }
+  | { kind: "abort_worker"; botId: string; workerId: string }
+  | { kind: "stop_worker"; botId: string; workerId: string }
   | { kind: "create_bot" }
   | { kind: "edit_bot"; botId: string }
   | { kind: "delete_bot"; botId: string }
@@ -520,10 +585,47 @@ export class BotsPanel implements Component {
         this.run({ kind: "resume_bot", botId: bot.config.id });
         return;
       }
-      if (matchesKey(data, Key.enter) && this.detailSection === "workers" && bot.workers[this.detailItemIdx]) {
-        const w = bot.workers[this.detailItemIdx]!;
-        this.run({ kind: "open_worker", sessionFile: w.sessionFile, label: w.label ?? w.workerId });
-        return;
+      if (this.detailSection === "workers") {
+        const ordered = sortWorkersActiveFirst(bot.workers);
+        const w = ordered[this.detailItemIdx];
+        if (matchesKey(data, Key.enter) && w) {
+          this.run({ kind: "open_worker", botId: bot.config.id, workerId: w.workerId });
+          return;
+        }
+        if (data === "a" && w) {
+          if (!bot.isCurrent) {
+            this.inlineFeedback = {
+              level: "info",
+              text: `Open bot "${bot.config.id}" with o first to abort its workers.`,
+            };
+            this.requestRender();
+            return;
+          }
+          if (w.status !== "working" && w.status !== "waiting_input") {
+            this.inlineFeedback = { level: "info", text: `Worker "${w.workerId}" is not currently running.` };
+            this.requestRender();
+            return;
+          }
+          this.run({ kind: "abort_worker", botId: bot.config.id, workerId: w.workerId });
+          return;
+        }
+        if (data === "x" && w) {
+          if (!bot.isCurrent) {
+            this.inlineFeedback = {
+              level: "info",
+              text: `Open bot "${bot.config.id}" with o first to stop its workers.`,
+            };
+            this.requestRender();
+            return;
+          }
+          if (w.status !== "working" && w.status !== "waiting_input" && w.status !== "idle") {
+            this.inlineFeedback = { level: "info", text: `Worker "${w.workerId}" is already stopped.` };
+            this.requestRender();
+            return;
+          }
+          this.run({ kind: "stop_worker", botId: bot.config.id, workerId: w.workerId });
+          return;
+        }
       }
       if (data === "e") {
         this.run({ kind: "edit_bot", botId: bot.config.id });
@@ -645,6 +747,14 @@ export class BotsPanel implements Component {
       this.requestRender();
       return;
     }
+    if (data === "w") {
+      this.mode = "detail";
+      this.detailSection = "workers";
+      this.detailItemIdx = 0;
+      this.inlineFeedback = undefined;
+      this.requestRender();
+      return;
+    }
     if (data === "d") {
       this.returnMode = "list";
       this.mode = "confirm-delete";
@@ -718,13 +828,26 @@ export class BotsPanel implements Component {
 
   private buildList(width: number): { header: string[]; blocks?: ScrollBlock[]; staticBody?: string[]; footer: string[] } {
     const { bots } = this.snapshot;
-    const activeCount = bots.filter((b) => b.active).length;
+    const onlineCount = bots.filter((b) => b.active).length;
+    const fleetWorkers = summarizeWorkerCounts(bots.flatMap((b) => b.workers));
     const title = this.paint.bold(this.paint.fg("text", "Bots"));
-    const metaText = bots.length === 0 ? "none yet" : `${bots.length} total · ${activeCount} active`;
-    const header = [
-      visibleWidth(`Bots  ${metaText}`) <= width ? `${title}  ${this.paint.fg("muted", metaText)}` : title,
-      this.paint.fg("borderMuted", "─".repeat(width)),
+    const fleetSessionParts = [
+      ...(fleetWorkers.active > 0 ? [`${fleetWorkers.active} active`] : []),
+      ...(fleetWorkers.idle > 0 ? [`${fleetWorkers.idle} idle`] : []),
     ];
+    const metaParts: string[] =
+      bots.length === 0
+        ? ["none yet"]
+        : [
+            `${bots.length} ${bots.length === 1 ? "bot" : "bots"}`,
+            `${onlineCount} online`,
+            ...(fleetSessionParts.length > 0 ? [`sessions: ${fleetSessionParts.join(", ")}`] : []),
+          ];
+    const metaText = metaParts.join(" · ");
+    const header =
+      visibleWidth(`Bots  ${metaText}`) <= width
+        ? [`${title}  ${this.paint.fg("muted", metaText)}`, this.paint.fg("borderMuted", "─".repeat(width))]
+        : [title, this.paint.fg("muted", cut(metaText, width)), this.paint.fg("borderMuted", "─".repeat(width))];
 
     if (bots.length === 0) {
       return {
@@ -747,21 +870,25 @@ export class BotsPanel implements Component {
       // Per-segment Graphite state colors: neutral metadata stays muted, only state takes color.
       const stateParts: Array<{ raw: string; styled: string }> = [];
       if (bot.isCurrent) stateParts.push({ raw: "here", styled: this.paint.fg("accent", "here") });
-      else if (bot.active) stateParts.push({ raw: "active", styled: this.paint.fg("success", "active") });
+      else if (bot.active) stateParts.push({ raw: "online", styled: this.paint.fg("success", "online") });
       else stateParts.push({ raw: "offline", styled: this.paint.fg("muted", "offline") });
 
       if (bot.inboxCount > 0) {
         const s = `${bot.inboxCount} inbox`;
         stateParts.push({ raw: s, styled: this.paint.fg("muted", s) });
       }
-      const waitingWorkers = bot.workers.filter((w) => w.status === "waiting_input").length;
-      const liveWorkers = bot.workers.filter((w) => w.status === "working" || w.status === "waiting_input" || w.status === "idle").length;
-      if (waitingWorkers > 0) {
-        const s = `${waitingWorkers} needs input`;
+      const wc = summarizeWorkerCounts(bot.workers);
+      if (wc.active > 0) {
+        const s = `${wc.active} active`;
+        stateParts.push({ raw: s, styled: this.paint.fg(wc.working > 0 ? "success" : "muted", s) });
+      }
+      if (wc.waitingInput > 0) {
+        const s = `${wc.waitingInput} needs input`;
         stateParts.push({ raw: s, styled: this.paint.fg("warning", s) });
-      } else if (liveWorkers > 0) {
-        const s = `${liveWorkers} ${liveWorkers === 1 ? "worker" : "workers"}`;
-        stateParts.push({ raw: s, styled: this.paint.fg("muted", s) });
+      }
+      if (wc.idle > 0) {
+        const s = `${wc.idle} idle`;
+        stateParts.push({ raw: s, styled: this.paint.fg("dim", s) });
       }
       if (bot.pausedTriggerCount > 0) {
         const s = `${bot.pausedTriggerCount} err`;
@@ -800,7 +927,7 @@ export class BotsPanel implements Component {
     return {
       header,
       blocks,
-      footer: wrapKeyHints(["enter resume", "i inspect", "n new", "s shared", "d delete", "esc close"], width).map((l) =>
+      footer: wrapKeyHints(["enter resume", "i inspect", "w workers", "n new", "s shared", "d delete", "esc close"], width).map((l) =>
         this.paint.fg("dim", l),
       ),
     };
@@ -811,9 +938,9 @@ export class BotsPanel implements Component {
     if (!bot) return { header: [this.paint.fg("muted", "No bot selected.")], staticBody: [], footer: [] };
 
     const stateRaw = bot.isCurrent
-      ? "active here"
+      ? "online here"
       : bot.active
-        ? `active (pid ${bot.lockPid ?? "?"})`
+        ? `online (pid ${bot.lockPid ?? "?"})`
         : "offline";
     const stateStyled = bot.isCurrent
       ? this.paint.fg("accent", stateRaw)
@@ -845,6 +972,14 @@ export class BotsPanel implements Component {
     const tabLabel = (sec: DetailSection, text: string) =>
       this.detailSection === sec ? this.paint.bold(this.paint.fg("accent", `▸ ${text}`)) : this.paint.fg("muted", text);
 
+    const wc = summarizeWorkerCounts(bot.workers);
+    const workersTabText =
+      wc.active > 0
+        ? `Workers (${wc.active} active / ${wc.total})`
+        : wc.idle > 0
+          ? `Workers (${wc.idle} idle / ${wc.total})`
+          : `Workers (${wc.total})`;
+
     const header = [
       ...titleLines,
       visibleWidth(statusPrefixRaw) + 12 <= width
@@ -854,7 +989,7 @@ export class BotsPanel implements Component {
       this.paint.fg("dim", cut(`cwd: ${bot.config.cwd}`, width)),
       ...metaLines,
       this.paint.fg("borderMuted", "─".repeat(width)),
-      `${tabLabel("triggers", `Triggers (${bot.effectiveTriggers.length})`)}   ${tabLabel("workers", `Workers (${bot.workers.length})`)}   ${tabLabel("rules", `Rules (${bot.botRules.length})`)}`,
+      `${tabLabel("triggers", `Triggers (${bot.effectiveTriggers.length})`)}   ${tabLabel("workers", workersTabText)}   ${tabLabel("rules", `Rules (${bot.botRules.length})`)}`,
       "",
     ];
 
@@ -940,7 +1075,20 @@ export class BotsPanel implements Component {
           footer: wrapKeyHints(["tab switch", "o resume", "e edit", "d delete", "esc back"], width).map((l) => this.paint.fg("dim", l)),
         };
       }
-      const blocks: ScrollBlock[] = bot.workers.map((w, idx) => {
+      const ordered = sortWorkersActiveFirst(bot.workers);
+      const activeDetail = [
+        wc.working > 0 ? `${wc.working} working` : "",
+        wc.waitingInput > 0 ? `${wc.waitingInput} needs input` : "",
+      ].filter(Boolean);
+      const summaryParts = [
+        wc.active > 0 ? `Active: ${activeDetail.join(", ")}` : "No active sessions",
+        ...(wc.idle > 0 ? [`${wc.idle} idle`] : []),
+        ...(wc.error > 0 ? [`${wc.error} error`] : []),
+        ...(wc.stopped > 0 ? [`${wc.stopped} stopped`] : []),
+      ];
+      const workersHeader = [...header, this.paint.fg("muted", cut(summaryParts.join(" · "), width))];
+
+      const blocks: ScrollBlock[] = ordered.map((w, idx) => {
         const selected = idx === this.detailItemIdx;
         const cursor = selected ? this.paint.fg("accent", "▸") : " ";
         const color: PaintColor =
@@ -948,9 +1096,11 @@ export class BotsPanel implements Component {
             ? "error"
             : w.status === "waiting_input"
               ? "warning"
-              : w.status === "working" || w.status === "idle"
-                ? "success"
-                : "muted";
+              : w.status === "working"
+                ? "accent"
+                : w.status === "idle"
+                  ? "success"
+                  : "muted";
         const statusText = formatWorkerStatusHuman(w.status);
         const rightWidth = visibleWidth(statusText) + 1;
         const leftBudget = Math.max(10, width - rightWidth - 2);
@@ -968,12 +1118,31 @@ export class BotsPanel implements Component {
         }
         return { lines: rowLines, selected };
       });
+      const selectedWorker = ordered[this.detailItemIdx];
+      const canAbort = Boolean(
+        bot.isCurrent && selectedWorker && (selectedWorker.status === "working" || selectedWorker.status === "waiting_input"),
+      );
+      const canStop = Boolean(
+        bot.isCurrent &&
+          selectedWorker &&
+          (selectedWorker.status === "working" || selectedWorker.status === "waiting_input" || selectedWorker.status === "idle"),
+      );
       return {
-        header,
+        header: workersHeader,
         blocks,
-        footer: wrapKeyHints(["tab switch", "enter open worker", "o resume", "e edit", "d delete", "esc back"], width).map((l) =>
-          this.paint.fg("dim", l),
-        ),
+        footer: wrapKeyHints(
+          [
+            "tab switch",
+            bot.isCurrent ? "enter open" : "enter view",
+            ...(canAbort ? ["a abort"] : []),
+            ...(canStop ? ["x stop"] : []),
+            "o resume",
+            "e edit",
+            "d delete",
+            "esc back",
+          ],
+          width,
+        ).map((l) => this.paint.fg("dim", l)),
       };
     }
 
@@ -1181,10 +1350,16 @@ export class BotsPanel implements Component {
       };
     }
 
-    const liveWorkers = bot.workers.filter((w) => w.status === "working" || w.status === "waiting_input" || w.status === "idle").length;
+    const wc = summarizeWorkerCounts(bot.workers);
+    const liveBreakdown = [
+      wc.active > 0 ? `${wc.active} active` : "",
+      wc.idle > 0 ? `${wc.idle} idle` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
     const workerNote =
-      liveWorkers > 0
-        ? `Stops ${liveWorkers} active worker ${liveWorkers === 1 ? "session" : "sessions"} and permanently removes this bot's folder, session, memory, triggers, and worker sessions.`
+      wc.live > 0
+        ? `Stops ${wc.live} live worker ${wc.live === 1 ? "session" : "sessions"} (${liveBreakdown}) and permanently removes this bot's folder, session, memory, triggers, and worker sessions.`
         : "Permanently removes this bot's folder, session, memory, triggers, and worker sessions.";
 
     return {

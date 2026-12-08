@@ -7,20 +7,33 @@ import { createBotHarness } from "./pi-harness.ts";
 import { BotStore, getSingleBotPaths } from "./store.ts";
 import type { TriggerScheduler } from "./triggers.ts";
 
-test("INV-G3: package has zero cross-package imports or runtime dependencies on other pi-plugins packages", () => {
+test("INV-G2/INV-G3/INV-G4: shipped runtime has zero sibling imports, runtime deps, daemon/tab spawners, worker switchSession, or raw mouse-mode writes", () => {
   const pkgRoot = resolve(import.meta.dirname, "../..");
   const pkg = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8")) as Record<string, any>;
   assert.equal(pkg.dependencies, undefined, "no runtime dependencies on sibling packages");
 
   const srcDir = join(pkgRoot, "extensions", "bots");
-  const files = readdirSync(srcDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"));
-  assert.ok(files.length >= 8);
+  const files = readdirSync(srcDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && f !== "pi-harness.ts");
+  assert.ok(files.length >= 9);
   for (const file of files) {
     const content = readFileSync(join(srcDir, file), "utf8");
+    // INV-G3: standalone package, zero cross-package imports or hardcoded Slack APIs.
     assert.doesNotMatch(content, /(?:import|from)\s+["']@doodledood\/pi-/, `${file} must not import another @doodledood/pi-* package`);
     assert.doesNotMatch(content, /(?:import|from)\s+["']\.\.\/\.\.\//, `${file} must not import outside packages/extensions/bots/`);
-    // INV-G4: no hardcoded Slack API client or Slack-specific trigger kinds in extension code.
     assert.doesNotMatch(content, /slack_read_channel|slack_read_thread|slack_send_message|slack\.com\/api/i, `${file} must not hardcode Slack runtime logic`);
+
+    // INV-G2: no background daemon services or terminal/multiplexer tab spawners.
+    assert.doesNotMatch(content, /\b(?:launchctl|launchd|systemctl)\b/i, `${file} must not manage background daemon services`);
+    assert.doesNotMatch(content, /\b(?:herdr|tmux)\b|tell application ["'](?:Warp|iTerm|Terminal)/i, `${file} must not depend on terminal/tab spawners`);
+
+    // ADR 20261014-use-pi-native-mouse-routing-for-overlays: overlays never emit raw terminal mouse-mode escapes.
+    assert.doesNotMatch(content, /\\x1b\[\?(?:1000|1002|1003|1006)/, `${file} must not write raw terminal mouse-mode escape sequences`);
+
+    // INV-G4 & docs/adr/20261208-use-in-tab-rpc-worker-console-overlay.md: never call switchSession on worker files.
+    if (file === "worker-console.ts" || file === "workers.ts") {
+      assert.doesNotMatch(content, /\bswitchSession\s*\(/, `${file} must never call switchSession`);
+    }
+    assert.doesNotMatch(content, /switchSession\s*\([^)]*(?:worker|action\.sessionFile)/i, `${file} must never switchSession to a worker file`);
   }
 });
 
