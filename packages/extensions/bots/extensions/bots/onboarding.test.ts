@@ -39,7 +39,11 @@ test("onboarding paths resolve bundled templates/README.md carrying proposal-bef
   assert.match(guide, /Phase 4/i);
   assert.match(guide, /Never open, read, or print raw `auth\.json`, `mcp-adapter\.json`, or `web-search\.json`/i);
   assert.doesNotMatch(guide, /readFileSync[^`]*mcp-adapter\.json/i, "runbook must not instruct reading raw mcp-adapter.json via shell");
-  assert.match(guide, /only call their connected `slack` MCP server.*explicitly ask/i);
+  assert.match(guide, /never call MCP servers to look up profile, channel, or workspace IDs/i);
+  assert.doesNotMatch(guide, /call their connected `slack` MCP server to look up/i, "runbook must not permit Slack MCP lookup for profile/channel IDs");
+  assert.doesNotMatch(guide, /\b(leadership|executives?|managers?)\b|D_EXAMPLE_MANAGER|C_EXAMPLE_EXTERNAL/i, "runbook autonomy examples must use neutral hypothetical terms");
+  assert.match(guide, /D_EXAMPLE_SENSITIVE_DM/);
+  assert.match(guide, /C_EXAMPLE_RESTRICTED_CHANNEL/);
   assert.match(guide, /adapt\/expand mode/i);
   assert.match(guide, /Quick start/i);
   assert.match(guide, /wait for explicit user approval/i);
