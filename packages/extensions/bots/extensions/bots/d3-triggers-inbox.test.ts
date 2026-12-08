@@ -686,3 +686,279 @@ export async function run(ctx) {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("live-inherited _shared/triggers.json: live reload on create/edit/delete, relative _shared scriptPath, bot_trigger scopes/overrides/guards, and run_now on shared triggers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-shared-triggers-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "fleet-a", name: "Fleet A", role: "Primary", cwd: workspace });
+  store.createBot({ id: "fleet-b", name: "Fleet B", role: "Secondary", cwd: workspace, inheritSharedTriggers: false });
+
+  // Place a shared script inside _shared/ to prove relative scriptPath resolves against _shared/ for shared triggers.
+  const sharedScriptFile = join(store.paths().sharedDir, "shared-ping.mjs");
+  writeFileSync(
+    sharedScriptFile,
+    `export default async function(ctx) { ctx.emit("SHARED_SCRIPT:" + ctx.bot.id + ":" + String(ctx.manual)); }\n`,
+    "utf8",
+  );
+
+  // 1. Non-bot session can manage scope:"shared" triggers without an active bot or scheduler.
+  let nonBotStep = 0;
+  const nonBot = await createBotHarness({
+    agentDir,
+    workspace,
+    overrides: { lockDeps: { instanceId: "nonbot-shared-trig" }, triggerTickMs: 60_000 },
+    replies: () => {
+      nonBotStep++;
+      if (nonBotStep === 1) {
+        return {
+          kind: "tool",
+          name: "bot_trigger",
+          args: {
+            action: "add",
+            scope: "shared",
+            id: "shared-ping",
+            kind: "script",
+            intervalMs: 2_000,
+            scriptPath: "shared-ping.mjs",
+          },
+        };
+      }
+      if (nonBotStep === 2) {
+        return { kind: "tool", name: "bot_trigger", args: { action: "list", scope: "shared" } };
+      }
+      return { kind: "text", text: "ok" };
+    },
+  });
+  try {
+    await nonBot.prompt("Add and list shared trigger without active bot");
+    const results = (nonBot.calls.at(-1)!.context.messages as any[])
+      .filter((m) => m.role === "toolResult")
+      .map((m) => textOf(m.content));
+    assert.ok(results.some((r) => r.includes('Added shared trigger "shared-ping"')));
+    assert.ok(results.some((r) => r.includes("shared-ping (shared)")));
+    assert.equal(store.readSharedTriggers().length, 1);
+  } finally {
+    await nonBot.dispose();
+  }
+
+  // 2. Open both bots: fleet-a inherits shared-ping; fleet-b (inheritSharedTriggers=false) does NOT.
+  let clock = 2_100_000_000_000;
+  let schedA: TriggerScheduler | undefined;
+  let schedB: TriggerScheduler | undefined;
+  let botStep = 0;
+  const toolOutputs: string[] = [];
+
+  const a = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "fleet-a").session,
+    overrides: {
+      now: () => clock,
+      lockDeps: { instanceId: "shared-a" },
+      triggerTickMs: 60_000,
+      onScheduler: (s) => {
+        schedA = s;
+      },
+    },
+    replies: (ctx) => {
+      const lastMsg = (ctx.messages as any[]).at(-1);
+      if (lastMsg?.role === "toolResult") {
+        toolOutputs.push(textOf(lastMsg.content));
+      }
+      const lastUser = [...(ctx.messages as any[])].reverse().find((m) => m.role === "user");
+      const userTxt = lastUser ? textOf(lastUser.content) : "";
+      if (userTxt === "Test bot_trigger scopes") {
+        botStep++;
+        if (botStep === 1) return { kind: "tool", name: "bot_trigger", args: { action: "list" } };
+        if (botStep === 2) return { kind: "tool", name: "bot_trigger", args: { action: "update", id: "shared-ping", enabled: false } };
+        if (botStep === 3) return { kind: "tool", name: "bot_trigger", args: { action: "remove", id: "shared-ping" } };
+        if (botStep === 4) return { kind: "tool", name: "bot_trigger", args: { action: "run_now", id: "shared-ping" } };
+        if (botStep === 5) {
+          return {
+            kind: "tool",
+            name: "bot_trigger",
+            args: { action: "add", id: "shared-ping", kind: "interval", intervalMs: 5_000, prompt: "Local override!" },
+          };
+        }
+        if (botStep === 6) {
+          return {
+            kind: "tool",
+            name: "bot_trigger",
+            args: { action: "add", id: "local-only", kind: "interval", intervalMs: 9_000, prompt: "Bot-local!" },
+          };
+        }
+        if (botStep === 7) return { kind: "tool", name: "bot_trigger", args: { action: "list" } };
+        if (botStep === 8) return { kind: "tool", name: "bot_trigger", args: { action: "remove", id: "shared-ping" } };
+        if (botStep === 9) {
+          return {
+            kind: "tool",
+            name: "bot_trigger",
+            args: { action: "update", scope: "shared", id: "shared-ping", intervalMs: 1_000 },
+          };
+        }
+      }
+      return { kind: "text", text: "done" };
+    },
+  });
+
+  const b = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "fleet-b").session,
+    overrides: {
+      now: () => clock,
+      lockDeps: { instanceId: "shared-b" },
+      triggerTickMs: 60_000,
+      onScheduler: (s) => {
+        schedB = s;
+      },
+    },
+  });
+
+  try {
+    assert.ok(schedA && schedB);
+
+    // Scheduled tick fires shared-ping on fleet-a (using relative _shared/ scriptPath!) and NOT on detached fleet-b!
+    clock += 2_500;
+    await schedA!.tick();
+    await schedB!.tick();
+    await waitUntil(() => a.calls.some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("SHARED_SCRIPT:fleet-a:false")));
+    assert.equal(b.calls.length, 0, "bot with inheritSharedTriggers=false must not run shared triggers");
+
+    // Exercise bot_trigger list/update-refusal/remove-refusal/run_now/override/shared-update!
+    await a.prompt("Test bot_trigger scopes");
+    assert.ok(toolOutputs[0]?.includes("shared-ping (shared)"), "initial list marks inherited trigger (shared)");
+    assert.match(toolOutputs[1] ?? "", /inherited from _shared\/triggers\.json.*scope: "shared"/i, "bot-scope update on shared trigger gives actionable error");
+    assert.match(toolOutputs[2] ?? "", /inherited from _shared\/triggers\.json.*scope: "shared"/i, "bot-scope remove on shared trigger gives actionable error");
+    assert.match(toolOutputs[3] ?? "", /Trigger "shared-ping" finished: woke/, "run_now executes inherited shared trigger on active bot");
+    assert.match(toolOutputs[4] ?? "", /overrides shared trigger/i);
+    assert.ok(toolOutputs[6]?.includes("shared-ping (bot) (override)"), "override labeled (bot) (override)");
+    assert.ok(toolOutputs[6]?.includes("local-only (bot)"), "bot-local trigger labeled (bot)");
+    assert.match(toolOutputs[7] ?? "", /inherited shared trigger is active again/i);
+    assert.match(toolOutputs[8] ?? "", /Updated shared trigger "shared-ping"/);
+
+    // Live reload when _shared/triggers.json is edited externally on disk (without touching bot.json or calling /reload)!
+    const callsBeforeLiveAdd = a.calls.length;
+    store.writeSharedTriggers([
+      ...store.readSharedTriggers(),
+      { id: "live-added", kind: "interval", intervalMs: 500, prompt: "LIVE_SHARED_RELOAD", enabled: true },
+    ]);
+    await schedA!.tick(); // picks up new _shared/triggers.json via stat stamp!
+    clock += 600;
+    await schedA!.tick();
+    await waitUntil(() => a.calls.length > callsBeforeLiveAdd);
+    assert.ok(
+      a.calls.slice(callsBeforeLiveAdd).some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("LIVE_SHARED_RELOAD")),
+      "externally added trigger in _shared/triggers.json live-reloads and fires without /reload",
+    );
+
+    // Non-leased shared `once` trigger fires once and does NOT re-fire after reload!
+    const onceAt = new Date(clock + 1_000).toISOString();
+    store.writeSharedTriggers([
+      { id: "shared-once", kind: "once", runAt: onceAt, prompt: "SHARED_ONCE_FIRED", enabled: true },
+    ]);
+    const callsBeforeOnce = a.calls.length;
+    await schedA!.tick();
+    clock += 1_100;
+    await schedA!.tick();
+    await waitUntil(() => a.calls.length > callsBeforeOnce);
+    assert.equal(store.readTriggerState("fleet-a", "shared-once").completedRunAt, onceAt);
+    schedA!.reload();
+    clock += 500;
+    await schedA!.tick();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      a.calls.slice(callsBeforeOnce).filter((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("SHARED_ONCE_FIRED")).length,
+      1,
+      "shared non-leased once trigger must not re-fire on reload",
+    );
+
+    // Malformed _shared/triggers.json warns cleanly without crashing scheduler!
+    writeFileSync(store.paths().sharedTriggers, "{not-valid-json", "utf8");
+    await schedA!.tick();
+    assert.ok(a.notices.some((n) => n.level === "warning" && n.text.includes("Could not reload shared triggers")));
+
+    // Deleting _shared/triggers.json live-reloads cleanly and removes shared schedules.
+    rmSync(store.paths().sharedTriggers, { force: true });
+    await schedA!.tick();
+    assert.equal(store.readSharedTriggers().length, 0);
+  } finally {
+    await a.dispose();
+    await b.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("once trigger completion uses compare-and-set so replacing a same-id once trigger in flight is never disabled by stale completion", async () => {
+  const { TriggerScheduler } = await import("./triggers.ts");
+
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-once-cas-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "cas-bot", name: "CAS Bot", role: "Tests once CAS", cwd: workspace });
+
+  let clock = Date.parse("2026-12-08T10:00:00Z");
+  const oldRunAt = "2026-12-08T10:00:05.000Z";
+  const newRunAt = "2026-12-08T11:00:00.000Z";
+
+  const cfg = store.requireConfig("cas-bot");
+  cfg.triggers.push({ id: "bot-once", kind: "once", enabled: true, runAt: oldRunAt, prompt: "Old bot prompt" });
+  store.saveBotConfig(cfg);
+
+  store.writeSharedTriggers([
+    { id: "shared-fleet-once", kind: "once", enabled: true, fleetLease: true, runAt: oldRunAt, prompt: "Old shared prompt" },
+  ]);
+
+  const scheduler = new TriggerScheduler({
+    store,
+    botId: "cas-bot",
+    events: { emit() {} },
+    notifier: { notify() {} },
+    now: () => clock,
+    tickMs: 60_000,
+    onNotify: () => {},
+    deliver: (text) => {
+      // Simulate operator replacing the same-id trigger with a new runAt right while delivery runs!
+      if (text.includes("Old bot prompt")) {
+        const fresh = store.requireConfig("cas-bot");
+        fresh.triggers[0] = { id: "bot-once", kind: "once", enabled: true, runAt: newRunAt, prompt: "New bot prompt" };
+        store.saveBotConfig(fresh);
+      }
+      if (text.includes("Old shared prompt")) {
+        store.writeSharedTriggers([
+          { id: "shared-fleet-once", kind: "once", enabled: true, fleetLease: true, runAt: newRunAt, prompt: "New shared prompt" },
+        ]);
+      }
+      return true;
+    },
+  });
+
+  try {
+    scheduler.start();
+    clock = Date.parse("2026-12-08T10:00:06Z");
+    await scheduler.tick();
+    await new Promise((r) => setTimeout(r, 50));
+
+    const botAfter = store.requireConfig("cas-bot").triggers.find((t) => t.id === "bot-once");
+    assert.equal(botAfter?.enabled, true, "replaced bot-local once trigger must stay enabled");
+    assert.equal(botAfter?.kind === "once" ? botAfter.completedAt : undefined, undefined);
+    assert.equal(botAfter?.kind === "once" ? botAfter.runAt : undefined, newRunAt);
+
+    const sharedAfter = store.readSharedTriggers().find((t) => t.id === "shared-fleet-once");
+    assert.equal(sharedAfter?.enabled, true, "replaced shared fleetLease once trigger must stay enabled");
+    assert.equal(sharedAfter?.kind === "once" ? sharedAfter.completedAt : undefined, undefined);
+    assert.equal(sharedAfter?.kind === "once" ? sharedAfter.runAt : undefined, newRunAt);
+  } finally {
+    scheduler.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

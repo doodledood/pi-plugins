@@ -18,6 +18,7 @@ import {
   VALID_THINKING_LEVELS,
   ValidationError,
   type BotThinkingLevel,
+  type BotTrigger,
 } from "./types.ts";
 import { readSessionTranscriptTail, type WorkerSupervisor } from "./workers.ts";
 
@@ -32,6 +33,77 @@ export interface BotToolsHandle {
   syncActiveBot?: (ctx?: ExtensionContext) => Promise<void>;
   beginDeferredSelfDelete: (botId: string, ctx: ExtensionContext) => Promise<void>;
   confirmWideningChange: (botId: string | undefined, summary: string, ctx: ExtensionContext) => Promise<boolean>;
+}
+
+function formatTriggerSchedule(t: BotTrigger): string {
+  if (t.kind === "cron") return t.cron;
+  if (t.kind === "interval") return `every ${t.intervalMs}ms`;
+  if (t.kind === "once") return t.runAt;
+  return t.cron ?? `every ${t.intervalMs}ms`;
+}
+
+function buildMergedTriggerUpdate(
+  prev: BotTrigger,
+  params: {
+    id?: string;
+    name?: string;
+    kind?: BotTrigger["kind"];
+    enabled?: boolean;
+    cron?: string;
+    intervalMs?: number;
+    runAt?: string;
+    prompt?: string;
+    command?: string;
+    mode?: "exit" | "changed";
+    scriptPath?: string;
+    timeoutMs?: number;
+    pauseAfterErrors?: number;
+    fleetLease?: boolean;
+  },
+): BotTrigger {
+  const id = prev.id;
+  const nextKind = params.kind ?? prev.kind;
+
+  // Build a clean candidate stripping incompatible schedule fields and stale completedAt.
+  const candidate: Record<string, unknown> = {
+    ...prev,
+    kind: nextKind,
+    ...(params.name !== undefined ? { name: params.name } : {}),
+    ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
+    ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
+    ...(params.command !== undefined ? { command: params.command } : {}),
+    ...(params.mode !== undefined ? { mode: params.mode } : {}),
+    ...(params.scriptPath !== undefined ? { scriptPath: params.scriptPath } : {}),
+    ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+    ...(params.pauseAfterErrors !== undefined ? { pauseAfterErrors: params.pauseAfterErrors } : {}),
+    ...(params.fleetLease !== undefined ? { fleetLease: params.fleetLease } : {}),
+  };
+
+  if (params.cron !== undefined && params.intervalMs !== undefined) {
+    throw new ValidationError(`Trigger "${id}": specify either cron or intervalMs, not both.`);
+  }
+  if (params.cron !== undefined) {
+    candidate.cron = params.cron;
+    delete candidate.intervalMs;
+  } else if (params.intervalMs !== undefined) {
+    candidate.intervalMs = params.intervalMs;
+    delete candidate.cron;
+  }
+  if (params.runAt !== undefined) {
+    candidate.runAt = params.runAt;
+    delete candidate.completedAt;
+  }
+  if (nextKind === "once" && params.enabled === true) {
+    delete candidate.completedAt;
+  }
+  if (nextKind === "interval") delete candidate.cron;
+  if (nextKind === "cron") delete candidate.intervalMs;
+  if (nextKind !== "once") {
+    delete candidate.runAt;
+    delete candidate.completedAt;
+  }
+
+  return parseTrigger(candidate);
 }
 
 export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void {
@@ -53,8 +125,8 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
         Type.Literal("update"),
         Type.Literal("delete"),
       ]),
-      id: Type.Optional(Type.String({ description: "Bot id (lowercase letters, digits, hyphens, underscores)." })),
-      name: Type.Optional(Type.String({ description: "Human-readable bot display name." })),
+      id: Type.Optional(Type.String({ description: "Bot id (lowercase letters, digits, hyphens, underscores; unique case-insensitively across all bots' ids and names)." })),
+      name: Type.Optional(Type.String({ description: "Human-readable bot display name (unique case-insensitively across all bots' ids and names)." })),
       role: Type.Optional(Type.String({ description: "Short description of the bot's responsibilities." })),
       cwd: Type.Optional(Type.String({ description: "Working directory for the bot's session (defaults to current cwd on create)." })),
       model: Type.Optional(
@@ -68,6 +140,9 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
       instructions: Type.Optional(Type.String({ description: "Contents of INSTRUCTIONS.md." })),
       memory: Type.Optional(Type.String({ description: "Contents of MEMORY.md." })),
       inheritSharedRules: Type.Optional(Type.Boolean({ description: "Whether the bot inherits _shared/rules.json (default true)." })),
+      inheritSharedTriggers: Type.Optional(
+        Type.Boolean({ description: "Whether the bot inherits _shared/triggers.json (default true)." }),
+      ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<Record<string, unknown>>> {
       try {
@@ -84,7 +159,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
               active: s.active,
               ...(s.lockPid ? { lockPid: s.lockPid } : {}),
               inboxCount: s.inboxCount,
-              triggerCount: s.config.triggers.length,
+              triggerCount: s.effectiveTriggerCount,
               pausedTriggerCount: s.pausedTriggerCount,
             }));
             const lines =
@@ -111,8 +186,14 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             const lock = locks.inspect(bp.lock);
             const instructions = readOptionalText(bp.instructions);
             const memory = readOptionalText(bp.memory);
+            const effectiveTriggers = store.getEffectiveTriggers(cfg.id).map((e) => ({
+              ...e.trigger,
+              source: e.source,
+              ...(e.overridesShared ? { overridesShared: true } : {}),
+            }));
             const detail = {
               ...cfg,
+              effectiveTriggers,
               active: lock.locked,
               ...(lock.locked && lock.holder ? { lockPid: lock.holder.pid } : {}),
               inboxCount: store.countInbox(cfg.id),
@@ -147,6 +228,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
               ...(params.instructions !== undefined ? { instructions: params.instructions } : {}),
               ...(params.memory !== undefined ? { memory: params.memory } : {}),
               ...(params.inheritSharedRules !== undefined ? { inheritSharedRules: params.inheritSharedRules } : {}),
+              ...(params.inheritSharedTriggers !== undefined ? { inheritSharedTriggers: params.inheritSharedTriggers } : {}),
             });
             const bp = store.botPaths(created.id);
             return {
@@ -188,6 +270,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
                 ...(params.instructions !== undefined ? { instructions: params.instructions } : {}),
                 ...(params.memory !== undefined ? { memory: params.memory } : {}),
                 ...(params.inheritSharedRules !== undefined ? { inheritSharedRules: params.inheritSharedRules } : {}),
+                ...(params.inheritSharedTriggers !== undefined ? { inheritSharedTriggers: params.inheritSharedTriggers } : {}),
               },
               locks,
             );
@@ -454,7 +537,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
     name: "bot_trigger",
     label: "bot_trigger",
     description:
-      "List, add, update, remove, or run_now triggers (cron, interval, once, deterministic shell command, or .mjs MCP script) on a bot. Updates the live timer immediately; run_now applies only to the currently active bot session.",
+      'List, add, update, remove, or run_now triggers (cron, interval, once, deterministic shell command, or .mjs MCP script) on bot scope (bot.json) or shared scope (_shared/triggers.json, live-inherited by all bots unless inheritSharedTriggers is false). Updates live timers immediately; run_now runs against effective triggers (including inherited shared triggers) on the currently active bot session.',
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("list"),
@@ -464,7 +547,15 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
         Type.Literal("run_now"),
       ]),
       bot: Type.Optional(
-        Type.String({ description: "Target bot id (defaults to active bot; required from non-bot sessions; run_now requires active bot)." }),
+        Type.String({
+          description:
+            'Target bot id (defaults to active bot; required from non-bot sessions for scope "bot"; run_now requires active bot).',
+        }),
+      ),
+      scope: Type.Optional(
+        Type.Union([Type.Literal("bot"), Type.Literal("shared")], {
+          description: 'Trigger scope: "bot" (default; bot.json + effective view on list) or "shared" (_shared/triggers.json).',
+        }),
       ),
       id: Type.Optional(Type.String({ description: "Trigger id." })),
       name: Type.Optional(Type.String({ description: "Optional display name." })),
@@ -498,7 +589,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
       scriptPath: Type.Optional(
         Type.String({
           description:
-            'Path to .mjs module for kind="script" (relative to bot triggers/ or absolute; requires cron or intervalMs). Must export default or named "run" async (ctx) => void with ctx = { bot, trigger, botsRoot, manual, force, state, saveState, mcp: { call(tool, args?, server?) }, emit(text), sendToBot(to, text, opts?), listBots(), signal }; call emit() to wake this bot or sendToBot() to route directly to another bot. Script MCP calls fail closed on "ask" rules (require an "allow" rule).',
+            'Path to .mjs module for kind="script" (relative to <bot>/triggers/ for bot triggers, _shared/ for shared triggers, or absolute; requires cron or intervalMs). Must export default or named "run" async (ctx) => void with ctx = { bot, trigger, botsRoot, manual, force, state, saveState, mcp: { call(tool, args?, server?) }, emit(text), sendToBot(to, text, opts?), listBots(), signal }; call emit() to wake this bot or sendToBot() to route directly to another bot. Script MCP calls fail closed on "ask" rules (require an "allow" rule).',
         }),
       ),
       timeoutMs: Type.Optional(Type.Number({ description: "Execution timeout in ms (>= 100)." })),
@@ -513,40 +604,175 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
     async execute(_toolCallId, params): Promise<AgentToolResult<Record<string, unknown>>> {
       try {
         const activeBotId = handle.getActiveBotId();
+        const scope = params.scope ?? "bot";
+
+        if (params.action === "run_now") {
+          const id = params.id?.trim();
+          if (!id) throw new ValidationError('bot_trigger "run_now" requires `id`.');
+          const targetBotId = params.bot ?? activeBotId;
+          if (!targetBotId) {
+            throw new ValidationError('bot_trigger "run_now" requires an active bot session (open one with /resume_bot first).');
+          }
+          const cfg = store.requireConfig(targetBotId);
+          const scheduler = handle.getTriggerScheduler();
+          if (!activeBotId || activeBotId !== cfg.id || !scheduler) {
+            throw new ValidationError(
+              `Cannot run_now trigger "${id}" for bot "${cfg.id}" from another session; open "${cfg.id}" with /resume_bot ${cfg.id} first.`,
+            );
+          }
+          const summary = await scheduler.runNow(id);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Trigger "${summary.triggerId}" finished: ${summary.outcome}${summary.detail ? ` (${summary.detail})` : ""} (emitted: ${summary.emittedCount}).`,
+              },
+            ],
+            details: { ...summary },
+            ...(summary.outcome === "error" ? { isError: true } : {}),
+          };
+        }
+
+        if (scope === "shared") {
+          if (params.action === "list") {
+            const shared = store.readSharedTriggers();
+            const text =
+              shared.length === 0
+                ? "No shared triggers configured in _shared/triggers.json."
+                : shared
+                    .map((t) => {
+                      const sched = formatTriggerSchedule(t);
+                      const status = t.enabled ? "enabled" : "disabled";
+                      const lease = t.fleetLease ? " · fleet-lease" : "";
+                      return `- ${t.id} (shared) [${t.kind} · ${sched}${lease} · ${status}]`;
+                    })
+                    .join("\n");
+            return { content: [{ type: "text", text }], details: { scope: "shared", triggers: shared } };
+          }
+
+          if (params.action === "add") {
+            const trigger = parseTrigger({
+              id: params.id,
+              name: params.name,
+              kind: params.kind,
+              enabled: params.enabled ?? true,
+              cron: params.cron,
+              intervalMs: params.intervalMs,
+              runAt: params.runAt,
+              prompt: params.prompt,
+              command: params.command,
+              mode: params.mode,
+              scriptPath: params.scriptPath,
+              timeoutMs: params.timeoutMs,
+              pauseAfterErrors: params.pauseAfterErrors,
+              ...(params.fleetLease !== undefined ? { fleetLease: params.fleetLease } : {}),
+            });
+            store.mutateSharedTriggers((shared) => {
+              if (shared.some((t) => t.id === trigger.id)) {
+                throw new ValidationError(`Shared trigger "${trigger.id}" already exists in _shared/triggers.json.`);
+              }
+              return { triggers: [...shared, trigger], result: undefined };
+            });
+            if (activeBotId) {
+              handle.getTriggerScheduler()?.reload();
+              handle.refreshStatusBadge();
+            }
+            return {
+              content: [{ type: "text", text: `Added shared trigger "${trigger.id}" (${trigger.kind}) to _shared/triggers.json.` }],
+              details: { scope: "shared", trigger },
+            };
+          }
+
+          if (params.action === "update") {
+            const id = params.id?.trim();
+            if (!id) throw new ValidationError('bot_trigger "update" requires `id`.');
+            const merged = store.mutateSharedTriggers((shared) => {
+              const idx = shared.findIndex((t) => t.id === id);
+              if (idx < 0) throw new ValidationError(`Shared trigger "${id}" not found in _shared/triggers.json.`);
+              const nextTrigger = buildMergedTriggerUpdate(shared[idx]!, params);
+              shared[idx] = nextTrigger;
+              return { triggers: shared, result: nextTrigger };
+            });
+            if (params.enabled === true || params.command !== undefined || params.scriptPath !== undefined) {
+              for (const b of store.listConfigs()) {
+                if (b.inheritSharedTriggers === false) continue;
+                if (b.triggers.some((t) => t.id === merged.id)) continue;
+                const st = store.readTriggerState(b.id, merged.id);
+                if (st.pausedForErrors || st.errorStreak > 0) {
+                  store.resetTriggerErrorState(b.id, merged.id);
+                }
+              }
+            }
+            if (activeBotId) {
+              handle.getTriggerScheduler()?.reload();
+              handle.refreshStatusBadge();
+            }
+            return {
+              content: [{ type: "text", text: `Updated shared trigger "${merged.id}" in _shared/triggers.json.` }],
+              details: { scope: "shared", trigger: merged },
+            };
+          }
+
+          // action === "remove" on shared scope
+          const id = params.id?.trim();
+          if (!id) throw new ValidationError('bot_trigger "remove" requires `id`.');
+          store.mutateSharedTriggers((shared) => {
+            const idx = shared.findIndex((t) => t.id === id);
+            if (idx < 0) throw new ValidationError(`Shared trigger "${id}" not found in _shared/triggers.json.`);
+            shared.splice(idx, 1);
+            return { triggers: shared, result: undefined };
+          });
+          if (activeBotId) {
+            handle.getTriggerScheduler()?.reload();
+            handle.refreshStatusBadge();
+          }
+          return {
+            content: [{ type: "text", text: `Removed shared trigger "${id}" from _shared/triggers.json.` }],
+            details: { scope: "shared", removed: id },
+          };
+        }
+
+        // scope === "bot"
         const targetBotId = params.bot ?? activeBotId;
         if (!targetBotId) {
-          throw new ValidationError("bot_trigger requires `bot` id when not inside an active bot session.");
+          throw new ValidationError('bot_trigger with scope "bot" requires `bot` id when not inside an active bot session.');
         }
         const cfg = store.requireConfig(targetBotId);
 
         if (params.action === "list") {
-          const items = cfg.triggers.map((t) => ({
-            ...t,
-            runtime: store.readTriggerState(cfg.id, t.id),
+          const effective = store.getEffectiveTriggers(cfg.id);
+          const items = effective.map((entry) => ({
+            ...entry.trigger,
+            source: entry.source,
+            overridesShared: entry.overridesShared,
+            runtime: store.readTriggerState(cfg.id, entry.trigger.id),
           }));
           const text =
             items.length === 0
-              ? `No triggers configured on bot "${cfg.id}".`
+              ? `No triggers configured on bot "${cfg.id}"${cfg.inheritSharedTriggers === false ? " (inheritSharedTriggers=false)" : ""}.`
               : items
                   .map((t) => {
-                    const sched =
-                      t.kind === "cron"
-                        ? t.cron
-                        : t.kind === "interval"
-                          ? `every ${t.intervalMs}ms`
-                          : t.kind === "once"
-                            ? t.runAt
-                            : t.cron ?? `every ${t.intervalMs}ms`;
+                    const sched = formatTriggerSchedule(t);
                     const status = t.runtime.pausedForErrors
                       ? `paused (${t.runtime.errorStreak} errors: ${t.runtime.lastError ?? ""})`
                       : t.enabled
                         ? "enabled"
                         : "disabled";
                     const lease = t.fleetLease ? " · fleet-lease" : "";
-                    return `- ${t.id} [${t.kind} · ${sched}${lease} · ${status}]`;
+                    const originTag =
+                      t.source === "shared" ? "(shared)" : t.overridesShared ? "(bot) (override)" : "(bot)";
+                    return `- ${t.id} ${originTag} [${t.kind} · ${sched}${lease} · ${status}]`;
                   })
                   .join("\n");
-          return { content: [{ type: "text", text }], details: { bot: cfg.id, triggers: items } };
+          return {
+            content: [{ type: "text", text }],
+            details: {
+              scope: "bot",
+              bot: cfg.id,
+              inheritSharedTriggers: cfg.inheritSharedTriggers !== false,
+              triggers: items,
+            },
+          };
         }
 
         if (params.action === "add") {
@@ -566,71 +792,54 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             pauseAfterErrors: params.pauseAfterErrors,
             ...(params.fleetLease !== undefined ? { fleetLease: params.fleetLease } : {}),
           });
-          if (cfg.triggers.some((t) => t.id === trigger.id)) {
-            throw new ValidationError(`Trigger "${trigger.id}" already exists on bot "${cfg.id}".`);
-          }
-          cfg.triggers.push(trigger);
-          store.saveBotConfig(cfg);
+          const { overridesShared } = store.mutateBotConfig(cfg.id, (latest) => {
+            if (latest.triggers.some((t) => t.id === trigger.id)) {
+              throw new ValidationError(`Trigger "${trigger.id}" already exists on bot "${latest.id}".`);
+            }
+            let overrides = false;
+            if (latest.inheritSharedTriggers !== false) {
+              try {
+                overrides = store.readSharedTriggers().some((t) => t.id === trigger.id);
+              } catch {
+                // Allow adding a bot-local trigger even if _shared/triggers.json is currently broken.
+              }
+            }
+            latest.triggers.push(trigger);
+            return { config: latest, result: { overridesShared: overrides } };
+          });
           if (activeBotId === cfg.id) {
             handle.getTriggerScheduler()?.reload();
             handle.refreshStatusBadge();
           }
+          const overrideSuffix = overridesShared ? " (overrides shared trigger)" : "";
           return {
-            content: [{ type: "text", text: `Added trigger "${trigger.id}" (${trigger.kind}) to bot "${cfg.id}".` }],
-            details: { bot: cfg.id, trigger },
+            content: [
+              {
+                type: "text",
+                text: `Added trigger "${trigger.id}" (${trigger.kind}) to bot "${cfg.id}"${overrideSuffix}.`,
+              },
+            ],
+            details: { scope: "bot", bot: cfg.id, trigger, overridesShared },
           };
         }
 
         if (params.action === "update") {
           const id = params.id?.trim();
           if (!id) throw new ValidationError('bot_trigger "update" requires `id`.');
-          const idx = cfg.triggers.findIndex((t) => t.id === id);
-          if (idx < 0) throw new ValidationError(`Trigger "${id}" not found on bot "${cfg.id}".`);
-          const prev = cfg.triggers[idx]!;
-          const nextKind = params.kind ?? prev.kind;
-
-          // Build a clean candidate stripping incompatible schedule fields and stale completedAt.
-          const candidate: Record<string, unknown> = {
-            ...prev,
-            kind: nextKind,
-            ...(params.name !== undefined ? { name: params.name } : {}),
-            ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
-            ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
-            ...(params.command !== undefined ? { command: params.command } : {}),
-            ...(params.mode !== undefined ? { mode: params.mode } : {}),
-            ...(params.scriptPath !== undefined ? { scriptPath: params.scriptPath } : {}),
-            ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
-            ...(params.pauseAfterErrors !== undefined ? { pauseAfterErrors: params.pauseAfterErrors } : {}),
-            ...(params.fleetLease !== undefined ? { fleetLease: params.fleetLease } : {}),
-          };
-
-          if (params.cron !== undefined && params.intervalMs !== undefined) {
-            throw new ValidationError(`Trigger "${id}": specify either cron or intervalMs, not both.`);
-          }
-          if (params.cron !== undefined) {
-            candidate.cron = params.cron;
-            delete candidate.intervalMs;
-          } else if (params.intervalMs !== undefined) {
-            candidate.intervalMs = params.intervalMs;
-            delete candidate.cron;
-          }
-          if (params.runAt !== undefined) {
-            candidate.runAt = params.runAt;
-            delete candidate.completedAt;
-          }
-          if (nextKind === "once" && params.enabled === true) {
-            delete candidate.completedAt;
-          }
-          if (nextKind === "interval") delete candidate.cron;
-          if (nextKind === "cron") delete candidate.intervalMs;
-          if (nextKind !== "once") {
-            delete candidate.runAt;
-            delete candidate.completedAt;
-          }
-
-          const merged = parseTrigger(candidate);
-          cfg.triggers[idx] = merged;
-          store.saveBotConfig(cfg);
+          const merged = store.mutateBotConfig(cfg.id, (latest) => {
+            const idx = latest.triggers.findIndex((t) => t.id === id);
+            if (idx < 0) {
+              if (latest.inheritSharedTriggers !== false && store.readSharedTriggers().some((t) => t.id === id)) {
+                throw new ValidationError(
+                  `Trigger "${id}" on bot "${latest.id}" is inherited from _shared/triggers.json and cannot be updated under scope "bot". Pass scope: "shared" to modify it for all bots, or use action: "add" with scope: "bot" and id: "${id}" to create a bot-local override.`,
+                );
+              }
+              throw new ValidationError(`Trigger "${id}" not found on bot "${latest.id}".`);
+            }
+            const nextTrigger = buildMergedTriggerUpdate(latest.triggers[idx]!, params);
+            latest.triggers[idx] = nextTrigger;
+            return { config: latest, result: nextTrigger };
+          });
           if (params.enabled === true || params.command !== undefined || params.scriptPath !== undefined) {
             store.resetTriggerErrorState(cfg.id, merged.id);
           }
@@ -640,43 +849,42 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
           }
           return {
             content: [{ type: "text", text: `Updated trigger "${merged.id}" on bot "${cfg.id}".` }],
-            details: { bot: cfg.id, trigger: merged },
+            details: { scope: "bot", bot: cfg.id, trigger: merged },
           };
         }
 
-        if (params.action === "remove") {
-          const id = params.id?.trim();
-          if (!id) throw new ValidationError('bot_trigger "remove" requires `id`.');
-          const idx = cfg.triggers.findIndex((t) => t.id === id);
-          if (idx < 0) throw new ValidationError(`Trigger "${id}" not found on bot "${cfg.id}".`);
-          cfg.triggers.splice(idx, 1);
-          store.saveBotConfig(cfg);
-          if (activeBotId === cfg.id) {
-            handle.getTriggerScheduler()?.reload();
-            handle.refreshStatusBadge();
-          }
-          return { content: [{ type: "text", text: `Removed trigger "${id}" from bot "${cfg.id}".` }], details: { bot: cfg.id, removed: id } };
-        }
-
-        // action === "run_now"
+        // action === "remove" on bot scope
         const id = params.id?.trim();
-        if (!id) throw new ValidationError('bot_trigger "run_now" requires `id`.');
-        const scheduler = handle.getTriggerScheduler();
-        if (!activeBotId || activeBotId !== cfg.id || !scheduler) {
-          throw new ValidationError(
-            `Cannot run_now trigger "${id}" for bot "${cfg.id}" from another session; open "${cfg.id}" with /resume_bot ${cfg.id} first.`,
-          );
+        if (!id) throw new ValidationError('bot_trigger "remove" requires `id`.');
+        const { revertedToShared } = store.mutateBotConfig(cfg.id, (latest) => {
+          const idx = latest.triggers.findIndex((t) => t.id === id);
+          if (idx < 0) {
+            if (latest.inheritSharedTriggers !== false && store.readSharedTriggers().some((t) => t.id === id)) {
+              throw new ValidationError(
+                `Trigger "${id}" on bot "${latest.id}" is inherited from _shared/triggers.json and cannot be removed under scope "bot". Pass scope: "shared" to remove it for all bots, or add a disabled bot-local override (action: "add", scope: "bot", id: "${id}", enabled: false) — or disable inheritSharedTriggers on the bot.`,
+              );
+            }
+            throw new ValidationError(`Trigger "${id}" not found on bot "${latest.id}".`);
+          }
+          latest.triggers.splice(idx, 1);
+          let reverted = false;
+          if (latest.inheritSharedTriggers !== false) {
+            try {
+              reverted = store.readSharedTriggers().some((t) => t.id === id);
+            } catch {
+              // Ignore corrupt shared file when reporting removal of a bot-local trigger.
+            }
+          }
+          return { config: latest, result: { revertedToShared: reverted } };
+        });
+        if (activeBotId === cfg.id) {
+          handle.getTriggerScheduler()?.reload();
+          handle.refreshStatusBadge();
         }
-        const summary = await scheduler.runNow(id);
+        const suffix = revertedToShared ? " (inherited shared trigger is active again)" : "";
         return {
-          content: [
-            {
-              type: "text",
-              text: `Trigger "${summary.triggerId}" finished: ${summary.outcome}${summary.detail ? ` (${summary.detail})` : ""} (emitted: ${summary.emittedCount}).`,
-            },
-          ],
-          details: { ...summary },
-          ...(summary.outcome === "error" ? { isError: true } : {}),
+          content: [{ type: "text", text: `Removed trigger "${id}" from bot "${cfg.id}"${suffix}.` }],
+          details: { scope: "bot", bot: cfg.id, removed: id, revertedToShared },
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

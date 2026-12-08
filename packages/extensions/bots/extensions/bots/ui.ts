@@ -3,7 +3,17 @@
 // non-primary destructive actions stay muted until the dedicated target-named confirmation step,
 // and every rendered line fits strictly within `width` cells using ANSI-safe truncation.
 import { type Component, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { stripControlChars, type BotConfig, type PolicyRule, type RuleEffect, type SharedRulesFile, type TriggerRuntimeState, type WorkerRecord } from "./types.ts";
+import {
+  stripControlChars,
+  type BotConfig,
+  type BotTrigger,
+  type EffectiveTrigger,
+  type PolicyRule,
+  type RuleEffect,
+  type SharedRulesFile,
+  type TriggerRuntimeState,
+  type WorkerRecord,
+} from "./types.ts";
 
 export type PaintColor = "accent" | "dim" | "muted" | "warning" | "error" | "success" | "text" | "border" | "borderMuted";
 
@@ -166,6 +176,7 @@ export interface PanelBotItem {
   lockPid?: number;
   inboxCount: number;
   pausedTriggerCount: number;
+  effectiveTriggers: EffectiveTrigger[];
   triggerStates: Record<string, TriggerRuntimeState>;
   workers: WorkerRecord[];
   botRules: PolicyRule[];
@@ -178,6 +189,7 @@ export interface PanelBotItem {
 export interface BotsPanelSnapshot {
   bots: PanelBotItem[];
   sharedRules: SharedRulesFile;
+  sharedTriggers: BotTrigger[];
   activeBotId?: string;
   notice?: { level: "info" | "warning" | "error"; text: string };
 }
@@ -193,6 +205,10 @@ export type BotsPanelAction =
   | { kind: "edit_bot"; botId: string }
   | { kind: "delete_bot"; botId: string }
   | { kind: "toggle_trigger"; botId: string; triggerId: string; enabled: boolean }
+  | { kind: "unpause_trigger"; botId: string; triggerId: string }
+  | { kind: "toggle_shared_trigger"; triggerId: string; enabled: boolean }
+  | { kind: "remove_shared_trigger"; triggerId: string }
+  | { kind: "toggle_inherit_shared_triggers"; botId: string; enabled: boolean }
   | { kind: "run_trigger"; botId: string; triggerId: string }
   | ({ kind: "cycle_default_effect" } & RuleActionScope)
   | ({ kind: "toggle_self_rule_edit" } & RuleActionScope)
@@ -201,6 +217,7 @@ export type BotsPanelAction =
 
 export type PanelMode = "list" | "detail" | "shared" | "confirm-delete";
 export type DetailSection = "triggers" | "workers" | "rules";
+export type SharedSection = "rules" | "triggers";
 
 interface ScrollBlock {
   lines: string[];
@@ -281,10 +298,13 @@ function layoutScrollBlocks(blocks: readonly ScrollBlock[], budgetRows: number, 
 export class BotsPanel implements Component {
   mode: PanelMode = "list";
   private returnMode: "list" | "detail" = "list";
+  private sharedReturnMode: "list" | "detail" = "list";
   selectedBotIdx = 0;
   detailSection: DetailSection = "triggers";
   detailItemIdx = 0;
+  sharedSection: SharedSection = "rules";
   sharedRuleIdx = 0;
+  sharedTriggerIdx = 0;
   private snapshot: BotsPanelSnapshot;
   private busy = false;
   private inlineFeedback?: { level: "info" | "warning" | "error"; text: string };
@@ -310,6 +330,7 @@ export class BotsPanel implements Component {
     if (this.snapshot.bots.length === 0) {
       this.selectedBotIdx = 0;
       if (this.mode === "detail" || this.mode === "confirm-delete") this.mode = "list";
+      if (this.sharedReturnMode === "detail") this.sharedReturnMode = "list";
     } else if (this.selectedBotIdx >= this.snapshot.bots.length) {
       this.selectedBotIdx = this.snapshot.bots.length - 1;
     }
@@ -318,6 +339,10 @@ export class BotsPanel implements Component {
     const sharedLen = this.snapshot.sharedRules.rules.length;
     if (sharedLen === 0) this.sharedRuleIdx = 0;
     else if (this.sharedRuleIdx >= sharedLen) this.sharedRuleIdx = sharedLen - 1;
+
+    const sharedTrigLen = this.snapshot.sharedTriggers.length;
+    if (sharedTrigLen === 0) this.sharedTriggerIdx = 0;
+    else if (this.sharedTriggerIdx >= sharedTrigLen) this.sharedTriggerIdx = sharedTrigLen - 1;
 
     const bot = this.selectedBot();
     if (bot) {
@@ -336,7 +361,7 @@ export class BotsPanel implements Component {
   }
 
   private detailListLength(bot: PanelBotItem): number {
-    if (this.detailSection === "triggers") return bot.config.triggers.length;
+    if (this.detailSection === "triggers") return bot.effectiveTriggers.length;
     if (this.detailSection === "workers") return bot.workers.length;
     const inheritedCount = bot.config.inheritSharedRules ? this.snapshot.sharedRules.rules.length : 0;
     return bot.botRules.length + inheritedCount;
@@ -396,9 +421,38 @@ export class BotsPanel implements Component {
 
     if (this.mode === "shared") {
       if (matchesKey(data, Key.escape) || matchesKey(data, Key.backspace)) {
-        this.mode = "list";
+        this.mode = this.sharedReturnMode === "detail" && this.selectedBot() ? "detail" : "list";
         this.inlineFeedback = undefined;
         this.requestRender();
+        return;
+      }
+      if (matchesKey(data, Key.tab)) {
+        this.sharedSection = this.sharedSection === "rules" ? "triggers" : "rules";
+        this.inlineFeedback = undefined;
+        this.requestRender();
+        return;
+      }
+      if (this.sharedSection === "triggers") {
+        const triggers = p.sharedTriggers;
+        if (matchesKey(data, Key.down) || data === "j") {
+          if (triggers.length > 0) this.sharedTriggerIdx = (this.sharedTriggerIdx + 1) % triggers.length;
+          this.requestRender();
+          return;
+        }
+        if (matchesKey(data, Key.up) || data === "k") {
+          if (triggers.length > 0) this.sharedTriggerIdx = (this.sharedTriggerIdx - 1 + triggers.length) % triggers.length;
+          this.requestRender();
+          return;
+        }
+        const selected = triggers[this.sharedTriggerIdx];
+        if (data === "t" && selected) {
+          this.run({ kind: "toggle_shared_trigger", triggerId: selected.id, enabled: !selected.enabled });
+          return;
+        }
+        if (data === "x" && selected) {
+          this.run({ kind: "remove_shared_trigger", triggerId: selected.id });
+          return;
+        }
         return;
       }
       const rules = p.sharedRules.rules;
@@ -483,16 +537,43 @@ export class BotsPanel implements Component {
         return;
       }
       if (this.detailSection === "triggers") {
-        const trig = bot.config.triggers[this.detailItemIdx];
-        if (data === "t" && trig) {
+        const entry = bot.effectiveTriggers[this.detailItemIdx];
+        if (data === "i") {
+          const nextInherit = bot.config.inheritSharedTriggers === false;
+          this.run({ kind: "toggle_inherit_shared_triggers", botId: bot.config.id, enabled: nextInherit });
+          return;
+        }
+        if (data === "s") {
+          this.sharedReturnMode = "detail";
+          this.mode = "shared";
+          this.sharedSection = "triggers";
+          this.sharedTriggerIdx = 0;
+          this.inlineFeedback = undefined;
+          this.requestRender();
+          return;
+        }
+        if (data === "t" && entry) {
+          const trig = entry.trigger;
           const st = bot.triggerStates[trig.id];
+          if (entry.source === "shared") {
+            if (st?.pausedForErrors) {
+              this.run({ kind: "unpause_trigger", botId: bot.config.id, triggerId: trig.id });
+            } else {
+              this.inlineFeedback = {
+                level: "info",
+                text: `Trigger "${trig.id}" is inherited from _shared/triggers.json. Press s to manage shared triggers.`,
+              };
+              this.requestRender();
+            }
+            return;
+          }
           // If paused due to errors, pressing `t` immediately unpauses and clears the error streak.
           const nextEnabled = st?.pausedForErrors ? true : !trig.enabled;
           this.run({ kind: "toggle_trigger", botId: bot.config.id, triggerId: trig.id, enabled: nextEnabled });
           return;
         }
-        if (data === "r" && trig) {
-          this.run({ kind: "run_trigger", botId: bot.config.id, triggerId: trig.id });
+        if (data === "r" && entry) {
+          this.run({ kind: "run_trigger", botId: bot.config.id, triggerId: entry.trigger.id });
           return;
         }
       }
@@ -527,8 +608,11 @@ export class BotsPanel implements Component {
       return;
     }
     if (data === "s") {
+      this.sharedReturnMode = "list";
       this.mode = "shared";
+      this.sharedSection = "rules";
       this.sharedRuleIdx = 0;
+      this.sharedTriggerIdx = 0;
       this.inlineFeedback = undefined;
       this.requestRender();
       return;
@@ -650,7 +734,7 @@ export class BotsPanel implements Component {
           ...wrapPlain("No local bots configured yet.", width).map((l) => this.paint.fg("text", l)),
           ...wrapPlain("Press Enter or n to create your first bot.", width).map((l) => this.paint.fg("muted", l)),
         ],
-        footer: wrapKeyHints(["enter/n create", "s shared rules", "esc close"], width).map((l) => this.paint.fg("dim", l)),
+        footer: wrapKeyHints(["enter/n create", "s shared", "esc close"], width).map((l) => this.paint.fg("dim", l)),
       };
     }
 
@@ -716,7 +800,7 @@ export class BotsPanel implements Component {
     return {
       header,
       blocks,
-      footer: wrapKeyHints(["enter resume", "i inspect", "n new", "s shared rules", "d delete", "esc close"], width).map((l) =>
+      footer: wrapKeyHints(["enter resume", "i inspect", "n new", "s shared", "d delete", "esc close"], width).map((l) =>
         this.paint.fg("dim", l),
       ),
     };
@@ -770,22 +854,31 @@ export class BotsPanel implements Component {
       this.paint.fg("dim", cut(`cwd: ${bot.config.cwd}`, width)),
       ...metaLines,
       this.paint.fg("borderMuted", "─".repeat(width)),
-      `${tabLabel("triggers", `Triggers (${bot.config.triggers.length})`)}   ${tabLabel("workers", `Workers (${bot.workers.length})`)}   ${tabLabel("rules", `Rules (${bot.botRules.length})`)}`,
+      `${tabLabel("triggers", `Triggers (${bot.effectiveTriggers.length})`)}   ${tabLabel("workers", `Workers (${bot.workers.length})`)}   ${tabLabel("rules", `Rules (${bot.botRules.length})`)}`,
       "",
     ];
 
     if (this.detailSection === "triggers") {
-      if (bot.config.triggers.length === 0) {
+      const inheritLine = this.paint.fg(
+        "muted",
+        cut(`Inherit shared triggers: ${bot.config.inheritSharedTriggers !== false ? "yes" : "no"}`, width),
+      );
+      const triggersHeader = [...header, inheritLine];
+      if (bot.effectiveTriggers.length === 0) {
         return {
-          header,
+          header: triggersHeader,
           staticBody: [this.paint.fg("muted", cut("No triggers configured. Add via bot_trigger.", width))],
-          footer: wrapKeyHints(["tab switch", "o resume", "e edit", "d delete", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+          footer: wrapKeyHints(["tab switch", "i inherit", "s shared", "o resume", "e edit", "d delete", "esc back"], width).map((l) =>
+            this.paint.fg("dim", l),
+          ),
         };
       }
-      const selectedTrigger = bot.config.triggers[this.detailItemIdx];
-      const selectedPaused = selectedTrigger ? Boolean(bot.triggerStates[selectedTrigger.id]?.pausedForErrors) : false;
+      const selectedEntry = bot.effectiveTriggers[this.detailItemIdx];
+      const selectedPaused = selectedEntry ? Boolean(bot.triggerStates[selectedEntry.trigger.id]?.pausedForErrors) : false;
+      const selectedShared = selectedEntry?.source === "shared";
 
-      const blocks: ScrollBlock[] = bot.config.triggers.map((t, idx) => {
+      const blocks: ScrollBlock[] = bot.effectiveTriggers.map((entry, idx) => {
+        const t = entry.trigger;
         const st = bot.triggerStates[t.id];
         const selected = idx === this.detailItemIdx;
         const cursor = selected ? this.paint.fg("accent", "▸") : " ";
@@ -799,25 +892,41 @@ export class BotsPanel implements Component {
                 : t.cron ?? formatIntervalHuman(t.intervalMs!);
         const badgeColor: PaintColor = st?.pausedForErrors ? "error" : t.enabled ? "success" : "muted";
         const badgeText = st?.pausedForErrors ? `paused (${st.errorStreak}!)` : t.enabled ? "on" : "off";
+        const originTag = entry.source === "shared" ? "(shared)" : entry.overridesShared ? "(override)" : "(bot)";
+        const originColor: PaintColor = entry.source === "shared" ? "dim" : "muted";
         const metaPart = `${t.kind} · ${sched}${t.fleetLease ? " · fleet" : ""}`;
         const rightWidth = visibleWidth(badgeText) + 1;
         const leftBudget = Math.max(10, width - rightWidth - 2);
-        const leftRaw = `${t.id}  ${metaPart}`;
-        const leftStyled =
-          visibleWidth(leftRaw) <= leftBudget
-            ? `${this.paint.fg("text", t.id)}  ${this.paint.fg("dim", metaPart)}`
-            : `${this.paint.fg("text", cut(t.id, Math.max(8, leftBudget - 10)))} ${this.paint.fg("dim", cut(metaPart, Math.max(6, leftBudget - visibleWidth(t.id) - 1)))}`;
+        const fullRaw = `${t.id} ${originTag}  ${metaPart}`;
+        const idTagRaw = `${t.id} ${originTag}`;
+        let leftStyled: string;
+        let overflowMetaLine: string | undefined;
+
+        if (visibleWidth(fullRaw) <= leftBudget) {
+          leftStyled = `${this.paint.fg("text", t.id)} ${this.paint.fg(originColor, originTag)}  ${this.paint.fg("dim", metaPart)}`;
+        } else {
+          const remainingForMeta = leftBudget - visibleWidth(idTagRaw) - 2;
+          if (remainingForMeta >= 8) {
+            leftStyled = `${this.paint.fg("text", t.id)} ${this.paint.fg(originColor, originTag)}  ${this.paint.fg("dim", cut(metaPart, remainingForMeta))}`;
+          } else {
+            const idBudget = Math.max(4, leftBudget - visibleWidth(originTag) - 1);
+            leftStyled = `${this.paint.fg("text", cut(t.id, idBudget))} ${this.paint.fg(originColor, originTag)}`;
+            overflowMetaLine = `  ${this.paint.fg("dim", cut(metaPart, width - 2))}`;
+          }
+        }
         const rowLines = [`${cursor} ${padRight(leftStyled, leftBudget)} ${this.paint.fg(badgeColor, badgeText)}`];
+        if (overflowMetaLine) rowLines.push(overflowMetaLine);
         if (st?.lastError) {
           rowLines.push(`  ${this.paint.fg("error", cut(`err: ${st.lastError}`, width - 2))}`);
         }
         return { lines: rowLines, selected };
       });
+      const toggleHint = selectedShared ? (selectedPaused ? ["t unpause"] : []) : [selectedPaused ? "t unpause" : "t on/off"];
       return {
-        header,
+        header: triggersHeader,
         blocks,
         footer: wrapKeyHints(
-          ["tab switch", selectedPaused ? "t unpause" : "t on/off", "r run now", "o resume", "e edit", "d delete", "esc back"],
+          ["tab switch", ...toggleHint, "r run now", "i inherit", "s shared", "o resume", "e edit", "d delete", "esc back"],
           width,
         ).map((l) => this.paint.fg("dim", l)),
       };
@@ -927,7 +1036,78 @@ export class BotsPanel implements Component {
   }
 
   private buildShared(width: number): { header: string[]; blocks?: ScrollBlock[]; staticBody?: string[]; footer: string[] } {
-    const { sharedRules } = this.snapshot;
+    const { sharedRules, sharedTriggers } = this.snapshot;
+    const sharedTabLabel = (sec: SharedSection, text: string) =>
+      this.sharedSection === sec ? this.paint.bold(this.paint.fg("accent", `▸ ${text}`)) : this.paint.fg("muted", text);
+    const tabsLine = `${sharedTabLabel("rules", `Rules (${sharedRules.rules.length})`)}   ${sharedTabLabel("triggers", `Triggers (${sharedTriggers.length})`)}`;
+
+    if (this.sharedSection === "triggers") {
+      const titleRaw = "Shared triggers (_shared/triggers.json)";
+      const titleLine =
+        visibleWidth(titleRaw) <= width
+          ? `${this.paint.bold(this.paint.fg("text", "Shared triggers"))} ${this.paint.fg("dim", "(_shared/triggers.json)")}`
+          : this.paint.bold(this.paint.fg("text", "Shared triggers"));
+
+      const header = [
+        titleLine,
+        this.paint.fg("muted", cut("Inherited live by all bots (unless opted out)", width)),
+        this.paint.fg("borderMuted", "─".repeat(width)),
+        tabsLine,
+        "",
+      ];
+
+      if (sharedTriggers.length === 0) {
+        return {
+          header,
+          staticBody: [
+            this.paint.fg("muted", cut('No shared triggers yet. Add via bot_trigger (scope: "shared").', width)),
+          ],
+          footer: wrapKeyHints(["tab rules", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+        };
+      }
+
+      const blocks: ScrollBlock[] = sharedTriggers.map((t, idx) => {
+        const selected = idx === this.sharedTriggerIdx;
+        const cursor = selected ? this.paint.fg("accent", "▸") : " ";
+        const sched =
+          t.kind === "cron"
+            ? t.cron
+            : t.kind === "interval"
+              ? formatIntervalHuman(t.intervalMs)
+              : t.kind === "once"
+                ? t.runAt
+                : t.cron ?? formatIntervalHuman(t.intervalMs!);
+        const badgeColor: PaintColor = t.enabled ? "success" : "muted";
+        const badgeText = t.enabled ? "on" : "off";
+        const metaPart = `${t.kind} · ${sched}${t.fleetLease ? " · fleet" : ""}`;
+        const rightWidth = visibleWidth(badgeText) + 1;
+        const leftBudget = Math.max(10, width - rightWidth - 2);
+        const leftRaw = `${t.id}  ${metaPart}`;
+        let leftStyled: string;
+        let overflowMetaLine: string | undefined;
+        if (visibleWidth(leftRaw) <= leftBudget) {
+          leftStyled = `${this.paint.fg("text", t.id)}  ${this.paint.fg("dim", metaPart)}`;
+        } else {
+          const remainingForMeta = leftBudget - visibleWidth(t.id) - 2;
+          if (remainingForMeta >= 8) {
+            leftStyled = `${this.paint.fg("text", t.id)}  ${this.paint.fg("dim", cut(metaPart, remainingForMeta))}`;
+          } else {
+            leftStyled = this.paint.fg("text", cut(t.id, leftBudget));
+            overflowMetaLine = `  ${this.paint.fg("dim", cut(metaPart, width - 2))}`;
+          }
+        }
+        const rowLines = [`${cursor} ${padRight(leftStyled, leftBudget)} ${this.paint.fg(badgeColor, badgeText)}`];
+        if (overflowMetaLine) rowLines.push(overflowMetaLine);
+        return { lines: rowLines, selected };
+      });
+
+      return {
+        header,
+        blocks,
+        footer: wrapKeyHints(["tab rules", "t on/off", "x remove", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+      };
+    }
+
     const titleRaw = "Shared rules (_shared/rules.json)";
     const titleLine =
       visibleWidth(titleRaw) <= width
@@ -941,13 +1121,17 @@ export class BotsPanel implements Component {
         cut(`Default: ${sharedRules.defaultEffect} · Self-edit: ${sharedRules.allowSelfRuleEdit ? "on" : "off"}`, width),
       ),
       this.paint.fg("borderMuted", "─".repeat(width)),
+      tabsLine,
+      "",
     ];
 
     if (sharedRules.rules.length === 0) {
       return {
         header,
         staticBody: [this.paint.fg("muted", cut("No shared rules yet. Press + to add one.", width))],
-        footer: wrapKeyHints(["p default", "a self-edit", "+ add rule", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+        footer: wrapKeyHints(["tab triggers", "p default", "a self-edit", "+ add rule", "esc back"], width).map((l) =>
+          this.paint.fg("dim", l),
+        ),
       };
     }
 
@@ -962,7 +1146,7 @@ export class BotsPanel implements Component {
     return {
       header,
       blocks,
-      footer: wrapKeyHints(["p default", "a self-edit", "+ add rule", "x remove", "esc back"], width).map((l) =>
+      footer: wrapKeyHints(["tab triggers", "p default", "a self-edit", "+ add rule", "x remove", "esc back"], width).map((l) =>
         this.paint.fg("dim", l),
       ),
     };

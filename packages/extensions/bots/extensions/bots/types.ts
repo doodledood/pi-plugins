@@ -17,6 +17,14 @@ export const VALID_RULE_EFFECTS: readonly RuleEffect[] = ["allow", "ask", "deny"
 
 export type CommandTriggerMode = "exit" | "changed";
 export type TriggerKind = "cron" | "interval" | "once" | "command" | "script";
+export type TriggerSource = "bot" | "shared";
+
+export interface EffectiveTrigger {
+  trigger: BotTrigger;
+  source: TriggerSource;
+  /** True when this bot-local trigger overrides an inherited shared trigger of the same id. */
+  overridesShared: boolean;
+}
 
 interface BotTriggerBase {
   id: string;
@@ -82,6 +90,7 @@ export interface BotConfig {
   model?: string;
   thinking?: BotThinkingLevel;
   inheritSharedRules: boolean;
+  inheritSharedTriggers?: boolean;
   triggers: BotTrigger[];
   createdAt: string;
   updatedAt: string;
@@ -126,6 +135,8 @@ export interface TriggerRuntimeState {
   errorStreak: number;
   lastError?: string;
   pausedForErrors?: boolean;
+  /** For non-leased shared `once` triggers, records the `runAt` timestamp already fired by this bot. */
+  completedRunAt?: string;
   /** Arbitrary JSON state persisted by `.mjs` triggers via saveState(). */
   scriptState?: Record<string, unknown>;
   /** Bounded tail of recent execution records (at most MAX_TRIGGER_HISTORY). */

@@ -253,3 +253,86 @@ test("/resume_bot picker, live-lock refusal across two sessions, and safe deferr
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("bot_manage rejects colliding bot create/update names/ids and allows self-rename case changes and inheritSharedTriggers updates", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d1-unique-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const toolResults: Array<{ text: string; isError?: boolean }> = [];
+  let step = 0;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    replies: (ctx) => {
+      const last = (ctx.messages as any[]).at(-1);
+      if (last?.role === "toolResult") {
+        const text =
+          typeof last.content === "string"
+            ? last.content
+            : Array.isArray(last.content)
+              ? last.content.map((b: any) => (b.type === "text" ? b.text : "")).join("")
+              : "";
+        toolResults.push({ text, isError: last.isError });
+      }
+      step++;
+      if (step === 1) {
+        return {
+          kind: "tool",
+          name: "bot_manage",
+          args: { action: "create", id: "payments", name: "Payments", role: "Billing", cwd: workspace, inheritSharedTriggers: false },
+        };
+      }
+      if (step === 2) {
+        return {
+          kind: "tool",
+          name: "bot_manage",
+          args: { action: "create", id: "billing", name: "  PAYMENTS ", role: "Dup name", cwd: workspace },
+        };
+      }
+      if (step === 3) {
+        return {
+          kind: "tool",
+          name: "bot_manage",
+          args: { action: "create", id: "billing", name: "Billing Service", role: "Billing API", cwd: workspace },
+        };
+      }
+      if (step === 4) {
+        return {
+          kind: "tool",
+          name: "bot_manage",
+          args: { action: "update", id: "billing", name: "payments" },
+        };
+      }
+      if (step === 5) {
+        return {
+          kind: "tool",
+          name: "bot_manage",
+          args: { action: "update", id: "payments", name: "PAYMENTS", inheritSharedTriggers: true },
+        };
+      }
+      return { kind: "text", text: "done" };
+    },
+  });
+
+  try {
+    await h.prompt("Exercise bot_manage uniqueness");
+    assert.equal(toolResults[0]?.isError, false);
+    assert.equal(toolResults[1]?.isError, true, "duplicate name rejected via bot_manage");
+    assert.match(toolResults[1]?.text ?? "", /Payments.*\(payments\)/);
+    assert.equal(toolResults[2]?.isError, false);
+    assert.equal(toolResults[3]?.isError, true, "rename colliding with another bot rejected via bot_manage");
+    assert.match(toolResults[3]?.text ?? "", /Payments.*\(payments\)/);
+    assert.equal(toolResults[4]?.isError, false, "self-rename case change + inheritSharedTriggers update succeeded");
+
+    const store = new BotStore(agentDir);
+    const payments = store.requireConfig("payments");
+    assert.equal(payments.name, "PAYMENTS");
+    assert.equal(payments.inheritSharedTriggers, true);
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

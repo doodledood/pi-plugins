@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   buildSnapshot,
   detectEvents,
@@ -374,4 +375,36 @@ test("pr-watch: parses targets, detects transitions, preserves concurrent additi
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("setup/bots/triggers.example.json holds valid shared trigger entries referencing existing sibling .mjs templates", () => {
+  const setupBotsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "setup", "bots");
+  const triggersPath = join(setupBotsDir, "triggers.example.json");
+  assert.equal(existsSync(triggersPath), true, "setup/bots/triggers.example.json must exist");
+
+  const entries = JSON.parse(readFileSync(triggersPath, "utf8"));
+  assert.ok(Array.isArray(entries) && entries.length >= 5);
+  const seen = new Set();
+  for (const entry of entries) {
+    assert.equal(typeof entry.id, "string");
+    assert.equal(seen.has(entry.id), false, `duplicate trigger id ${entry.id}`);
+    seen.add(entry.id);
+    assert.equal(entry.kind, "script");
+    assert.equal(typeof entry.scriptPath, "string");
+    assert.equal(entry.scriptPath.startsWith("/"), false, "portable shared trigger template uses relative scriptPath");
+    assert.equal(
+      existsSync(join(setupBotsDir, entry.scriptPath)),
+      true,
+      `referenced template script ${entry.scriptPath} must exist under setup/bots/`,
+    );
+  }
+  const exampleJsonFiles = readdirSync(setupBotsDir)
+    .filter((f) => f.endsWith(".example.json"))
+    .sort();
+  assert.deepEqual(exampleJsonFiles, [
+    "rules.example.json",
+    "slack-inbox.config.example.json",
+    "slack-muted.example.json",
+    "triggers.example.json",
+  ]);
 });

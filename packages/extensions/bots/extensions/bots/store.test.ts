@@ -49,6 +49,8 @@ test("create, get, list, update, resolve, and delete enforce schemas and valid P
 
     assert.equal(created.schemaVersion, 1);
     assert.equal(created.inheritSharedRules, true);
+    assert.equal(created.inheritSharedTriggers, true);
+    assert.deepEqual(created.triggers, []);
     const bp = getSingleBotPaths(agentDir, "builder");
     assert.equal(existsSync(bp.config), true);
     assert.equal(existsSync(bp.instructions), true);
@@ -162,38 +164,252 @@ test("default _shared/rules.json starts permissive with allowSelfRuleEdit=false 
   }
 });
 
-test("optional _shared/default-triggers.json auto-seeds new bots and fails loud without partial dirs on invalid schema", () => {
+test("live-inherited _shared/triggers.json: read/write, empty triggers on createBot, bot-local overrides, inheritSharedTriggers=false, and invalid schema errors", () => {
   const { root, agentDir, projectDir } = makeTempWorkspace();
   try {
     const store = new BotStore(agentDir);
-    store.ensureShared();
-    writeFileSync(
-      store.paths().sharedDefaultTriggers,
-      JSON.stringify([
-        {
-          id: "memory-prune",
-          name: "Weekly memory prune",
-          kind: "cron",
-          cron: "0 18 * * 0",
-          prompt: "Tidy MEMORY.md.",
-          enabled: true,
-        },
-      ]),
-      "utf8",
+    const locks = new BotLockManager({ instanceId: "shared-trig-store" });
+    assert.deepEqual(store.readSharedTriggers(), [], "missing _shared/triggers.json returns []");
+
+    store.writeSharedTriggers([
+      {
+        id: "memory-prune",
+        name: "Weekly memory prune",
+        kind: "cron",
+        cron: "0 18 * * 0",
+        prompt: "Tidy MEMORY.md.",
+        enabled: true,
+      },
+      {
+        id: "pr-watch",
+        kind: "interval",
+        intervalMs: 180_000,
+        prompt: "Check PRs.",
+        enabled: true,
+      },
+    ]);
+
+    // createBot creates triggers: [] (never copies shared triggers into bot.json).
+    const ops = store.createBot({ id: "ops", name: "Ops", role: "Operations", cwd: projectDir });
+    assert.equal(ops.inheritSharedTriggers, true);
+    assert.deepEqual(ops.triggers, [], "createBot must not copy shared triggers into bot.json");
+
+    // Effective triggers inherit both shared triggers live with source="shared".
+    const eff1 = store.getEffectiveTriggers("ops");
+    assert.deepEqual(
+      eff1.map((e) => ({ id: e.trigger.id, source: e.source, overridesShared: e.overridesShared })),
+      [
+        { id: "memory-prune", source: "shared", overridesShared: false },
+        { id: "pr-watch", source: "shared", overridesShared: false },
+      ],
     );
 
-    const created = store.createBot({ id: "ops", name: "Ops", role: "Operations", cwd: projectDir });
-    assert.equal(created.triggers.length, 1);
-    assert.equal(created.triggers[0]?.id, "memory-prune");
-    assert.equal(created.triggers[0]?.kind, "cron");
+    // Bot-local trigger with same id overrides shared trigger; bot-only trigger sits alongside.
+    const cfg = store.requireConfig("ops");
+    cfg.triggers.push(
+      { id: "pr-watch", kind: "interval", intervalMs: 60_000, prompt: "Fast PR check.", enabled: true },
+      { id: "daily-standup", kind: "cron", cron: "0 9 * * 1-5", prompt: "Standup.", enabled: true },
+    );
+    store.saveBotConfig(cfg);
+    const eff2 = store.getEffectiveTriggers("ops");
+    assert.deepEqual(
+      eff2.map((e) => ({
+        id: e.trigger.id,
+        source: e.source,
+        overridesShared: e.overridesShared,
+        intervalMs: e.trigger.kind === "interval" ? e.trigger.intervalMs : undefined,
+      })),
+      [
+        { id: "pr-watch", source: "bot", overridesShared: true, intervalMs: 60_000 },
+        { id: "daily-standup", source: "bot", overridesShared: false, intervalMs: undefined },
+        { id: "memory-prune", source: "shared", overridesShared: false, intervalMs: undefined },
+      ],
+    );
 
-    // Invalid default-triggers.json fails loud and leaves no partial bot folder behind.
-    writeFileSync(store.paths().sharedDefaultTriggers, JSON.stringify([{ id: "bad", kind: "cron" }]), "utf8");
+    // listSummaries reflects effective trigger count AND paused shared trigger count.
+    store.writeTriggerState("ops", "memory-prune", {
+      schemaVersion: 1,
+      errorStreak: 5,
+      pausedForErrors: true,
+      lastError: "script failed",
+      history: [],
+    });
+    const summary = store.listSummaries(locks).find((s) => s.config.id === "ops")!;
+    assert.equal(summary.effectiveTriggerCount, 3);
+    assert.equal(summary.pausedTriggerCount, 1);
+
+    // Disabling inheritSharedTriggers detaches from _shared/triggers.json cleanly.
+    store.updateBot("ops", { inheritSharedTriggers: false });
+    const effDetached = store.getEffectiveTriggers("ops");
+    assert.deepEqual(
+      effDetached.map((e) => ({ id: e.trigger.id, source: e.source, overridesShared: e.overridesShared })),
+      [
+        { id: "pr-watch", source: "bot", overridesShared: false },
+        { id: "daily-standup", source: "bot", overridesShared: false },
+      ],
+    );
+
+    // Legacy bot.json omitting inheritSharedTriggers parses as inheritSharedTriggers: true.
+    const legacyBot = store.createBot({ id: "legacy-cfg", name: "Legacy Config", role: "Test", cwd: projectDir });
+    const legacyPath = getSingleBotPaths(agentDir, legacyBot.id).config;
+    const rawLegacy = JSON.parse(readFileSync(legacyPath, "utf8")) as Record<string, unknown>;
+    delete rawLegacy.inheritSharedTriggers;
+    writeFileSync(legacyPath, JSON.stringify(rawLegacy), "utf8");
+    assert.equal(store.requireConfig("legacy-cfg").inheritSharedTriggers, true);
+    assert.equal(store.getEffectiveTriggers("legacy-cfg").length, 2);
+
+    // Invalid _shared/triggers.json fails loud on read/getEffectiveTriggers (but detached bots stay unaffected).
+    writeFileSync(store.paths().sharedTriggers, JSON.stringify([{ id: "bad", kind: "cron" }]), "utf8");
+    assert.throws(() => store.readSharedTriggers(), ValidationError);
+    assert.throws(() => store.getEffectiveTriggers("legacy-cfg"), ValidationError);
+    assert.equal(store.getEffectiveTriggers("ops").length, 2, "detached bot unaffected by malformed shared triggers");
+    // Duplicate ids in writeSharedTriggers rejected cleanly.
     assert.throws(
-      () => store.createBot({ id: "broken-seed", name: "Broken", role: "Test", cwd: projectDir }),
+      () =>
+        store.writeSharedTriggers([
+          { id: "dup", kind: "interval", intervalMs: 1_000, prompt: "A", enabled: true },
+          { id: "dup", kind: "interval", intervalMs: 2_000, prompt: "B", enabled: true },
+        ]),
       ValidationError,
     );
-    assert.equal(existsSync(getSingleBotPaths(agentDir, "broken-seed").dir), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("unique bot identity: createBot and updateBot enforce case-insensitive uniqueness across all ids and names while allowing self-rename case changes", () => {
+  const { root, agentDir, projectDir } = makeTempWorkspace();
+  try {
+    const store = new BotStore(agentDir);
+
+    // Creating a bot whose own name matches its own id (case-insensitively) must succeed.
+    const searchBot = store.createBot({ id: "search-api", name: "search-api", role: "Search domain", cwd: projectDir });
+    const opsBot = store.createBot({ id: "ops", name: "Operations", role: "Infra ops", cwd: projectDir });
+    assert.equal(searchBot.name, "search-api");
+    assert.equal(opsBot.name, "Operations");
+
+    // 1. Create collision: duplicate name (case-insensitive + trimmed) rejected with conflicting bot named, and no partial dir created.
+    assert.throws(
+      () => store.createBot({ id: "ops-two", name: "  operations  ", role: "Dup", cwd: projectDir }),
+      (err) => err instanceof ValidationError && /Operations.*\(ops\)/.test(err.message),
+    );
+    assert.equal(existsSync(getSingleBotPaths(agentDir, "ops-two").dir), false, "failed create leaves no partial dir");
+
+    // 2. Create id-vs-name cross-collision: new bot's id matches existing bot's name (case-insensitively).
+    assert.throws(
+      () => store.createBot({ id: "operations", name: "Ops Helper", role: "Cross", cwd: projectDir }),
+      (err) => err instanceof ValidationError && /Operations.*\(ops\)/.test(err.message),
+    );
+    assert.equal(existsSync(getSingleBotPaths(agentDir, "operations").dir), false);
+
+    // 3. Create name-vs-id cross-collision: new bot's name matches existing bot's id (case-insensitively).
+    assert.throws(
+      () => store.createBot({ id: "ops-helper", name: "OPS", role: "Cross", cwd: projectDir }),
+      (err) => err instanceof ValidationError && /ops.*Operations/.test(err.message),
+    );
+    assert.equal(existsSync(getSingleBotPaths(agentDir, "ops-helper").dir), false);
+
+    // 4. Self-rename case change on the SAME bot ("search-api" -> "Search-API" -> "SEARCH-API") MUST succeed!
+    const renamed1 = store.updateBot("search-api", { name: "Search-API" });
+    assert.equal(renamed1.name, "Search-API");
+    const renamed2 = store.updateBot("search-api", { name: "SEARCH-API" });
+    assert.equal(renamed2.name, "SEARCH-API");
+    // Unchanged name update (updating only role) also succeeds cleanly.
+    const roleUpdated = store.updateBot("search-api", { role: "Search API owner" });
+    assert.equal(roleUpdated.role, "Search API owner");
+
+    // 5. Rename collision: renaming search-api to another bot's name ("OPERATIONS") or another bot's id ("Ops") rejected, leaving disk untouched!
+    assert.throws(
+      () => store.updateBot("search-api", { name: "OPERATIONS" }),
+      (err) => err instanceof ValidationError && /Operations.*\(ops\)/.test(err.message),
+    );
+    assert.throws(
+      () => store.updateBot("search-api", { name: "  Ops " }),
+      (err) => err instanceof ValidationError && /ops.*Operations/.test(err.message),
+    );
+    assert.equal(store.requireConfig("search-api").name, "SEARCH-API", "rejected rename must leave bot.json unchanged");
+
+    // 6. Case-insensitive exact id resolution works unambiguously.
+    const resolved = store.resolveBot("SEARCH-API", { allowPartial: false });
+    assert.equal(resolved.kind, "exact");
+    if (resolved.kind === "exact") assert.equal(resolved.bot.id, "search-api");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("shared roster and shared-triggers mutation locks serialize concurrent writers and release cleanly on error", () => {
+  const { root, agentDir, projectDir } = makeTempWorkspace();
+  try {
+    const alivePids = new Map<number, string>([
+      [6001, "Mon Jan 01 00:00:00 2026"],
+      [6002, "Mon Jan 01 00:01:00 2026"],
+    ]);
+    const alive = (pid: number) => alivePids.has(pid);
+    const startOf = (pid: number) => {
+      const at = alivePids.get(pid);
+      return at ? ({ kind: "started", at } as const) : ({ kind: "gone" } as const);
+    };
+
+    const storeA = new BotStore(agentDir, Date.now, undefined, {
+      lockDeps: { pid: 6001, instanceId: "writer-a", alive, startOf },
+      mutationLockTimeoutMs: 60,
+    });
+    const otherLocks = new BotLockManager({ pid: 6002, instanceId: "writer-b", alive, startOf });
+
+    // 1. Holding .roster.lock blocks concurrent createBot and updateBot until released.
+    const rosterLockPath = join(storeA.paths().sharedStateDir, ".roster.lock");
+    assert.equal(otherLocks.acquire(rosterLockPath).ok, true);
+    assert.throws(
+      () => storeA.createBot({ id: "ops", name: "Ops", role: "R", cwd: projectDir }),
+      /Timed out waiting for shared roster lock.*PID 6002/,
+    );
+    otherLocks.release(rosterLockPath);
+    const ops = storeA.createBot({ id: "ops", name: "Ops", role: "R", cwd: projectDir });
+    assert.equal(ops.id, "ops");
+    assert.equal(existsSync(rosterLockPath), false, "roster lock released cleanly after createBot");
+
+    // Lock also released cleanly when createBot throws ValidationError!
+    assert.throws(() => storeA.createBot({ id: "ops-dup", name: "OPS", role: "R", cwd: projectDir }), ValidationError);
+    assert.equal(existsSync(rosterLockPath), false, "roster lock released cleanly on ValidationError");
+
+    // 1b. Holding .roster.lock ALSO blocks saveBotConfig and mutateBotConfig (no unlocked race against updateBot).
+    assert.equal(otherLocks.acquire(rosterLockPath).ok, true);
+    const opsCfg = storeA.requireConfig("ops");
+    assert.throws(
+      () => storeA.saveBotConfig(opsCfg),
+      /Timed out waiting for shared roster lock.*PID 6002/,
+    );
+    assert.throws(
+      () => storeA.mutateBotConfig("ops", (c) => ({ config: c, result: undefined })),
+      /Timed out waiting for shared roster lock.*PID 6002/,
+    );
+    otherLocks.release(rosterLockPath);
+    storeA.mutateBotConfig("ops", (c) => {
+      c.triggers.push({ id: "t-local", kind: "interval", intervalMs: 5_000, prompt: "ping", enabled: true });
+      return { config: c, result: undefined };
+    });
+    assert.equal(storeA.requireConfig("ops").triggers.length, 1);
+    assert.equal(existsSync(rosterLockPath), false, "roster lock released cleanly after mutateBotConfig");
+
+    // 2. Holding .shared-triggers.lock blocks concurrent mutateSharedTriggers until released.
+    const trigLockPath = join(storeA.paths().sharedStateDir, ".shared-triggers.lock");
+    assert.equal(otherLocks.acquire(trigLockPath).ok, true);
+    assert.throws(
+      () =>
+        storeA.mutateSharedTriggers((cur) => ({
+          triggers: [...cur, { id: "t1", kind: "interval", intervalMs: 1_000, prompt: "hi", enabled: true }],
+          result: undefined,
+        })),
+      /Timed out waiting for shared shared-triggers lock.*PID 6002/,
+    );
+    otherLocks.release(trigLockPath);
+    storeA.mutateSharedTriggers((cur) => ({
+      triggers: [...cur, { id: "t1", kind: "interval", intervalMs: 1_000, prompt: "hi", enabled: true }],
+      result: undefined,
+    }));
+    assert.equal(storeA.readSharedTriggers().length, 1);
+    assert.equal(existsSync(trigLockPath), false, "shared-triggers lock released cleanly after mutation");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
