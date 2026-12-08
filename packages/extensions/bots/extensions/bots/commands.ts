@@ -5,6 +5,12 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { BotLockManager } from "./locks.ts";
+import {
+  buildGuidedSetupPrompt,
+  getOnboardingGuidePath,
+  getTemplatesDir,
+  readConfiguredMcpServerNames,
+} from "./onboarding.ts";
 import { loadEffectivePolicy } from "./rules.ts";
 import {
   defaultSharedRules,
@@ -54,6 +60,42 @@ export interface BotCommandsHandle {
   syncActiveBot?: (ctx?: ExtensionContext) => Promise<void>;
   uiCoordinator?: OverlayUiCoordinator;
   isBotRunning?: () => boolean;
+  startGuidedSetup?: (focus: string, ctx: ExtensionContext) => boolean;
+}
+
+export function launchGuidedBotSetup(
+  pi: ExtensionAPI,
+  handle: BotCommandsHandle,
+  focus: string,
+  ctx: ExtensionContext,
+  overrides?: { templatesDir?: string; guidePath?: string },
+): boolean {
+  const templatesDir = overrides?.templatesDir ?? getTemplatesDir();
+  const guidePath = overrides?.guidePath ?? getOnboardingGuidePath(templatesDir);
+  if (!existsSync(guidePath)) {
+    handle.notify(
+      "error",
+      `Bundled bot onboarding guide not found at ${guidePath}. Reinstall @doodledood/pi-bots or run \`pi update --extensions\`.`,
+      ctx,
+    );
+    return false;
+  }
+  const prompt = buildGuidedSetupPrompt({
+    templatesDir,
+    guidePath,
+    focus,
+    existingBotCount: handle.store.listConfigs().length,
+    mcpDiscovery: readConfiguredMcpServerNames(handle.store.agentDir),
+  });
+  try {
+    // Follows docs/adr/20261022-steer-main-with-extension-sent-user-messages.md:
+    // user-initiated extension prompts steer unconditionally (and start a turn when idle).
+    pi.sendUserMessage(prompt, { deliverAs: "steer" });
+    return true;
+  } catch (error) {
+    handle.notify("error", `Failed to start guided bot setup: ${(error as Error).message}`, ctx);
+    return false;
+  }
 }
 
 export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot {
@@ -763,6 +805,14 @@ export async function executePanelAction(
       store.removeRule(action.scope, action.scope === "bot" ? action.botId : undefined, action.ruleId);
       return { feedback: { level: "info" as const, text: `Removed rule "${action.ruleId}".` } };
     }
+
+    case "setup_bots":
+      return {
+        close: true,
+        postClose: async () => {
+          handle.startGuidedSetup?.("", ctx);
+        },
+      };
   }
 }
 
@@ -778,8 +828,11 @@ export function formatResumePickerOption(
 }
 
 export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle): void {
-  const { store, locks, notify } = handle;
-  const coordinator = handle.uiCoordinator ?? new OverlayUiCoordinator();
+  const commandHandle: BotCommandsHandle = handle.startGuidedSetup
+    ? handle
+    : { ...handle, startGuidedSetup: (focus, cmdCtx) => launchGuidedBotSetup(pi, handle, focus, cmdCtx) };
+  const { store, locks, notify } = commandHandle;
+  const coordinator = commandHandle.uiCoordinator ?? new OverlayUiCoordinator();
 
   async function pickBot(
     candidates: readonly BotConfig[],
@@ -791,7 +844,7 @@ export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle)
       return undefined;
     }
     if (candidates.length === 0) {
-      notify("info", "No bots configured yet. Ask Pi to create one with bot_manage or open /bots.", ctx);
+      notify("info", "No bots configured yet. Run /setup_bots for guided setup, or open /bots.", ctx);
       return undefined;
     }
     const activeBotId = handle.getActiveBotId();
@@ -807,6 +860,13 @@ export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle)
     const index = options.indexOf(picked);
     return index >= 0 ? candidates[index] : undefined;
   }
+
+  pi.registerCommand("setup_bots", {
+    description: "Interactive guided onboarding to set up, tailor, or expand your Pi bot fleet (/setup_bots [focus])",
+    handler: async (args, ctx) => {
+      commandHandle.startGuidedSetup?.(args, ctx);
+    },
+  });
 
   pi.registerCommand("resume_bot", {
     description: "Open or switch to a bot's ongoing Pi session (/resume_bot [name|id])",
@@ -860,9 +920,9 @@ export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle)
             const getMaxRows = () => Math.max(8, Math.floor((tui.terminal.rows * PANEL_HEIGHT_PERCENT) / 100));
 
             return new BotsPanel(
-              () => buildPanelSnapshot(handle),
+              () => buildPanelSnapshot(commandHandle),
               async (action) => {
-                const res = await executePanelAction(handle, action, ctx, withOverlayHidden);
+                const res = await executePanelAction(commandHandle, action, ctx, withOverlayHidden);
                 if (res.postClose) pendingPostClose = res.postClose;
                 return { ...(res.close ? { close: true } : {}), ...(res.feedback ? { feedback: res.feedback } : {}) };
               },

@@ -16,8 +16,8 @@ secrets left as placeholders.
 
 ### structure
 Run: `npm run verify:structure`
-Proves: the script tests (including portable `setup/bots/` trigger template tests) pass, every
-install surface lists the same extensions, themes, skills, and setup files, `setup/bots/*.mjs`
+Proves: the script tests (including bundled `packages/extensions/bots/templates/` trigger template tests) pass, every
+install surface lists the same extensions, themes, skills, and setup files, `packages/extensions/bots/templates/*.mjs`
 templates parse cleanly and contain no hardcoded Slack IDs or workplace terms, and the lockfile
 matches the manifests.
 

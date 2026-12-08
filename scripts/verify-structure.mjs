@@ -271,7 +271,7 @@ const replicationSources = [
   "setup/configs/*.json",
   "setup/agents/*.md",
   "setup/skills/*",
-  "setup/bots/*",
+  "packages/extensions/bots/templates/*",
   "setup/AGENTS.md",
   "setup/CODING_CONVENTIONS.md",
   "setup/auth.example.json",
@@ -304,54 +304,62 @@ for (const name of expectedSetupAgents) {
 for (const path of walkFiles(join(root, "packages"), (p) => p.endsWith(".json"))) readJson(path);
 for (const path of walkFiles(join(root, "setup"), (p) => p.endsWith(".json"))) readJson(path);
 
-const setupBotsDir = join(root, "setup", "bots");
-if (existsSync(setupBotsDir)) {
-  const botsReadmePath = join(setupBotsDir, "README.md");
+if (existsSync(join(root, "setup", "bots"))) {
+  errors.push("setup/bots: bot templates moved into packages/extensions/bots/templates/ (single source of truth; remove duplicate setup/bots/)");
+}
+const botsPkgForTemplates = readJson(join(root, "packages", "extensions", "bots", "package.json"));
+if (botsPkgForTemplates && !botsPkgForTemplates.files?.includes("templates")) {
+  errors.push("packages/extensions/bots/package.json: files must publish templates");
+}
+const botTemplatesDir = join(root, "packages", "extensions", "bots", "templates");
+mustExist(botTemplatesDir);
+if (existsSync(botTemplatesDir)) {
+  const botsReadmePath = join(botTemplatesDir, "README.md");
   mustExist(botsReadmePath);
-  mustExist(join(setupBotsDir, "triggers.example.json"));
+  mustExist(join(botTemplatesDir, "triggers.example.json"));
   const botsReadme = existsSync(botsReadmePath) ? readFileSync(botsReadmePath, "utf8") : "";
-  const actualSetupBotTemplates = walkFiles(setupBotsDir, (p) => p.endsWith(".example.json"))
-    .map((p) => p.slice(setupBotsDir.length + 1))
+  const actualBotTemplates = walkFiles(botTemplatesDir, (p) => p.endsWith(".example.json"))
+    .map((p) => p.slice(botTemplatesDir.length + 1))
     .sort();
-  const expectedSetupBotTemplates = [
+  const expectedBotTemplates = [
     "rules.example.json",
     "slack-inbox.config.example.json",
     "slack-muted.example.json",
     "triggers.example.json",
   ];
-  if (JSON.stringify(actualSetupBotTemplates) !== JSON.stringify(expectedSetupBotTemplates)) {
+  if (JSON.stringify(actualBotTemplates) !== JSON.stringify(expectedBotTemplates)) {
     errors.push(
-      `setup/bots: template inventory mismatch — expected [${expectedSetupBotTemplates.join(", ")}], found [${actualSetupBotTemplates.join(", ")}]`,
+      `packages/extensions/bots/templates: template inventory mismatch — expected [${expectedBotTemplates.join(", ")}], found [${actualBotTemplates.join(", ")}]`,
     );
   }
-  const triggersExample = readJson(join(setupBotsDir, "triggers.example.json"));
+  const triggersExample = readJson(join(botTemplatesDir, "triggers.example.json"));
   if (triggersExample !== undefined) {
     if (!Array.isArray(triggersExample) || triggersExample.length === 0) {
-      errors.push("setup/bots/triggers.example.json: must be a non-empty JSON array");
+      errors.push("packages/extensions/bots/templates/triggers.example.json: must be a non-empty JSON array");
     } else {
       for (const entry of triggersExample) {
         if (entry?.kind === "script" && typeof entry.scriptPath === "string" && !entry.scriptPath.startsWith("/")) {
-          mustExist(join(setupBotsDir, entry.scriptPath));
+          mustExist(join(botTemplatesDir, entry.scriptPath));
         }
       }
     }
   }
-  for (const full of walkFiles(setupBotsDir, () => true).sort()) {
-    const relFromBots = full.slice(setupBotsDir.length + 1);
+  for (const full of walkFiles(botTemplatesDir, () => true).sort()) {
+    const relFromBots = full.slice(botTemplatesDir.length + 1);
     if (relFromBots !== "README.md" && !botsReadme.includes(`\`${relFromBots}\``)) {
-      errors.push(`setup/bots/README.md: missing documentation entry for ${relFromBots}`);
+      errors.push(`packages/extensions/bots/templates/README.md: missing documentation entry for ${relFromBots}`);
     }
     if (relFromBots.endsWith(".mjs")) {
       try {
         execFileSync(process.execPath, ["--check", full], { stdio: "pipe" });
       } catch (error) {
         const stderr = String(error?.stderr ?? error?.message ?? "").trim();
-        errors.push(`setup/bots/${relFromBots}: syntax check failed (${stderr})`);
+        errors.push(`packages/extensions/bots/templates/${relFromBots}: syntax check failed (${stderr})`);
       }
     }
     const content = readFileSync(full, "utf8");
     for (const hit of findHardcodedSlackIds(content)) {
-      errors.push(`setup/bots/${relFromBots}:${hit.line}: looks like a real Slack ID "${hit.id}" — use an explicit placeholder such as U_YOUR_SLACK_USER_ID or D_YOUR_SELF_DM_CHANNEL_ID`);
+      errors.push(`packages/extensions/bots/templates/${relFromBots}:${hit.line}: looks like a real Slack ID "${hit.id}" — use an explicit placeholder such as U_YOUR_SLACK_USER_ID or D_YOUR_SELF_DM_CHANNEL_ID`);
     }
   }
 }

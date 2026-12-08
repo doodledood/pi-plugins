@@ -5,7 +5,7 @@ covers: .agents/skills/sync-bots-setup
 # Sync bots setup skill
 
 The project skill that performs privacy-safe two-way sync between the owner's local bot fleet
-(`~/.pi/agent/bots/`) and this repository's portable `setup/bots/` templates and
+(`~/.pi/agent/bots/`) and this repository's bundled `packages/extensions/bots/templates/` and
 `@doodledood/pi-bots` defaults.
 
 ## How a user reaches it

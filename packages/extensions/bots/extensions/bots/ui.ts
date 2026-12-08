@@ -264,6 +264,7 @@ export type BotsPanelAction =
   | { kind: "abort_worker"; botId: string; workerId: string }
   | { kind: "stop_worker"; botId: string; workerId: string }
   | { kind: "create_bot" }
+  | { kind: "setup_bots" }
   | { kind: "edit_bot"; botId: string }
   | { kind: "delete_bot"; botId: string }
   | { kind: "toggle_trigger"; botId: string; triggerId: string; enabled: boolean }
@@ -721,6 +722,10 @@ export class BotsPanel implements Component {
       this.run({ kind: "create_bot" });
       return;
     }
+    if (data === "g") {
+      this.run({ kind: "setup_bots" });
+      return;
+    }
     if (data === "s") {
       this.sharedReturnMode = "list";
       this.mode = "shared";
@@ -876,9 +881,13 @@ export class BotsPanel implements Component {
         staticBody: [
           "",
           ...wrapPlain("No local bots configured yet.", width).map((l) => this.paint.fg("text", l)),
-          ...wrapPlain("Press Enter or n to create your first bot.", width).map((l) => this.paint.fg("muted", l)),
+          ...wrapPlain("Press g for guided setup (/setup_bots), or Enter/n to create one manually.", width).map((l) =>
+            this.paint.fg("muted", l),
+          ),
         ],
-        footer: wrapKeyHints(["enter/n create", "s shared", "esc close"], width).map((l) => this.paint.fg("dim", l)),
+        footer: wrapKeyHints(["g guided setup", "enter/n create", "s shared", "esc close"], width).map((l) =>
+          this.paint.fg("dim", l),
+        ),
       };
     }
 
@@ -972,7 +981,7 @@ export class BotsPanel implements Component {
     return {
       header,
       blocks,
-      footer: wrapKeyHints(["enter resume", "i inspect", "w workers", "n new", "s shared", "d delete", "esc close"], width).map((l) =>
+      footer: wrapKeyHints(["enter resume", "i inspect", "w workers", "g setup", "n new", "s shared", "d delete", "esc close"], width).map((l) =>
         this.paint.fg("dim", l),
       ),
     };

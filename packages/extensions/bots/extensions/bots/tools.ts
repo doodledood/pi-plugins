@@ -4,6 +4,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { Type } from "typebox";
 import { sendInboxMessage } from "./inbox.ts";
 import type { BotLockManager } from "./locks.ts";
+import { getOnboardingGuidePath } from "./onboarding.ts";
 import {
   isRuleMutationWidening,
   loadEffectivePolicy,
@@ -109,6 +110,8 @@ function buildMergedTriggerUpdate(
 export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void {
   const { store, locks, now } = handle;
 
+  const onboardingGuidePath = getOnboardingGuidePath();
+
   // ---------------------------------------------------------------------------
   // Tool 1: bot_manage
   // ---------------------------------------------------------------------------
@@ -116,7 +119,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
     name: "bot_manage",
     label: "bot_manage",
     description:
-      "Create, inspect, list, update, or delete local Pi bots under ~/.pi/agent/bots/. Enforces schemas, syncs session cwd, and protects live-locked bots from unsafe deletion.",
+      `Create, inspect, list, update, or delete local Pi bots under ~/.pi/agent/bots/. Enforces schemas, syncs session cwd, and protects live-locked bots from unsafe deletion. For first-time fleet setup, tailoring bots/triggers/crons to a user's workflow, or adding bundled templates, tell the user they can run /setup_bots or read the bundled onboarding guide at ${onboardingGuidePath}.`,
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("list"),
