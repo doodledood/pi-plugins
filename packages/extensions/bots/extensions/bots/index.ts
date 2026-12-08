@@ -3,6 +3,7 @@
 // Opening a bot (/resume_bot [name|id]) activates its static base prompt, rules, triggers, inbox,
 // and managed persisted child Pi sessions right inside the open Pi session.
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionUIDialogOptions } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { registerBotCommands } from "./commands.ts";
@@ -25,10 +26,14 @@ import { botIdFromSessionFile, BotStore, normalizePath } from "./store.ts";
 import { registerBotTools } from "./tools.ts";
 import { TriggerScheduler } from "./triggers.ts";
 import { isPlainObject, stripControlChars, WORKER_ENV_FLAG, type BotConfig, type BotThinkingLevel } from "./types.ts";
-import { cut } from "./ui.ts";
-import { WorkerSupervisor, type WorkerSpawnConfig } from "./workers.ts";
+import { cut, OverlayUiCoordinator } from "./ui.ts";
+import { summarizeWorkerCounts, WorkerSupervisor, type WorkerCounts, type WorkerSpawnConfig } from "./workers.ts";
 
 export const STATUS_KEY = "pi-bots";
+/** Matches simple-statusline's 42-cell row-2 width budget so live session counts are never clipped. */
+export const STATUS_BADGE_MAX_WIDTH = 42;
+const DEFAULT_BADGE_NAME_MAX = 22;
+const MIN_BADGE_NAME_WIDTH = 6;
 
 export interface BotsOverrides {
   agentDir?: string;
@@ -45,11 +50,85 @@ export interface BotsOverrides {
   onWorkers?: (supervisor: WorkerSupervisor | undefined) => void;
 }
 
-export function formatStatusBadge(botName: string, activeWorkers: number, pausedTriggers: number): string {
-  const parts = [`bot:${cut(botName, 22)}`];
-  if (activeWorkers > 0) parts.push(`${activeWorkers}w`);
-  if (pausedTriggers > 0) parts.push(`${pausedTriggers} paused`);
-  return parts.join(" · ");
+/**
+ * Formats the quiet bot footer status badge within `STATUS_BADGE_MAX_WIDTH` (42) visible cells.
+ * Prioritizes active/input worker counts and paused-trigger alerts over idle counts and full bot
+ * name length so live operational signals stay visible across `simple-statusline` and Pi's footer.
+ */
+export function formatStatusBadge(botName: string, counts: WorkerCounts, pausedTriggers: number): string {
+  if (counts.live === 0 && pausedTriggers === 0) {
+    return `bot:${cut(botName, DEFAULT_BADGE_NAME_MAX)}`;
+  }
+
+  const activeFull =
+    counts.active > 0
+      ? counts.waitingInput > 0
+        ? `${counts.active} active (${counts.waitingInput} input)`
+        : `${counts.active} active`
+      : "";
+  const activeCompact =
+    counts.active > 0
+      ? counts.waitingInput > 0
+        ? `${counts.active} active (${counts.waitingInput}in)`
+        : `${counts.active} active`
+      : "";
+  const activeUltra =
+    counts.active > 0
+      ? counts.waitingInput > 0
+        ? `${counts.active}a(${counts.waitingInput}i)`
+        : `${counts.active}a`
+      : "";
+
+  const preferredNameWidth = Math.min(DEFAULT_BADGE_NAME_MAX, Math.max(MIN_BADGE_NAME_WIDTH, visibleWidth(botName)));
+  const tiers: Array<{ parts: string[]; minName: number }> = [
+    {
+      parts: [
+        activeFull,
+        counts.idle > 0 ? `${counts.idle} idle` : "",
+        pausedTriggers > 0 ? `${pausedTriggers} paused` : "",
+      ],
+      // Only include secondary `idle` alongside `active`/`paused` when the bot name stays reasonably readable.
+      minName: counts.active > 0 || pausedTriggers > 0 ? Math.min(preferredNameWidth, 12) : MIN_BADGE_NAME_WIDTH,
+    },
+    {
+      parts: [
+        activeFull,
+        pausedTriggers > 0 ? `${pausedTriggers} paused` : "",
+        counts.active === 0 && pausedTriggers === 0 && counts.idle > 0 ? `${counts.idle} idle` : "",
+      ],
+      minName: MIN_BADGE_NAME_WIDTH,
+    },
+    {
+      parts: [
+        activeCompact,
+        pausedTriggers > 0 ? `${pausedTriggers}p` : "",
+        counts.active === 0 && pausedTriggers === 0 && counts.idle > 0 ? `${counts.idle} idle` : "",
+      ],
+      minName: MIN_BADGE_NAME_WIDTH,
+    },
+    {
+      parts: [
+        activeUltra,
+        pausedTriggers > 0 ? `${pausedTriggers}p` : "",
+        counts.active === 0 && pausedTriggers === 0 && counts.idle > 0 ? `${counts.idle}i` : "",
+      ],
+      minName: 3,
+    },
+  ];
+
+  // "bot:" (4 cells) + " · " (3 cells) = 7 fixed cells around name and suffix.
+  const fixedOverhead = 7;
+  for (const tier of tiers) {
+    const suffix = tier.parts.filter(Boolean).join(" · ");
+    if (!suffix) continue;
+    const nameBudget = Math.min(DEFAULT_BADGE_NAME_MAX, STATUS_BADGE_MAX_WIDTH - fixedOverhead - visibleWidth(suffix));
+    if (nameBudget >= tier.minName) {
+      return `bot:${cut(botName, nameBudget)} · ${suffix}`;
+    }
+  }
+
+  const fallbackSuffix = tiers[tiers.length - 1]!.parts.filter(Boolean).join(" · ");
+  return cut(`bot:${cut(botName, 3)} · ${fallbackSuffix}`, STATUS_BADGE_MAX_WIDTH);
 }
 
 function parseModelSpec(spec: string): { provider: string; modelId: string } | undefined {
@@ -68,6 +147,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
   const now = overrides.now ?? Date.now;
   const locks = new BotLockManager({ ...overrides.lockDeps, now });
   const notifier = overrides.notifier ?? createDesktopNotifier();
+  const uiCoordinator = new OverlayUiCoordinator();
 
   let activeBotId: string | undefined;
   let pendingDeferredDeleteBotId: string | undefined;
@@ -80,6 +160,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
   let workerSupervisor: WorkerSupervisor | undefined;
   let currentCtx: ExtensionContext | undefined;
   let live = false;
+  let botRunning = false;
 
   const notify = (level: "info" | "warning" | "error", raw: string, ctx?: ExtensionContext) => {
     const text = stripControlChars(raw);
@@ -134,8 +215,8 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     for (const id of effectiveIds) {
       if (store.readTriggerState(cfg.id, id).pausedForErrors) paused++;
     }
-    const workersActive = workerSupervisor?.activeCount() ?? 0;
-    target.ui.setStatus(STATUS_KEY, formatStatusBadge(cfg.name, workersActive, paused));
+    const counts = workerSupervisor?.workerCounts() ?? summarizeWorkerCounts([]);
+    target.ui.setStatus(STATUS_KEY, formatStatusBadge(cfg.name, counts, paused));
   };
 
   const refreshPromptSnapshot = (botId: string, preloadedCfg?: BotConfig) => {
@@ -384,6 +465,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
 
   pi.on("session_shutdown", async (event, ctx) => {
     live = false;
+    botRunning = false;
     const meta = isPlainObject(event)
       ? {
           ...(typeof event.reason === "string" ? { reason: event.reason } : {}),
@@ -392,6 +474,14 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
       : undefined;
     await teardownActiveBot(ctx, meta);
     currentCtx = undefined;
+  });
+
+  pi.on("agent_start", () => {
+    botRunning = true;
+  });
+
+  pi.on("agent_end", () => {
+    botRunning = false;
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -475,10 +565,12 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     ];
     const dialogOpts: ExtensionUIDialogOptions & { blockedKind?: "permission" } = { blockedKind: "permission" };
     if (signal) dialogOpts.signal = signal;
-    const picked = await ctx.ui.select(
-      `Allow ${botName} to run ${toolLabel}?\n${argsSummary}`,
-      choices,
-      dialogOpts,
+    const picked = await uiCoordinator.runDialog(() =>
+      ctx.ui.select(
+        `Allow ${botName} to run ${toolLabel}?\n${argsSummary}`,
+        choices,
+        dialogOpts,
+      ),
     );
     if (!picked || picked === "Deny") {
       return { allowed: false, reason: `Owner denied "${toolLabel}".` };
@@ -510,7 +602,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     const label = cfg ? `${cfg.name} (${cfg.id})` : botId ?? "shared policy";
     notifier.notify(`Pi bot ${label} rule proposal`, summary);
     if (!ctx.hasUI) return false;
-    return await ctx.ui.confirm(`Approve rule change for ${label}?`, summary);
+    return await uiCoordinator.runDialog(() => ctx.ui.confirm(`Approve rule change for ${label}?`, summary));
   };
 
   pi.on("tool_call", async (event, ctx) => {
@@ -653,6 +745,8 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     notify,
     refreshStatusBadge,
     syncActiveBot: (ctx) => syncActiveBotFromDisk(ctx),
+    uiCoordinator,
+    isBotRunning: () => botRunning,
   });
 }
 

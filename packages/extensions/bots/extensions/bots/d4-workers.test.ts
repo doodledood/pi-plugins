@@ -171,7 +171,7 @@ test("bot_session full lifecycle: start, needs_input -> respond (select & confir
 
     await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.status === "idle", 5000);
     assert.match(supervisor!.getRecord(capturedWorkerId)?.lastAssistantText ?? "", /ANSWERED:.*"value":"staging"/);
-    assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch · 1w", "status badge shows active worker count");
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch · 1 idle", "status badge shows labelled idle live session count after settling");
 
     // Verify readWorkerRecords preserves live status when isBotLive=true (CI-4).
     const liveRead = readWorkerRecords(store, "orch", { isBotLive: true });
@@ -193,23 +193,27 @@ test("bot_session full lifecycle: start, needs_input -> respond (select & confir
     await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.lastAssistantText === "ECHO:normal after idle abort", 4000);
     assert.equal(supervisor!.getRecord(capturedWorkerId)?.status, "idle");
 
-    // 2. Multi-turn send + confirm dialog.
+    // 2. Multi-turn send + confirm dialog (status badge shows active + input count live!).
     await supervisor!.sendToWorker(capturedWorkerId, "ASK_CONFIRM");
     await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.status === "waiting_input", 5000);
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch · 1 active (1 input)");
     await supervisor!.respondToDialog(capturedWorkerId, "dlg-2", { confirmed: true });
     await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.status === "idle", 5000);
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch · 1 idle");
     assert.match(supervisor!.getRecord(capturedWorkerId)?.lastAssistantText ?? "", /"confirmed":true/);
 
-    // 3. Stop worker -> session.jsonl stays on disk -> resume & send continues the same session!
+    // 3. Stop worker -> badge returns to quiet bot name, session.jsonl stays on disk -> resume & send continues the same session!
     await supervisor!.stopWorker(capturedWorkerId);
     assert.equal(supervisor!.getRecord(capturedWorkerId)?.status, "stopped");
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch");
     assert.equal(existsSync(w.sessionFile), true);
     await supervisor!.resumeWorker(capturedWorkerId, "continue after stop");
     await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.lastAssistantText === "ECHO:continue after stop", 5000);
 
-    // 4. Quiet stall alert + abort -> paused notification.
+    // 4. Quiet stall alert + abort -> paused notification (status badge shows 1 active while working!).
     const callsBeforeQuiet = h.calls.length;
     await supervisor!.sendToWorker(capturedWorkerId, "STAY_QUIET");
+    assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch · 1 active");
     await waitUntil(
       () => h.calls.slice(callsBeforeQuiet).some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("quiet")),
       4000,
@@ -236,7 +240,7 @@ test("bot_session full lifecycle: start, needs_input -> respond (select & confir
     // 6. Parent session_shutdown cleanly terminates all live workers (zero orphans) while keeping session files on disk!
     const supRef = supervisor!;
     await h.dispose();
-    assert.equal(supRef.activeCount(), 0);
+    assert.equal(supRef.workerCounts().live, 0);
     assert.equal(existsSync(w.sessionFile), true);
   } finally {
     await h.dispose().catch(() => {});
@@ -318,7 +322,7 @@ export default function(pi: any) {
     await waitUntil(() => supRef.getRecord(rec.workerId)?.status === "idle", 15_000);
     assert.equal(supRef.getRecord(rec.workerId)?.lastAssistantText, "REAL_RPC_OK workerEnv=1 hasBotManage=false");
     await h.dispose();
-    assert.equal(supRef.activeCount(), 0);
+    assert.equal(supRef.workerCounts().live, 0);
   } finally {
     await h.dispose().catch(() => {});
     rmSync(root, { recursive: true, force: true });

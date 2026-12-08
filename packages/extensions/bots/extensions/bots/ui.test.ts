@@ -801,3 +801,124 @@ test("/bots displays (bot)/(shared)/(override) trigger tags, scopes t on shared 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("AC-2.3/AC-2.4: /bots counts active/needs-input/idle workers consistently across list header, bot row, Workers tab, and delete confirm, sorts active-first, and supports w/a/x without s collision", async () => {
+  const mkWorker = (
+    id: string,
+    label: string,
+    status: BotsPanelSnapshot["bots"][number]["workers"][number]["status"],
+    updatedAt: string,
+  ) => ({
+    schemaVersion: 1 as const,
+    workerId: id,
+    label,
+    cwd: "/workspace/service",
+    sessionFile: `/tmp/${id}.jsonl`,
+    status,
+    createdAt: updatedAt,
+    updatedAt,
+    lastActivityAt: updatedAt,
+    ...(status === "waiting_input"
+      ? {
+          pendingDialog: {
+            requestId: `dlg-${id}`,
+            method: "select" as const,
+            title: "Choose rollout step",
+            options: ["Canary", "Full"],
+            requestedAt: updatedAt,
+          },
+        }
+      : {}),
+  });
+
+  const snap = makeRichSnapshot();
+  snap.bots[0]!.workers = [
+    mkWorker("w-stop-1", "old-stopped-task", "stopped", "2026-12-08T12:09:00Z"),
+    mkWorker("w-idle-1", "warm-idle-worker", "idle", "2026-12-08T12:08:00Z"),
+    mkWorker("w-err-1", "crashed-worker", "error", "2026-12-08T12:07:00Z"),
+    mkWorker("w-work-old", "worker-older", "working", "2026-12-08T12:01:00Z"),
+    mkWorker("w-work-new", "worker-newer", "working", "2026-12-08T12:05:00Z"),
+    mkWorker("w-wait-1", "blocked-dialog", "waiting_input", "2026-12-08T12:02:00Z"),
+  ];
+  // Second bot has ONLY idle workers (verify delete confirmation never calls idle workers "active"!).
+  snap.bots[1]!.isCurrent = true;
+  snap.bots[1]!.workers = [
+    mkWorker("w-b-idle-1", "idle-one", "idle", "2026-12-08T11:00:00Z"),
+    mkWorker("w-b-idle-2", "idle-two", "idle", "2026-12-08T11:01:00Z"),
+  ];
+
+  const fired: BotsPanelAction[] = [];
+  for (const width of [60, 100, 140]) {
+    fired.length = 0;
+    const panel = new BotsPanel(
+      () => snap,
+      async (a) => {
+        fired.push(a);
+      },
+      () => {},
+      ansiPaint,
+      () => {},
+    );
+
+    // 1. List header distinguishes online bots from active/idle worker sessions, and list row shows BOTH active AND needs input AND idle!
+    const listLines = panel.render(width);
+    assertValidAnsiAndWidth(listLines, width, `status-list@${width}`);
+    const listText = listLines.join("\n");
+    assert.match(listText, /3 bots · 2 online · sessions: 3 active, 3 idle/, `list header matches fleet counts at ${width} cols`);
+    assert.match(listText, /3 active/, `bot row shows 3 active alongside needs input at ${width} cols`);
+    assert.match(listText, /1 needs input/, `bot row shows 1 needs input at ${width} cols`);
+    assert.match(listText, /1 idle/, `bot row shows 1 idle at ${width} cols`);
+    assert.match(listText, /w workers/, `list footer advertises w shortcut at ${width} cols`);
+
+    // 2. Pressing `w` on list jumps directly to detail -> Workers tab!
+    panel.handleInput("w");
+    assert.equal(panel.mode, "detail");
+    assert.equal(panel.detailSection, "workers");
+    const workerLines = panel.render(width);
+    assertValidAnsiAndWidth(workerLines, width, `status-workers@${width}`);
+    const workerText = workerLines.join("\n");
+    assert.match(workerText, /Workers \(3 active \/ 6\)/, `tab label separates active from total at ${width} cols`);
+    assert.match(workerText, /Active: 2 working, 1 needs input/, `summary line shows exact active breakdown at ${width} cols`);
+
+    // Active-first ordering: waiting_input (blocked-dialog) precedes working (worker-newer > worker-older) > idle > error > stopped!
+    const idxWait = workerText.indexOf("blocked-dialog");
+    const idxWorkNew = workerText.indexOf("worker-newer");
+    const idxWorkOld = workerText.indexOf("worker-older");
+    const idxIdle = workerText.indexOf("warm-idle-worker");
+    assert.ok(idxWait >= 0 && idxWorkNew > idxWait && idxWorkOld > idxWorkNew && idxIdle > idxWorkOld, "workers render active-first");
+
+    // 3. Pressing `s` on Workers tab MUST NOT stop/kill any worker (s belongs to Shared; zero collision)!
+    panel.handleInput("s");
+    assert.equal(fired.length, 0, "pressing s on detail:workers must never stop or kill a worker");
+
+    // 4. Pressing `a` aborts active worker, `x` stops live worker, Enter opens worker console!
+    panel.handleInput("a");
+    assert.deepEqual(fired[0], { kind: "abort_worker", botId: "feature-checkout-orchestrator", workerId: "w-wait-1" });
+    await new Promise((r) => setImmediate(r));
+
+    panel.handleInput("x");
+    assert.deepEqual(fired[1], { kind: "stop_worker", botId: "feature-checkout-orchestrator", workerId: "w-wait-1" });
+    await new Promise((r) => setImmediate(r));
+
+    panel.handleInput("\r");
+    assert.deepEqual(fired[2], { kind: "open_worker", botId: "feature-checkout-orchestrator", workerId: "w-wait-1" });
+    await new Promise((r) => setImmediate(r));
+
+    // 5. Delete confirmation separates active vs idle live worker sessions accurately!
+    panel.handleInput("d");
+    const delMixed = panel.render(width);
+    assertValidAnsiAndWidth(delMixed, width, `del-mixed@${width}`);
+    assert.match(delMixed.join(" "), /Stops 4 live worker sessions \(3 active, 1 idle\)/);
+
+    // Back to list, select bot 1 (2 idle workers, 0 active) -> delete confirm must NOT call idle workers "active"!
+    panel.handleInput("n");
+    panel.handleInput("\x1b");
+    panel.handleInput("j");
+    panel.handleInput("d");
+    const delIdleOnly = panel.render(width);
+    assertValidAnsiAndWidth(delIdleOnly, width, `del-idle-only@${width}`);
+    assert.match(delIdleOnly.join(" "), /Stops 2 live worker sessions \(2 idle\)/);
+    assert.doesNotMatch(delIdleOnly.join(" "), /active worker/, "delete confirm must never label idle workers as active");
+  }
+});
+

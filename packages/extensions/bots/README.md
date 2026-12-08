@@ -55,9 +55,17 @@ Prime Agent (deliberately ref-less so `prime-agent package update` keeps trackin
 | Command | What it does |
 | --- | --- |
 | `/resume_bot [name\|id]` | Switch the current Pi session into that bot's ongoing `session.jsonl` (and working directory). Opens an interactive picker when called with no argument or an ambiguous query. |
-| `/bots` | Interactive TUI panel to browse all bots, inspect active/offline state, effective triggers (bot + shared), worker sessions, and rules, create or edit bots, open bot or worker sessions, manage shared rules and triggers, and delete bots (with target-named confirmation). |
+| `/bots` | Interactive TUI panel to browse all bots, inspect online/offline state, active/idle worker sessions, effective triggers (bot + shared), and rules, create or edit bots, open a live in-tab worker console overlay (without turning off the bot), abort/stop owned workers, manage shared rules and triggers, and delete bots (with target-named confirmation). |
 
-In an active bot session, Pi's status bar shows a quiet badge (`bot:<name>`, plus active worker count `<N>w` and paused-trigger alerts `<N>!` when non-zero). Non-bot Pi sessions are completely untouched: no bot system prompt, no rule checks, no status badge, and no MCP approval interception.
+In an active bot session, Pi's status bar shows a quiet badge (`bot:<name>`, plus clear live worker session counts such as `2 active`, `2 active (1 input)`, or `1 idle`, and paused-trigger alerts `<N> paused` when non-zero — bounded within 42 cells so `simple-statusline` never clips counts). Non-bot Pi sessions are completely untouched: no bot system prompt, no rule checks, no status badge, and no MCP approval interception.
+
+### Live in-tab worker console
+
+Press `w` on any bot in `/bots` (or open its `Workers` tab) and hit `Enter` on a worker to open the **Worker Console Overlay** right inside the current Pi tab — never calling `switchSession`, so the bot keeps its lock, triggers, inbox watcher, LLM turns, and sibling workers running continuously.
+
+- **Owned live worker:** Hydrates history via RPC `get_messages` plus in-flight streaming deltas, shows live parent-bot status in the header, and supports `Enter` (prompt/steer), `Alt+Enter` (follow-up), `Alt+Up` (dequeue), `Enter` on empty prompt / `Ctrl+R` (answer pending worker dialog via Pi's native UI), `Ctrl+X` (explicit abort), `Ctrl+O` (expand/collapse tool output), wheel/`PgUp`/`PgDn` scrolling, and `Esc` (return to the bot without aborting or stopping the worker). While passively watching, `needs_input` is held for owner first-dibs (flushed to the bot on close if unanswered) while `done`/`problem`/`paused` flow normally; once you intervene, the bot pauses competing mutations on that worker and receives one handback summary when you close. Background bot approval prompts automatically hide and restore the overlay cleanly.
+- **Owned stopped/errored worker:** Displays the persisted `.jsonl` transcript immediately without spawning a process; typing a message lazily resumes the worker on the same `.jsonl`.
+- **Unowned worker (opened from another bot tab or a non-bot tab):** Opens strictly read-only (with lightweight live `.jsonl` tailing when the owning bot is active in another tab) so two processes never write the same `.jsonl`.
 
 ## Tools (full owner/bot parity)
 

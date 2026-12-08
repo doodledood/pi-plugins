@@ -18,9 +18,11 @@ import type { TriggerScheduler } from "./triggers.ts";
 import {
   BotsPanel,
   cut,
+  OverlayUiCoordinator,
   PANEL_HEIGHT_PERCENT,
   type BotsPanelAction,
   type BotsPanelSnapshot,
+  type OverlayHideHandle,
   type Paint,
 } from "./ui.ts";
 import {
@@ -28,8 +30,15 @@ import {
   type BotConfig,
   type BotThinkingLevel,
   type BotTrigger,
+  type PendingWorkerDialog,
   type RuleEffect,
 } from "./types.ts";
+import {
+  WORKER_CONSOLE_OVERLAY_OPTIONS,
+  WorkerConsoleOverlay,
+  type WorkerConsoleMode,
+  type WorkerDialogAnswer,
+} from "./worker-console.ts";
 import { readWorkerRecords, type WorkerSupervisor } from "./workers.ts";
 
 export interface BotCommandsHandle {
@@ -42,6 +51,8 @@ export interface BotCommandsHandle {
   notify: (level: "info" | "warning" | "error", text: string, ctx?: ExtensionContext) => void;
   refreshStatusBadge: (ctx?: ExtensionContext) => void;
   syncActiveBot?: (ctx?: ExtensionContext) => Promise<void>;
+  uiCoordinator?: OverlayUiCoordinator;
+  isBotRunning?: () => boolean;
 }
 
 export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot {
@@ -175,6 +186,143 @@ function createDetachedSessionFile(agentDir: string, cwd: string): string {
   return file;
 }
 
+const CANCEL_WORKER_DIALOG_OPTION = "Cancel / dismiss worker dialog";
+
+export async function answerWorkerDialogWithUi(
+  ctx: ExtensionContext,
+  workerLabel: string,
+  dialog: PendingWorkerDialog,
+): Promise<WorkerDialogAnswer | undefined> {
+  if (!ctx.hasUI) return undefined;
+  const heading = `Worker ${workerLabel}: ${dialog.title ?? dialog.message ?? dialog.method}`;
+  const fullPrompt = dialog.title && dialog.message ? `${heading}\n${dialog.message}` : heading;
+
+  if (dialog.method === "select") {
+    const opts = dialog.options ?? [];
+    const choices = [...opts, CANCEL_WORKER_DIALOG_OPTION];
+    const picked = await ctx.ui.select(fullPrompt, choices);
+    if (picked === undefined) return undefined;
+    if (picked === CANCEL_WORKER_DIALOG_OPTION) return { cancelled: true };
+    return { value: picked };
+  }
+
+  if (dialog.method === "confirm") {
+    const picked = await ctx.ui.select(fullPrompt, ["Yes", "No", CANCEL_WORKER_DIALOG_OPTION]);
+    if (picked === undefined) return undefined;
+    if (picked === CANCEL_WORKER_DIALOG_OPTION) return { cancelled: true };
+    return { confirmed: picked === "Yes" };
+  }
+
+  if (dialog.method === "editor") {
+    const text = await ctx.ui.editor(fullPrompt, dialog.prefill ?? "");
+    if (text === undefined) return undefined;
+    return { value: text };
+  }
+
+  const input = await ctx.ui.input(fullPrompt, dialog.placeholder ?? "");
+  if (input === undefined) return undefined;
+  return { value: input };
+}
+
+/**
+ * Opens an in-tab live worker console overlay without calling `ctx.switchSession`, so the owning
+ * bot tab keeps its lock, triggers, inbox, LLM turns, and sibling workers running uninterrupted.
+ * Unowned workers (belonging to another bot or opened from a non-bot tab) open strictly read-only.
+ */
+export async function openWorkerConsole(
+  handle: BotCommandsHandle,
+  botId: string,
+  workerId: string,
+  ctx: ExtensionCommandContext,
+): Promise<void> {
+  const { store, locks, now, notify } = handle;
+  const cfg = store.getConfig(botId);
+  if (!cfg) {
+    notify("error", `Bot "${botId}" not found.`, ctx);
+    return;
+  }
+
+  const activeBotId = handle.getActiveBotId();
+  const supervisor = handle.getWorkerSupervisor();
+  const isOwned = Boolean(activeBotId === cfg.id && supervisor);
+  const bp = store.botPaths(cfg.id);
+
+  const workerRecord = isOwned
+    ? supervisor!.getRecord(workerId)
+    : readWorkerRecords(store, cfg.id, { isBotLive: locks.inspect(bp.lock).locked, now }).find(
+        (w) => w.workerId === workerId,
+      );
+
+  if (!workerRecord) {
+    notify("error", `Worker "${workerId}" not found on bot "${cfg.name}" (${cfg.id}).`, ctx);
+    return;
+  }
+
+  const ctxMode = (ctx as { mode?: string }).mode;
+  if (!ctx.hasUI || ctxMode === "rpc") {
+    notify(
+      "info",
+      `Worker ${workerRecord.workerId}${workerRecord.label ? ` (${workerRecord.label})` : ""} [${workerRecord.status}] — ${workerRecord.sessionFile}`,
+      ctx,
+    );
+    return;
+  }
+
+  const coordinator = handle.uiCoordinator;
+  const label = workerRecord.label ?? workerRecord.workerId;
+  const mode: WorkerConsoleMode = isOwned
+    ? {
+        kind: "owned",
+        supervisor: supervisor!,
+        botName: cfg.name,
+        isBotRunning: handle.isBotRunning ?? (() => !ctx.isIdle()),
+        onAnswerDialog: async (dialog) => {
+          const run = () => answerWorkerDialogWithUi(ctx, label, dialog);
+          return coordinator ? await coordinator.runDialog(run) : await run();
+        },
+      }
+    : {
+        kind: "readonly",
+        ownerBotId: cfg.id,
+        ownerBotName: cfg.name,
+        ownerBotActive: locks.inspect(bp.lock).locked,
+        onPollRecord: () =>
+          readWorkerRecords(store, cfg.id, { isBotLive: locks.inspect(bp.lock).locked, now }).find(
+            (w) => w.workerId === workerId,
+          ),
+      };
+
+  let unregisterOverlay: (() => void) | undefined;
+  let consoleComponent: WorkerConsoleOverlay | undefined;
+  try {
+    await ctx.ui.custom<void>(
+      (tui, theme, kb, done) => {
+        consoleComponent = new WorkerConsoleOverlay({
+          worker: workerRecord,
+          mode,
+          tui,
+          theme,
+          keybindings: kb,
+          onClose: () => done(undefined),
+          now,
+        });
+        return consoleComponent;
+      },
+      {
+        overlay: true,
+        overlayOptions: WORKER_CONSOLE_OVERLAY_OPTIONS,
+        onHandle: (h: OverlayHideHandle) => {
+          unregisterOverlay = coordinator?.registerOverlay(h);
+        },
+      },
+    );
+  } finally {
+    unregisterOverlay?.();
+    consoleComponent?.dispose();
+    handle.refreshStatusBadge(ctx);
+  }
+}
+
 export interface PanelActionResult {
   close?: boolean;
   postClose?: () => Promise<void>;
@@ -190,6 +338,7 @@ export async function executePanelAction(
   const { store, locks, notify } = handle;
   const activeBotId = handle.getActiveBotId();
   const triggerScheduler = handle.getTriggerScheduler();
+  const workerSupervisor = handle.getWorkerSupervisor();
 
   switch (action.kind) {
     case "resume_bot": {
@@ -206,11 +355,45 @@ export async function executePanelAction(
       return {
         close: true,
         postClose: async () => {
-          if (!existsSync(action.sessionFile)) {
-            notify("error", `Worker session file missing: ${action.sessionFile}`, ctx);
-            return;
-          }
-          await ctx.switchSession(action.sessionFile);
+          await openWorkerConsole(handle, action.botId, action.workerId, ctx);
+        },
+      };
+    }
+
+    case "abort_worker": {
+      if (activeBotId !== action.botId || !workerSupervisor) {
+        return {
+          feedback: {
+            level: "warning" as const,
+            text: `Open bot "${action.botId}" with o first to abort its workers.`,
+          },
+        };
+      }
+      await workerSupervisor.abortWorker(action.workerId, "owner");
+      handle.refreshStatusBadge(ctx);
+      return {
+        feedback: {
+          level: "info" as const,
+          text: `Abort requested for worker "${action.workerId}".`,
+        },
+      };
+    }
+
+    case "stop_worker": {
+      if (activeBotId !== action.botId || !workerSupervisor) {
+        return {
+          feedback: {
+            level: "warning" as const,
+            text: `Open bot "${action.botId}" with o first to stop its workers.`,
+          },
+        };
+      }
+      await workerSupervisor.stopWorker(action.workerId, "owner");
+      handle.refreshStatusBadge(ctx);
+      return {
+        feedback: {
+          level: "info" as const,
+          text: `Stopped worker "${action.workerId}"; session preserved on disk.`,
         },
       };
     }
@@ -583,46 +766,56 @@ export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle)
       }
 
       let pendingPostClose: (() => Promise<void>) | undefined;
-      let overlayHandle: { setHidden: (hidden: boolean) => void } | undefined;
+      let localOverlayHandle: OverlayHideHandle | undefined;
+      let unregisterOverlay: (() => void) | undefined;
+      const coordinator = handle.uiCoordinator;
 
       const withOverlayHidden = async <T,>(fn: () => Promise<T>): Promise<T> => {
-        overlayHandle?.setHidden(true);
+        if (coordinator) {
+          return await coordinator.runDialog(fn);
+        }
+        localOverlayHandle?.setHidden(true);
         try {
           return await fn();
         } finally {
-          overlayHandle?.setHidden(false);
+          localOverlayHandle?.setHidden(false);
         }
       };
 
-      await ctx.ui.custom<void>(
-        (tui, theme, _kb, done) => {
-          const paint: Paint = {
-            fg: (color, text) => theme.fg(color, text),
-            bold: (text) => theme.bold(text),
-          };
-          const getMaxRows = () => Math.max(8, Math.floor((tui.terminal.rows * PANEL_HEIGHT_PERCENT) / 100));
+      try {
+        await ctx.ui.custom<void>(
+          (tui, theme, _kb, done) => {
+            const paint: Paint = {
+              fg: (color, text) => theme.fg(color, text),
+              bold: (text) => theme.bold(text),
+            };
+            const getMaxRows = () => Math.max(8, Math.floor((tui.terminal.rows * PANEL_HEIGHT_PERCENT) / 100));
 
-          return new BotsPanel(
-            () => buildPanelSnapshot(handle),
-            async (action) => {
-              const res = await executePanelAction(handle, action, ctx, withOverlayHidden);
-              if (res.postClose) pendingPostClose = res.postClose;
-              return { ...(res.close ? { close: true } : {}), ...(res.feedback ? { feedback: res.feedback } : {}) };
-            },
-            () => done(undefined),
-            paint,
-            () => tui.requestRender(),
-            getMaxRows,
-          );
-        },
-        {
-          overlay: true,
-          overlayOptions: { width: "86%", minWidth: 56, maxHeight: `${PANEL_HEIGHT_PERCENT}%`, anchor: "center" },
-          onHandle: (h: { setHidden: (hidden: boolean) => void }) => {
-            overlayHandle = h;
+            return new BotsPanel(
+              () => buildPanelSnapshot(handle),
+              async (action) => {
+                const res = await executePanelAction(handle, action, ctx, withOverlayHidden);
+                if (res.postClose) pendingPostClose = res.postClose;
+                return { ...(res.close ? { close: true } : {}), ...(res.feedback ? { feedback: res.feedback } : {}) };
+              },
+              () => done(undefined),
+              paint,
+              () => tui.requestRender(),
+              getMaxRows,
+            );
           },
-        },
-      );
+          {
+            overlay: true,
+            overlayOptions: { width: "86%", minWidth: 56, maxHeight: `${PANEL_HEIGHT_PERCENT}%`, anchor: "center" },
+            onHandle: (h: OverlayHideHandle) => {
+              localOverlayHandle = h;
+              unregisterOverlay = coordinator?.registerOverlay(h);
+            },
+          },
+        );
+      } finally {
+        unregisterOverlay?.();
+      }
 
       if (pendingPostClose) {
         await pendingPostClose();
