@@ -60,7 +60,10 @@ function assistantEntry(timestamp: number, input: number, read: number, write: n
   return { type: "message", message: { role: "assistant", timestamp, usage: { input, cacheRead: read, cacheWrite: write } } };
 }
 
-function createHarness(branch: SessionEntryLike[], session?: { file?: string; id?: string; entries?: unknown[] }): Harness {
+function createHarness(
+  branch: SessionEntryLike[],
+  session?: { file?: string; id?: string; entries?: unknown[]; settings?: unknown; getSettings?: () => unknown },
+): Harness {
   const harness: Harness = { handlers: new Map(), commands: new Map(), ctx: undefined, themeCalls: [], notices: [] };
   const ctx = {
     cwd: "/tmp/project",
@@ -86,7 +89,7 @@ function createHarness(branch: SessionEntryLike[], session?: { file?: string; id
   };
   harness.ctx = ctx;
 
-  const pi = {
+  const pi: Record<string, unknown> = {
     on(event: string, handler: Handler) {
       harness.handlers.set(event, handler);
     },
@@ -95,6 +98,11 @@ function createHarness(branch: SessionEntryLike[], session?: { file?: string; id
       harness.commands.set(name, options);
     },
   };
+  if (session?.getSettings) {
+    pi.getSettings = session.getSettings;
+  } else if (session?.settings !== undefined) {
+    pi.getSettings = () => session.settings;
+  }
 
   simpleStatusline(pi);
   harness.handlers.get("session_start")!({ reason: "startup" }, ctx);
@@ -666,4 +674,174 @@ test("the footer renders normally when no extension sets a status", () => {
   const { line, row } = renderWithStatuses(harness, {});
   assert.match(line, /test-model/);
   assert.equal(row, "", "no second row when there is nothing to put in it");
+});
+
+// ── effective operating window from compaction.modelOverrides ────────────────
+
+test("footer shows effective operating window and recomputes meter/warning/error tones for compaction.modelOverrides reserve caps", () => {
+  const settings = {
+    compaction: {
+      reserveTokens: 32_768,
+      modelOverrides: {
+        "acme/capped-300k": { reserveTokens: 781_344 },
+      },
+    },
+  };
+  const branch: SessionEntryLike[] = [];
+  const harness = createHarness(branch, { settings });
+  harness.ctx.model = { provider: "acme", id: "capped-300k", contextWindow: 1_048_576 };
+
+  // 150k / 300k = 50% (warning + compact hint), even though Pi reports 14.3% against physical 1.048M.
+  harness.ctx.getContextUsage = () => ({ tokens: 150_000, contextWindow: 1_048_576, percent: (150_000 / 1_048_576) * 100 });
+  const at50 = renderFooter(harness);
+  assert.match(at50, /━{5}─{5} 150k\/300k · compact at boundary/);
+  assert.doesNotMatch(at50, /150k\/1\.0m/);
+  assert.ok(
+    harness.themeCalls.some((call) => call.tone === "warning" && /150k\/300k · compact at boundary/.test(call.text)),
+    "50% of effective window renders in warning tone",
+  );
+
+  // 270k / 300k = 90% (error tone), even though Pi reports 25.7% against physical 1.048M.
+  branch.push({ type: "message", id: "grew-90" });
+  harness.ctx.getContextUsage = () => ({ tokens: 270_000, contextWindow: 1_048_576, percent: (270_000 / 1_048_576) * 100 });
+  const at90 = renderFooter(harness);
+  assert.match(at90, /━{9}─ 270k\/300k · compact at boundary/);
+  assert.ok(
+    harness.themeCalls.some((call) => call.tone === "error" && /270k\/300k · compact at boundary/.test(call.text)),
+    "90% of effective window renders in error tone",
+  );
+
+  // Post-compaction: Pi reports tokens: null, percent: null -> ?/300k with no meter in dim tone.
+  branch.push({ type: "compaction", id: "compacted" });
+  harness.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 1_048_576, percent: null });
+  const postCompact = renderFooter(harness);
+  assert.match(postCompact, /\?\/300k/);
+  assert.doesNotMatch(postCompact, /[━─]{10}/);
+  assert.doesNotMatch(postCompact, /compact at boundary/);
+  assert.ok(
+    harness.themeCalls.some((call) => call.tone === "dim" && call.text === "?/300k"),
+    "post-compaction unknown tokens render in dim tone against effective window",
+  );
+
+  // Virtual model omitting ctx.model.contextWindow + omitted compaction.reserveTokens (uses Pi's 16,384 default).
+  const defaultReserveHarness = createHarness([], {
+    settings: {
+      compaction: {
+        modelOverrides: {
+          "router/capped-300k": { reserveTokens: 716_384 },
+        },
+      },
+    },
+  });
+  defaultReserveHarness.ctx.model = { provider: "router", id: "capped-300k" };
+  defaultReserveHarness.ctx.getContextUsage = () => ({ tokens: 150_000, contextWindow: 1_000_000, percent: 15 });
+  assert.match(renderFooter(defaultReserveHarness), /━{5}─{5} 150k\/300k · compact at boundary/);
+});
+
+test("footer leaves physical window unchanged when model has no override, override <= baseReserve, or compaction is disabled", () => {
+  const settings = {
+    compaction: {
+      reserveTokens: 32_768,
+      modelOverrides: {
+        "acme/capped-300k": { reserveTokens: 781_344 },
+        "acme/equal-reserve": { reserveTokens: 32_768 },
+        "acme/smaller-reserve": { reserveTokens: 8_192 },
+      },
+    },
+  };
+  const harness = createHarness([], { settings });
+  harness.ctx.getContextUsage = () => ({ tokens: 150_000, contextWindow: 1_048_576, percent: (150_000 / 1_048_576) * 100 });
+
+  for (const id of ["unrestricted-1m", "equal-reserve", "smaller-reserve"]) {
+    harness.ctx.model = { provider: "acme", id, contextWindow: 1_048_576 };
+    const line = renderFooter(harness);
+    assert.match(line, /150k\/1\.0m/, `${id} keeps physical 1.0m window`);
+    assert.doesNotMatch(line, /compact at boundary/, `${id} stays below threshold`);
+    assert.ok(
+      harness.themeCalls.some((call) => call.tone === "dim" && /150k\/1\.0m/.test(call.text)),
+      `${id} renders in dim tone`,
+    );
+  }
+
+  // Compaction disabled -> reserve override is not active, so physical window stays 1.0m.
+  const disabledHarness = createHarness([], {
+    settings: { compaction: { ...settings.compaction, enabled: false } },
+  });
+  disabledHarness.ctx.model = { provider: "acme", id: "capped-300k", contextWindow: 1_048_576 };
+  disabledHarness.ctx.getContextUsage = () => ({ tokens: 150_000, contextWindow: 1_048_576, percent: (150_000 / 1_048_576) * 100 });
+  const disabledLine = renderFooter(disabledHarness);
+  assert.match(disabledLine, /150k\/1\.0m/);
+  assert.doesNotMatch(disabledLine, /compact at boundary/);
+});
+
+test("footer degrades safely on malformed or degenerate compaction settings without crashing", () => {
+  const cases: Array<{ name: string; settings?: unknown; getSettings?: () => unknown }> = [
+    {
+      name: "overrideReserve >= contextWindow",
+      settings: { compaction: { reserveTokens: 32_768, modelOverrides: { "acme/capped-300k": { reserveTokens: 1_048_576 } } } },
+    },
+    {
+      name: "overrideReserve far above contextWindow",
+      settings: { compaction: { reserveTokens: 32_768, modelOverrides: { "acme/capped-300k": { reserveTokens: 5_000_000 } } } },
+    },
+    {
+      name: "non-numeric overrideReserve",
+      settings: { compaction: { reserveTokens: 32_768, modelOverrides: { "acme/capped-300k": { reserveTokens: "781344" } } } },
+    },
+    {
+      name: "invalid base reserveTokens",
+      settings: { compaction: { reserveTokens: -1, modelOverrides: { "acme/capped-300k": { reserveTokens: 781_344 } } } },
+    },
+    {
+      name: "getSettings throws",
+      getSettings: () => {
+        throw new Error("settings unavailable");
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const harness = createHarness([], { settings: tc.settings, getSettings: tc.getSettings });
+    harness.ctx.model = { provider: "acme", id: "capped-300k", contextWindow: 1_048_576 };
+    harness.ctx.getContextUsage = () => ({ tokens: 150_000, contextWindow: 1_048_576, percent: (150_000 / 1_048_576) * 100 });
+    const line = renderFooter(harness);
+    assert.match(line, /150k\/1\.0m/, `${tc.name} falls back cleanly to physical window`);
+    assert.doesNotMatch(line, /compact at boundary/, `${tc.name} does not compute bogus percent`);
+  }
+});
+
+test("footer flips immediately between 1.0m and 300k when ctx.model switches back and forth", () => {
+  const settings = {
+    compaction: {
+      reserveTokens: 32_768,
+      modelOverrides: {
+        "acme/capped-300k": { reserveTokens: 781_344 },
+      },
+    },
+  };
+  const harness = createHarness([], { settings });
+  const fullModel = { provider: "acme", id: "full-1m", contextWindow: 1_048_576 };
+  const cappedModel = { provider: "acme", id: "capped-300k", contextWindow: 1_048_576 };
+  harness.ctx.getContextUsage = () => ({ tokens: 150_000, contextWindow: 1_048_576, percent: (150_000 / 1_048_576) * 100 });
+
+  harness.ctx.model = fullModel;
+  assert.match(renderFooter(harness), /150k\/1\.0m/);
+  assert.doesNotMatch(renderFooter(harness), /compact at boundary/);
+
+  // Switch to 300k model (even before model_select fires, ctx.model change updates immediately).
+  harness.ctx.model = cappedModel;
+  const toCapped = renderFooter(harness);
+  assert.match(toCapped, /━{5}─{5} 150k\/300k · compact at boundary/);
+
+  // Switch back to 1.0m model with model_select event.
+  harness.ctx.model = fullModel;
+  harness.handlers.get("model_select")!({}, harness.ctx);
+  const backToFull = renderFooter(harness);
+  assert.match(backToFull, /150k\/1\.0m/);
+  assert.doesNotMatch(backToFull, /compact at boundary/);
+
+  // And back to 300k again.
+  harness.ctx.model = cappedModel;
+  harness.handlers.get("model_select")!({}, harness.ctx);
+  assert.match(renderFooter(harness), /━{5}─{5} 150k\/300k · compact at boundary/);
 });
