@@ -184,13 +184,19 @@ test("bot_session full lifecycle: start, needs_input -> respond (select & confir
     // Verify transient error recovered by auto-retry emits done (not false problem).
     const alertsBeforeRetry = h.desktopAlerts.length;
     await supervisor!.sendToWorker(capturedWorkerId, "RETRY_RECOVER");
-    await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.lastAssistantText === "RECOVERED_OK", 4000);
+    await waitUntil(() => {
+      const rec = supervisor!.getRecord(capturedWorkerId);
+      return rec?.lastAssistantText === "RECOVERED_OK" && rec.status === "idle";
+    }, 4000);
     assert.equal(h.desktopAlerts.length, alertsBeforeRetry, "transient recovered error must not fire false problem alert");
 
     // Verify idle abort does not corrupt the next normal turn into paused.
     await supervisor!.abortWorker(capturedWorkerId);
     await supervisor!.sendToWorker(capturedWorkerId, "normal after idle abort");
-    await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.lastAssistantText === "ECHO:normal after idle abort", 4000);
+    await waitUntil(() => {
+      const rec = supervisor!.getRecord(capturedWorkerId);
+      return rec?.lastAssistantText === "ECHO:normal after idle abort" && rec.status === "idle";
+    }, 4000);
     assert.equal(supervisor!.getRecord(capturedWorkerId)?.status, "idle");
 
     // 2. Multi-turn send + confirm dialog (status badge shows active + input count live!).
@@ -208,7 +214,10 @@ test("bot_session full lifecycle: start, needs_input -> respond (select & confir
     assert.equal(h.statuses.get(STATUS_KEY), "bot:Orch");
     assert.equal(existsSync(w.sessionFile), true);
     await supervisor!.resumeWorker(capturedWorkerId, "continue after stop");
-    await waitUntil(() => supervisor!.getRecord(capturedWorkerId)?.lastAssistantText === "ECHO:continue after stop", 5000);
+    await waitUntil(() => {
+      const rec = supervisor!.getRecord(capturedWorkerId);
+      return rec?.lastAssistantText === "ECHO:continue after stop" && rec.status === "idle";
+    }, 5000);
 
     // 4. Quiet stall alert + abort -> paused notification (status badge shows 1 active while working!).
     const callsBeforeQuiet = h.calls.length;
