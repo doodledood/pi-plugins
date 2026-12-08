@@ -269,7 +269,7 @@ test("BotsPanel renders strictly within width with real ANSI paint at 60/100/140
       panel.handleInput("d");
       const lockedLines = panel.render(w);
       assertValidAnsiAndWidth(lockedLines, w, `locked-delete@${w}`);
-      assert.match(lockedLines.join("\n"), /Cannot delete active bot/);
+      assert.match(lockedLines.join("\n"), /Cannot delete online bot/);
       assert.match(lockedLines.join("\n"), /PID 99999/);
       panel.handleInput("y");
       assert.equal(fired.length, 0, "locked bot cannot be deleted");
@@ -868,6 +868,7 @@ test("AC-2.3/AC-2.4: /bots counts active/needs-input/idle workers consistently a
     assert.match(listText, /3 active/, `bot row shows 3 active alongside needs input at ${width} cols`);
     assert.match(listText, /1 needs input/, `bot row shows 1 needs input at ${width} cols`);
     assert.match(listText, /1 idle/, `bot row shows 1 idle at ${width} cols`);
+    assert.match(listText, /1 err/, `bot row wraps cleanly so trailing 1 err alert is never clipped even at ${width} cols`);
     assert.match(listText, /w workers/, `list footer advertises w shortcut at ${width} cols`);
 
     // 2. Pressing `w` on list jumps directly to detail -> Workers tab!
@@ -879,6 +880,8 @@ test("AC-2.3/AC-2.4: /bots counts active/needs-input/idle workers consistently a
     const workerText = workerLines.join("\n");
     assert.match(workerText, /Workers \(3 active \/ 6\)/, `tab label separates active from total at ${width} cols`);
     assert.match(workerText, /Active: 2 working, 1 needs input/, `summary line shows exact active breakdown at ${width} cols`);
+    assert.match(workerText, /1 stopped/, `wrapped Workers summary preserves trailing stopped count even at ${width} cols`);
+    assert.doesNotMatch(workerText, /o resume/, `o resume hint omitted when already inside bot (isCurrent) at ${width} cols`);
 
     // Active-first ordering: waiting_input (blocked-dialog) precedes working (worker-newer > worker-older) > idle > error > stopped!
     const idxWait = workerText.indexOf("blocked-dialog");

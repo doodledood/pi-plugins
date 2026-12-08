@@ -7,7 +7,7 @@ Accepted
 bots
 
 ## Decided by
-The user, for using a live in-tab worker console overlay instead of separate terminal tabs or a background bot daemon. An agent in an unattended run, with no review, for the RPC delta hydration, watch-vs-drive concurrency handback, serialized overlay-hide dialog coordination, and unified worker status badge rules.
+The user, for using a live in-tab worker console overlay instead of separate terminal tabs or a background bot daemon. An agent in an unattended run, with no review, for the RPC delta hydration, watch-vs-drive concurrency handback, and serialized overlay-hide dialog coordination.
 
 ## Context
 Opening a worker session from `/bots` previously called `ctx.switchSession(worker.sessionFile)` inside the bot's own Pi tab. In Pi, `switchSession` emits `session_shutdown` on the outgoing session before loading the replacement session, which ran `teardownActiveBot`: stopping `TriggerScheduler` and `InboxWatcher`, calling `workerSupervisor.stopAll()` (terminating every live `pi --mode rpc` worker, including the worker being opened and all sibling workers), and releasing `<bot>/.lock`. Switching to inspect or steer a worker therefore turned the bot completely offline.

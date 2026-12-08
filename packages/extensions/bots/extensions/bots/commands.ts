@@ -2,7 +2,7 @@
 // Separated from index.ts so panel snapshots and actions can be tested directly without booting a full TUI.
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { BotLockManager } from "./locks.ts";
 import { loadEffectivePolicy } from "./rules.ts";
@@ -188,41 +188,67 @@ function createDetachedSessionFile(agentDir: string, cwd: string): string {
 }
 
 const CANCEL_WORKER_DIALOG_OPTION = "Cancel / dismiss worker dialog";
+const KEEP_WAITING_OPTION = "Keep waiting";
+const CANCEL_INPUT_DIALOG_OPTION = "Cancel dialog in worker";
+const READONLY_LOCK_RECHECK_MS = 10_000;
+
+function statStamp(filePath: string): string {
+  try {
+    const st = statSync(filePath);
+    return `${st.mtimeMs}:${st.size}:${st.ino}`;
+  } catch {
+    return "missing";
+  }
+}
 
 export async function answerWorkerDialogWithUi(
   ctx: ExtensionContext,
   workerLabel: string,
   dialog: PendingWorkerDialog,
+  signal?: AbortSignal,
 ): Promise<WorkerDialogAnswer | undefined> {
-  if (!ctx.hasUI) return undefined;
+  if (!ctx.hasUI || signal?.aborted) return undefined;
   const heading = `Worker ${workerLabel}: ${dialog.title ?? dialog.message ?? dialog.method}`;
   const fullPrompt = dialog.title && dialog.message ? `${heading}\n${dialog.message}` : heading;
+  const dialogOpts = signal ? { signal } : undefined;
 
   if (dialog.method === "select") {
     const opts = dialog.options ?? [];
     const choices = [...opts, CANCEL_WORKER_DIALOG_OPTION];
-    const picked = await ctx.ui.select(fullPrompt, choices);
-    if (picked === undefined) return undefined;
+    const picked = await ctx.ui.select(fullPrompt, choices, dialogOpts);
+    if (picked === undefined || signal?.aborted) return undefined;
     if (picked === CANCEL_WORKER_DIALOG_OPTION) return { cancelled: true };
     return { value: picked };
   }
 
   if (dialog.method === "confirm") {
-    const picked = await ctx.ui.select(fullPrompt, ["Yes", "No", CANCEL_WORKER_DIALOG_OPTION]);
-    if (picked === undefined) return undefined;
+    const picked = await ctx.ui.select(fullPrompt, ["Yes", "No", CANCEL_WORKER_DIALOG_OPTION], dialogOpts);
+    if (picked === undefined || signal?.aborted) return undefined;
     if (picked === CANCEL_WORKER_DIALOG_OPTION) return { cancelled: true };
     return { confirmed: picked === "Yes" };
   }
 
   if (dialog.method === "editor") {
     const text = await ctx.ui.editor(fullPrompt, dialog.prefill ?? "");
-    if (text === undefined) return undefined;
-    return { value: text };
+    if (signal?.aborted) return undefined;
+    if (text !== undefined) return { value: text };
+    const action = await ctx.ui.select(
+      `Editor dialog dismissed for worker ${workerLabel}:`,
+      [KEEP_WAITING_OPTION, CANCEL_INPUT_DIALOG_OPTION],
+      dialogOpts,
+    );
+    return action === CANCEL_INPUT_DIALOG_OPTION ? { cancelled: true } : undefined;
   }
 
-  const input = await ctx.ui.input(fullPrompt, dialog.placeholder ?? "");
-  if (input === undefined) return undefined;
-  return { value: input };
+  const input = await ctx.ui.input(fullPrompt, dialog.placeholder ?? "", dialogOpts);
+  if (signal?.aborted) return undefined;
+  if (input !== undefined) return { value: input };
+  const action = await ctx.ui.select(
+    `Input dialog dismissed for worker ${workerLabel}:`,
+    [KEEP_WAITING_OPTION, CANCEL_INPUT_DIALOG_OPTION],
+    dialogOpts,
+  );
+  return action === CANCEL_INPUT_DIALOG_OPTION ? { cancelled: true } : undefined;
 }
 
 /**
@@ -248,9 +274,10 @@ export async function openWorkerConsole(
   const isOwned = Boolean(activeBotId === cfg.id && supervisor);
   const bp = store.botPaths(cfg.id);
 
+  const initialLock = isOwned ? undefined : locks.inspect(bp.lock);
   const workerRecord = isOwned
     ? supervisor!.getRecord(workerId)
-    : readWorkerRecords(store, cfg.id, { isBotLive: locks.inspect(bp.lock).locked, now }).find(
+    : readWorkerRecords(store, cfg.id, { isBotLive: Boolean(initialLock?.locked), now }).find(
         (w) => w.workerId === workerId,
       );
 
@@ -259,8 +286,7 @@ export async function openWorkerConsole(
     return;
   }
 
-  const ctxMode = (ctx as { mode?: string }).mode;
-  if (!ctx.hasUI || ctxMode === "rpc") {
+  if (!ctx.hasUI || ctx.mode === "rpc") {
     notify(
       "info",
       `Worker ${workerRecord.workerId}${workerRecord.label ? ` (${workerRecord.label})` : ""} [${workerRecord.status}] — ${workerRecord.sessionFile}`,
@@ -269,28 +295,66 @@ export async function openWorkerConsole(
     return;
   }
 
-  const coordinator = handle.uiCoordinator;
+  const coordinator = handle.uiCoordinator ?? new OverlayUiCoordinator();
   const label = workerRecord.label ?? workerRecord.workerId;
+
+  // Lightweight cached read-only poll: avoids per-second `ps` subprocesses and redundant workers.json
+  // reads by gating on lock/registry stat changes and cheap PID liveness checks.
+  let cachedOwnerActive = Boolean(initialLock?.locked);
+  let cachedHolderPid = initialLock?.holder?.pid;
+  let cachedLockStamp = statStamp(bp.lock);
+  let lastFullLockCheckAt = now();
+  let cachedRegistryStamp = statStamp(bp.workersRegistry);
+  let cachedWorkerRecord = workerRecord;
+
   const mode: WorkerConsoleMode = isOwned
     ? {
         kind: "owned",
         supervisor: supervisor!,
         botName: cfg.name,
         isBotRunning: handle.isBotRunning ?? (() => !ctx.isIdle()),
-        onAnswerDialog: async (dialog) => {
-          const run = () => answerWorkerDialogWithUi(ctx, label, dialog);
-          return coordinator ? await coordinator.runDialog(run) : await run();
-        },
+        onAnswerDialog: async (dialog, signal) =>
+          await coordinator.runDialog(() => answerWorkerDialogWithUi(ctx, label, dialog, signal)),
       }
     : {
         kind: "readonly",
         ownerBotId: cfg.id,
         ownerBotName: cfg.name,
-        ownerBotActive: locks.inspect(bp.lock).locked,
-        onPollRecord: () =>
-          readWorkerRecords(store, cfg.id, { isBotLive: locks.inspect(bp.lock).locked, now }).find(
-            (w) => w.workerId === workerId,
-          ),
+        ownerBotActive: cachedOwnerActive,
+        onPollRecord: () => {
+          const curNow = now();
+          const lockStamp = statStamp(bp.lock);
+          if (lockStamp === "missing") {
+            cachedOwnerActive = false;
+            cachedHolderPid = undefined;
+            cachedLockStamp = lockStamp;
+          } else if (lockStamp !== cachedLockStamp || curNow - lastFullLockCheckAt >= READONLY_LOCK_RECHECK_MS) {
+            const inspected = locks.inspect(bp.lock);
+            cachedOwnerActive = inspected.locked;
+            cachedHolderPid = inspected.holder?.pid;
+            cachedLockStamp = lockStamp;
+            lastFullLockCheckAt = curNow;
+          } else if (cachedOwnerActive && cachedHolderPid !== undefined) {
+            try {
+              process.kill(cachedHolderPid, 0);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "EPERM") {
+                cachedOwnerActive = false;
+                cachedHolderPid = undefined;
+              }
+            }
+          }
+
+          const regStamp = statStamp(bp.workersRegistry);
+          if (regStamp !== cachedRegistryStamp || !cachedOwnerActive) {
+            cachedRegistryStamp = regStamp;
+            const latest = readWorkerRecords(store, cfg.id, { isBotLive: cachedOwnerActive, now }).find(
+              (w) => w.workerId === workerId,
+            );
+            if (latest) cachedWorkerRecord = latest;
+          }
+          return { record: cachedWorkerRecord, ownerBotActive: cachedOwnerActive };
+        },
       };
 
   let unregisterOverlay: (() => void) | undefined;
@@ -313,7 +377,7 @@ export async function openWorkerConsole(
         overlay: true,
         overlayOptions: WORKER_CONSOLE_OVERLAY_OPTIONS,
         onHandle: (h: OverlayHideHandle) => {
-          unregisterOverlay = coordinator?.registerOverlay(h);
+          unregisterOverlay = coordinator.registerOverlay(h);
         },
       },
     );
@@ -701,6 +765,7 @@ export function formatResumePickerOption(
 
 export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle): void {
   const { store, locks, notify } = handle;
+  const coordinator = handle.uiCoordinator ?? new OverlayUiCoordinator();
 
   async function pickBot(
     candidates: readonly BotConfig[],
@@ -720,10 +785,10 @@ export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle)
       const bp = store.botPaths(bot.id);
       const lock = locks.inspect(bp.lock);
       const inbox = store.countInbox(bot.id);
-      const state = lock.locked ? (activeBotId === bot.id ? "here" : "active") : "offline";
+      const state = lock.locked ? (activeBotId === bot.id ? "here" : "online") : "offline";
       return formatResumePickerOption(bot, state, inbox);
     });
-    const picked = await ctx.ui.select(title, options);
+    const picked = await coordinator.runDialog(() => ctx.ui.select(title, options));
     if (!picked) return undefined;
     const index = options.indexOf(picked);
     return index >= 0 ? candidates[index] : undefined;
@@ -760,27 +825,16 @@ export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle)
         const text =
           summaries.length === 0
             ? "No bots configured."
-            : summaries.map((s) => `${s.config.id} (${s.config.name}) [${s.active ? "active" : "offline"}] — ${s.config.role}`).join("\n");
+            : summaries.map((s) => `${s.config.id} (${s.config.name}) [${s.active ? "online" : "offline"}] — ${s.config.role}`).join("\n");
         notify("info", text, ctx);
         return;
       }
 
       let pendingPostClose: (() => Promise<void>) | undefined;
-      let localOverlayHandle: OverlayHideHandle | undefined;
       let unregisterOverlay: (() => void) | undefined;
-      const coordinator = handle.uiCoordinator;
 
-      const withOverlayHidden = async <T,>(fn: () => Promise<T>): Promise<T> => {
-        if (coordinator) {
-          return await coordinator.runDialog(fn);
-        }
-        localOverlayHandle?.setHidden(true);
-        try {
-          return await fn();
-        } finally {
-          localOverlayHandle?.setHidden(false);
-        }
-      };
+      const withOverlayHidden = async <T,>(fn: () => Promise<T>): Promise<T> =>
+        await coordinator.runDialog(fn);
 
       try {
         await ctx.ui.custom<void>(
@@ -808,8 +862,7 @@ export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle)
             overlay: true,
             overlayOptions: { width: "86%", minWidth: 56, maxHeight: `${PANEL_HEIGHT_PERCENT}%`, anchor: "center" },
             onHandle: (h: OverlayHideHandle) => {
-              localOverlayHandle = h;
-              unregisterOverlay = coordinator?.registerOverlay(h);
+              unregisterOverlay = coordinator.registerOverlay(h);
             },
           },
         );
