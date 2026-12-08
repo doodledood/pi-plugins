@@ -732,12 +732,14 @@ export class WorkerSupervisor {
     child.on("error", (err) => {
       if (worker.settled) return;
       worker.settled = true;
-      const hadDialog = Boolean(record.pendingDialog);
       worker.streaming = undefined;
       worker.activeTools.clear();
       worker.queuedSteering = [];
       worker.queuedFollowUp = [];
       this.rejectAllPending(worker, err);
+      // Only the currently live child owns record/stream transitions; stale exits cannot evict a respawned worker.
+      if (this.live.get(record.workerId) !== worker) return;
+      const hadDialog = Boolean(record.pendingDialog);
       this.live.delete(record.workerId);
       record.status = "error";
       record.lastError = err.message;
@@ -761,7 +763,6 @@ export class WorkerSupervisor {
     child.on("close", (code, signal) => {
       if (worker.settled) return;
       worker.settled = true;
-      const hadDialog = Boolean(record.pendingDialog);
       worker.streaming = undefined;
       worker.activeTools.clear();
       worker.queuedSteering = [];
@@ -771,6 +772,8 @@ export class WorkerSupervisor {
         worker,
         new Error(`Worker exited (code=${String(code)}, signal=${String(signal)})${stderrSummary ? `: ${stderrSummary}` : ""}`),
       );
+      if (this.live.get(record.workerId) !== worker) return;
+      const hadDialog = Boolean(record.pendingDialog);
       this.live.delete(record.workerId);
       const wasWorking = record.status === "working" || record.status === "waiting_input";
       record.pendingDialog = undefined;
@@ -1033,10 +1036,14 @@ export class WorkerSupervisor {
       rec.pendingDialog = undefined;
       worker.streaming = undefined;
       worker.activeTools.clear();
-      worker.queuedSteering = [];
-      worker.queuedFollowUp = [];
       const wasAborted = event.aborted === true || worker.aborting;
       worker.aborting = false;
+      // Per Pi RPC contract (docs/rpc-commands.md), queued prompts survive abort and terminal errors
+      // until cleared via `clear_queue` or drained on a later turn; clear only on normal completion.
+      if (!wasAborted && !worker.pendingTurnError) {
+        worker.queuedSteering = [];
+        worker.queuedFollowUp = [];
+      }
       const att = this.userAttachments.get(rec.workerId);
       if (att) att.heldDialogRequestId = undefined;
 
@@ -1163,7 +1170,7 @@ export class WorkerSupervisor {
       }
       rec.lastError = error instanceof Error ? error.message : String(error);
       this.touch(rec);
-      if (terminateOnFailure) {
+      if (terminateOnFailure && !worker.settled) {
         await this.terminateWorker(worker);
       }
       throw error;
@@ -1359,12 +1366,25 @@ export class WorkerSupervisor {
   }
 
   private terminateWorker(worker: LiveWorker): Promise<void> {
+    if (worker.settled) return Promise.resolve();
     worker.stopping = true;
+    const finalize = () => {
+      if (worker.settled) return;
+      worker.settled = true;
+      worker.streaming = undefined;
+      worker.activeTools.clear();
+      worker.queuedSteering = [];
+      worker.queuedFollowUp = [];
+      this.rejectAllPending(worker, new Error(`Worker "${worker.record.workerId}" stopped.`));
+      if (this.live.get(worker.record.workerId) === worker) {
+        this.live.delete(worker.record.workerId);
+        worker.record.status = "stopped";
+        worker.record.pendingDialog = undefined;
+        this.touch(worker.record);
+      }
+    };
     if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
-      this.live.delete(worker.record.workerId);
-      worker.record.status = "stopped";
-      worker.record.pendingDialog = undefined;
-      this.touch(worker.record);
+      finalize();
       return Promise.resolve();
     }
     return new Promise<void>((resolvePromise) => {
@@ -1374,10 +1394,7 @@ export class WorkerSupervisor {
         resolved = true;
         clearTimeout(killTimer);
         worker.child.off("close", done);
-        this.live.delete(worker.record.workerId);
-        worker.record.status = "stopped";
-        worker.record.pendingDialog = undefined;
-        this.touch(worker.record);
+        finalize();
         resolvePromise();
       };
       worker.child.once("close", done);
