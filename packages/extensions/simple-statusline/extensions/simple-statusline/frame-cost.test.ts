@@ -22,9 +22,9 @@ function longBranch(count: number): SessionEntryLike[] {
   return Array.from({ length: count }, (_, i) => assistant(`e${i}`, 100, 9_000 + (i % 7), i % 50 === 0 ? 2_000 : 0));
 }
 
-/** pi's view of a session, counting every call that walks its entries. */
+/** pi's view of a session, counting every call that walks its entries or reads settings. */
 function session(branch: SessionEntryLike[]) {
-  const walks = { branch: 0, entries: 0, projection: 0, usage: 0 };
+  const walks = { branch: 0, entries: 0, projection: 0, usage: 0, settings: 0 };
   const model = { id: "test-model", provider: "test", contextWindow: 200_000 };
   const ctx = {
     cwd: "/tmp/project",
@@ -56,19 +56,32 @@ function session(branch: SessionEntryLike[]) {
   };
   let footerFactory: any;
   const handlers = new Map<string, Handler>();
-  simpleStatusline({ on: (event: string, handler: Handler) => handlers.set(event, handler), getThinkingLevel: () => "off", registerCommand() {} });
+  simpleStatusline({
+    on: (event: string, handler: Handler) => handlers.set(event, handler),
+    getThinkingLevel: () => "off",
+    getSettings: () => {
+      walks.settings += 1;
+      return {};
+    },
+    registerCommand() {},
+  });
   handlers.get("session_start")!({ reason: "startup" }, ctx);
   const footer = footerFactory({ requestRender() {} }, plainTheme, footerData) as { render(width: number): string[] };
-  const resetWalks = () => Object.assign(walks, { branch: 0, entries: 0, projection: 0, usage: 0 });
+  const resetWalks = () => Object.assign(walks, { branch: 0, entries: 0, projection: 0, usage: 0, settings: 0 });
   return { ctx, footer, walks, resetWalks, emit: (event: string, payload: object = {}) => handlers.get(event)?.(payload, ctx) };
 }
 
-test("the footer walks no session entries on a frame where nothing changed", () => {
+test("the footer walks no session entries and reads no settings on a frame where nothing changed", () => {
   const { footer, walks, resetWalks } = session(longBranch(6_000));
   footer.render(200);
+  assert.equal(walks.settings, 1, "settings are read once when signals are computed");
   resetWalks();
   for (let frame = 0; frame < 30; frame++) footer.render(200);
-  assert.deepEqual(walks, { branch: 0, entries: 0, projection: 0, usage: 0 }, "an unchanged session was walked again while drawing");
+  assert.deepEqual(
+    walks,
+    { branch: 0, entries: 0, projection: 0, usage: 0, settings: 0 },
+    "an unchanged session was walked or settings re-read while drawing",
+  );
 });
 
 test("the footer stays current through every change a session goes through", () => {

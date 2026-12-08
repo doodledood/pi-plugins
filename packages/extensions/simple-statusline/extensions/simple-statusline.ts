@@ -17,6 +17,7 @@ import {
   pct,
   type SessionCacheStats,
 } from "./simple-statusline/cache.ts";
+import { resolveEffectiveContextWindow, type SettingsLike } from "./simple-statusline/effective-window.ts";
 import { SessionTreeScanner, type TreeCost } from "./simple-statusline/session-cost.ts";
 import { branchCost, renderCostReport } from "./simple-statusline/cost-report.ts";
 
@@ -47,16 +48,28 @@ type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 type RuntimeState = {
   thinkingLevel: ThinkingLevel;
   requestRender?: () => void;
+  readSettings: () => SettingsLike | undefined;
   scanner: SessionTreeScanner;
   cost?: TreeCost;
   costComputedAt: number;
   signals?: HeldSignals;
 };
-/** What the footer reads off the session: context usage and the session cache rate. */
-type SessionSignals = { usage: ContextUsage | undefined; cacheStats: SessionCacheStats };
+/** What the footer reads off the session: context usage, session cache rate, and Pi settings. */
+type SessionSignals = {
+  usage: ContextUsage | undefined;
+  cacheStats: SessionCacheStats;
+  settings: SettingsLike | undefined;
+};
 type ContextUsage = ReturnType<ExtensionContext["getContextUsage"]>;
 /** Signals as computed for one session state: the session, its leaf entry, and the model. */
-type HeldSignals = { session: ExtensionContext["sessionManager"]; leaf: string | null; model: ExtensionContext["model"]; value: SessionSignals };
+type HeldSignals = {
+  session: ExtensionContext["sessionManager"];
+  leaf: string | null;
+  model: ExtensionContext["model"];
+  modelKey: string;
+  modelWindow: number | undefined;
+  value: SessionSignals;
+};
 type ModelSignal = { plain: string; colored: string };
 type StatusEntry = { key: string; value: string };
 /**
@@ -68,6 +81,13 @@ type ContextSignal = { plain: string; meter: string; percent: number | undefined
 export default function simpleStatusline(pi: any) {
   const runtime: RuntimeState = {
     thinkingLevel: "off",
+    readSettings: () => {
+      try {
+        return typeof pi.getSettings === "function" ? pi.getSettings() : undefined;
+      } catch {
+        return undefined;
+      }
+    },
     scanner: new SessionTreeScanner(),
     costComputedAt: 0,
   };
@@ -111,15 +131,18 @@ export default function simpleStatusline(pi: any) {
 
   pi.on("session_start", (_event: any, ctx: any) => {
     runtime.thinkingLevel = pi.getThinkingLevel?.() ?? "off";
+    runtime.signals = undefined;
     installFooter(ctx);
     refreshCost(ctx, true);
   });
   pi.on("session_tree", (_event: any, ctx: any) => {
+    runtime.signals = undefined;
     installFooter(ctx);
     refreshCost(ctx, true);
     refresh();
   });
   pi.on("session_compact", (_event: any, ctx: any) => {
+    runtime.signals = undefined;
     refreshCost(ctx, true);
     refresh();
   });
@@ -127,8 +150,12 @@ export default function simpleStatusline(pi: any) {
     ctx.ui.setFooter(undefined);
     ctx.ui.setStatus(STATUSLINE_KEY, undefined);
     runtime.requestRender = undefined;
+    runtime.signals = undefined;
   });
-  pi.on("model_select", () => refresh());
+  pi.on("model_select", () => {
+    runtime.signals = undefined;
+    refresh();
+  });
   pi.on("thinking_level_select", (event: any) => {
     runtime.thinkingLevel = event.level;
     refresh();
@@ -168,13 +195,13 @@ function renderMainLine(
   runtime: RuntimeState,
   inline: StatusEntry[],
 ): string {
-  const { usage, cacheStats } = sessionSignals(ctx, runtime);
+  const { usage, cacheStats, settings } = sessionSignals(ctx, runtime);
 
   const project = basename(ctx.cwd) || ctx.cwd;
   const branch = footerData.getGitBranch?.() || "";
   const model = shortenModel(ctx.model?.id ?? "no-model");
   const level = runtime.thinkingLevel;
-  const contextSignal = formatContextUsage(usage, ctx.model?.contextWindow);
+  const contextSignal = formatContextUsage(usage, ctx.model, settings);
   const costStr = formatTreeCost(runtime.cost);
   const modelSignal = formatModelSignal(model, level, inline.map((status) => formatStatusSignal(status, theme)), theme);
   const cacheSignal = cacheStats.visible ? formatCacheSignal(cacheStats, theme) : undefined;
@@ -225,19 +252,39 @@ function renderMainLine(
   return fitLine(`${left}${" ".repeat(gap)}${right}`, width);
 }
 
+function modelIdentityKey(model: ExtensionContext["model"]): string {
+  return model ? `${model.provider}/${model.id}` : "";
+}
+
 /**
  * Context usage and the session cache rate both walk the whole session, and pi draws the footer on
  * every frame. They can change only when the session's leaf entry moves — any appended entry moves
- * it, and so does tree navigation — or the model changes, so they are computed once per such change.
+ * it, and so does tree navigation — or the model changes, so they (and Pi's merged settings snapshot
+ * for effective operating-window resolution) are computed once per such change.
  */
 function sessionSignals(ctx: ExtensionContext, runtime: RuntimeState): SessionSignals {
   const session = ctx.sessionManager;
   const leaf = session.getLeafId();
   const model = ctx.model;
+  const modelKey = modelIdentityKey(model);
+  const modelWindow = model?.contextWindow;
   const held = runtime.signals;
-  if (held && held.session === session && held.leaf === leaf && held.model === model) return held.value;
-  const value = { usage: ctx.getContextUsage?.(), cacheStats: computeSessionCacheStats(session.getBranch()) };
-  runtime.signals = { session, leaf, model, value };
+  if (
+    held &&
+    held.session === session &&
+    held.leaf === leaf &&
+    held.model === model &&
+    held.modelKey === modelKey &&
+    held.modelWindow === modelWindow
+  ) {
+    return held.value;
+  }
+  const value: SessionSignals = {
+    usage: ctx.getContextUsage?.(),
+    cacheStats: computeSessionCacheStats(session.getBranch()),
+    settings: runtime.readSettings(),
+  };
+  runtime.signals = { session, leaf, model, modelKey, modelWindow, value };
   return value;
 }
 
@@ -375,12 +422,19 @@ function formatContextSegment(signal: ContextSignal, theme: any): string {
   return color(theme, tone === "dim" ? "muted" : tone, filled) + color(theme, "borderMuted", empty) + color(theme, tone, numbers);
 }
 
-function formatContextUsage(usage: any, fallbackContextWindow?: number): ContextSignal {
-  const contextWindow = usage?.contextWindow ?? fallbackContextWindow ?? 0;
-  if (!usage && contextWindow <= 0) return { plain: "", meter: "", percent: undefined };
+function formatContextUsage(
+  usage: any,
+  model?: ExtensionContext["model"],
+  settings?: SettingsLike,
+): ContextSignal {
+  const physicalWindow = usage?.contextWindow ?? model?.contextWindow ?? 0;
+  if (!usage && physicalWindow <= 0) return { plain: "", meter: "", percent: undefined };
+
+  const contextWindow = resolveEffectiveContextWindow(physicalWindow, model, settings);
+  const capped = contextWindow > 0 && contextWindow !== physicalWindow;
 
   const tokens = typeof usage?.tokens === "number" ? usage.tokens : undefined;
-  const explicitPercent = typeof usage?.percent === "number" ? usage.percent : undefined;
+  const explicitPercent = !capped && typeof usage?.percent === "number" ? usage.percent : undefined;
   const computedPercent = explicitPercent ?? (tokens != null && contextWindow > 0 ? (tokens / contextWindow) * 100 : undefined);
   const tokenPair = `${tokens == null ? "?" : formatTokens(tokens)}/${contextWindow > 0 ? formatTokens(contextWindow) : "?"}`;
 

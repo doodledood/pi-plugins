@@ -35,16 +35,16 @@ interface Hit {
   body: Record<string, any>;
 }
 
-function responsesSse(serviceTier: string | undefined): string {
+function responsesSse(serviceTier: string | undefined, inputTokens = INPUT_TOKENS, modelId = MODEL): string {
   const message = { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "ok", annotations: [] }] };
   const response = {
     id: "resp_1",
     object: "response",
     status: "completed",
-    model: MODEL,
+    model: modelId,
     output: [message],
     ...(serviceTier ? { service_tier: serviceTier } : {}),
-    usage: { input_tokens: INPUT_TOKENS, output_tokens: 0, total_tokens: INPUT_TOKENS, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } },
+    usage: { input_tokens: inputTokens, output_tokens: 0, total_tokens: inputTokens, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } },
   };
   return [
     { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
@@ -56,7 +56,7 @@ function responsesSse(serviceTier: string | undefined): string {
 }
 
 /** Bills each request at the tier the request asked for, as OpenAI does. */
-async function openaiServer(hits: Hit[]): Promise<{ url: string; server: Server }> {
+async function openaiServer(hits: Hit[], options?: { inputTokens?: number; modelId?: string }): Promise<{ url: string; server: Server }> {
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
@@ -64,7 +64,7 @@ async function openaiServer(hits: Hit[]): Promise<{ url: string; server: Server 
       const body = raw ? JSON.parse(raw) : {};
       hits.push({ body });
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(responsesSse(body.service_tier));
+      res.end(responsesSse(body.service_tier, options?.inputTokens ?? INPUT_TOKENS, options?.modelId ?? MODEL));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -78,7 +78,10 @@ interface PiHome {
   sessionDir: string;
 }
 
-async function withPiHome<T>(files: { modelsJson: unknown; agentFiles?: Record<string, unknown> }, run: (home: PiHome) => Promise<T>): Promise<T> {
+async function withPiHome<T>(
+  files: { modelsJson: unknown; agentFiles?: Record<string, unknown>; projectSettings?: unknown },
+  run: (home: PiHome) => Promise<T>,
+): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "simple-statusline-real-pi-"));
   const home = join(dir, "home");
   // The agent directory sits where Pi puts it by default, so an extension that resolves
@@ -89,6 +92,10 @@ async function withPiHome<T>(files: { modelsJson: unknown; agentFiles?: Record<s
   for (const path of [agentDir, cwd, sessionDir]) mkdirSync(path, { recursive: true });
   writeFileSync(join(agentDir, "models.json"), JSON.stringify(files.modelsJson));
   for (const [name, value] of Object.entries(files.agentFiles ?? {})) writeFileSync(join(agentDir, name), JSON.stringify(value));
+  if (files.projectSettings !== undefined) {
+    mkdirSync(join(cwd, ".pi"), { recursive: true });
+    writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify(files.projectSettings));
+  }
   const saved = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_AGENT_HOME: process.env.PI_AGENT_HOME, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
   process.env.HOME = home;
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -271,6 +278,234 @@ test("Pi's usage entries are billed: footer, /cost and active branch equal Pi's 
       assert.ok(Math.abs(analyzeSessionTree(file).totalCost - onDisk) < 1e-9, "and so does the statusline");
       await session.dispose?.();
     });
+  } finally {
+    provider.server.close();
+  }
+});
+
+// ── real-Pi effective operating window (virtual model + settings layering) ──
+
+const CUSTOM_PROVIDER = "test-large";
+const PHYSICAL_1M_ID = "large-1m";
+const VIRTUAL_300K_ID = "large-300k";
+const PHYSICAL_1M_WINDOW = 1_048_576;
+
+function custom1mModelsJson(baseUrl: string) {
+  return {
+    providers: {
+      [CUSTOM_PROVIDER]: {
+        baseUrl,
+        apiKey: "sk-test",
+        api: "openai-responses",
+        models: [
+          {
+            id: PHYSICAL_1M_ID,
+            name: "Large 1M",
+            reasoning: false,
+            input: ["text"],
+            cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: PHYSICAL_1M_WINDOW,
+            maxTokens: 16_384,
+          },
+        ],
+      },
+    },
+  };
+}
+
+function renderFooterWithTones(ui: { footer: any }): { line: string; tones: Array<{ tone: string; text: string }> } {
+  assert.ok(ui.footer, "simple-statusline installed its footer");
+  const tones: Array<{ tone: string; text: string }> = [];
+  const recordingTheme = {
+    fg(tone: string, text: string) {
+      tones.push({ tone, text });
+      return text;
+    },
+    bg: (_tone: string, text: string) => text,
+    bold: (text: string) => text,
+  };
+  const line = ui.footer({ requestRender() {} }, recordingTheme, footerData).render(400)[0] as string;
+  return { line, tones };
+}
+
+async function startVirtualWindowSession(home: PiHome, options?: { projectTrusted?: boolean }) {
+  const settingsManager = SettingsManager.create(home.cwd, home.agentDir, { projectTrusted: options?.projectTrusted ?? true });
+  const loader = new DefaultResourceLoader({
+    cwd: home.cwd,
+    agentDir: home.agentDir,
+    settingsManager,
+    additionalExtensionPaths: [STATUSLINE_PATH],
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+  });
+  await loader.reload();
+  assert.deepEqual(loader.getExtensions().errors, []);
+  const modelRuntime = await ModelRuntime.create();
+  const physical = modelRuntime.getAllModels().find((m) => m.provider === CUSTOM_PROVIDER && m.id === PHYSICAL_1M_ID);
+  assert.ok(physical, "custom 1M physical model loaded from models.json");
+
+  modelRuntime.registerVirtualModel({
+    provider: CUSTOM_PROVIDER,
+    id: VIRTUAL_300K_ID,
+    name: "Large 300K",
+    contextWindow: PHYSICAL_1M_WINDOW,
+    route() {
+      return { model: physical as never, thinkingLevel: "off" };
+    },
+  });
+  const virtual = modelRuntime.getAllModels().find((m) => m.provider === CUSTOM_PROVIDER && m.id === VIRTUAL_300K_ID);
+  assert.ok(virtual, "virtual model registered in Pi's ModelRuntime");
+
+  const { session } = await createAgentSession({
+    cwd: home.cwd,
+    agentDir: home.agentDir,
+    sessionManager: SessionManager.create(home.cwd, home.sessionDir),
+    settingsManager,
+    modelRuntime,
+    resourceLoader: loader,
+    model: virtual as never,
+    tools: [],
+  });
+  const { ui, context } = recordingUi();
+  await session.bindExtensions({ uiContext: context as never });
+  return { session, ui, physical, virtual };
+}
+
+test("virtual model capped via compaction.modelOverrides shows 300k effective window in real Pi and flips on model switch", { timeout: 20_000 }, async () => {
+  const hits: Hit[] = [];
+  const provider = await openaiServer(hits, { inputTokens: 150_000, modelId: PHYSICAL_1M_ID });
+  try {
+    await withPiHome(
+      {
+        modelsJson: custom1mModelsJson(provider.url),
+        agentFiles: {
+          "settings.json": {
+            compaction: {
+              reserveTokens: 32_768,
+              modelOverrides: {
+                [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 781_344 },
+              },
+            },
+          },
+        },
+      },
+      async (home) => {
+        const { session, ui, physical, virtual } = await startVirtualWindowSession(home);
+        await session.prompt("hello");
+
+        // Pi's own getContextUsage() reports the routed physical 1.048M window.
+        const usage = session.getContextUsage();
+        assert.equal(usage?.contextWindow, PHYSICAL_1M_WINDOW);
+        assert.equal(usage?.tokens, 150_000);
+
+        // simple-statusline shows 150k/300k (50%, warning + compact at boundary).
+        const capped = renderFooterWithTones(ui);
+        assert.match(capped.line, /━{5}─{5} 150k\/300k · compact at boundary/);
+        assert.ok(
+          capped.tones.some((call) => call.tone === "warning" && /150k\/300k · compact at boundary/.test(call.text)),
+          "warning tone at 50% of effective window",
+        );
+
+        // Switching to the unrestricted 1M physical model flips immediately to 150k/1.0m (dim).
+        await session.setModel(physical as never);
+        const unrestricted = renderFooterWithTones(ui);
+        assert.match(unrestricted.line, /150k\/1\.0m/);
+        assert.doesNotMatch(unrestricted.line, /compact at boundary/);
+        assert.ok(
+          unrestricted.tones.some((call) => call.tone === "dim" && /150k\/1\.0m/.test(call.text)),
+          "dim tone after switching back to unrestricted 1M model",
+        );
+
+        // Switching back to the virtual model flips back to 150k/300k immediately.
+        await session.setModel(virtual as never);
+        assert.match(renderFooterWithTones(ui).line, /━{5}─{5} 150k\/300k · compact at boundary/);
+        await session.dispose?.();
+      },
+    );
+  } finally {
+    provider.server.close();
+  }
+});
+
+test("settings layering in real Pi: missing settings file degrades safely, trusted project overrides global, untrusted project is ignored", { timeout: 20_000 }, async () => {
+  const hits: Hit[] = [];
+  const provider = await openaiServer(hits, { inputTokens: 150_000, modelId: PHYSICAL_1M_ID });
+  try {
+    // 1. Missing settings.json -> physical 1.0m unchanged.
+    await withPiHome({ modelsJson: custom1mModelsJson(provider.url) }, async (home) => {
+      const { session, ui } = await startVirtualWindowSession(home);
+      await session.prompt("hello");
+      const rendered = renderFooterWithTones(ui);
+      assert.match(rendered.line, /150k\/1\.0m/);
+      assert.doesNotMatch(rendered.line, /compact at boundary/);
+      await session.dispose?.();
+    });
+
+    // 2. Trusted project .pi/settings.json overrides global modelOverrides (global 300k -> project 500k).
+    // 1,048,576 - (581,344 - 32,768) = 500,000; 150k / 500k = 30% (dim, no compact hint).
+    await withPiHome(
+      {
+        modelsJson: custom1mModelsJson(provider.url),
+        agentFiles: {
+          "settings.json": {
+            compaction: {
+              reserveTokens: 32_768,
+              modelOverrides: {
+                [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 781_344 },
+              },
+            },
+          },
+        },
+        projectSettings: {
+          compaction: {
+            modelOverrides: {
+              [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 581_344 },
+            },
+          },
+        },
+      },
+      async (home) => {
+        const { session, ui } = await startVirtualWindowSession(home, { projectTrusted: true });
+        await session.prompt("hello");
+        const rendered = renderFooterWithTones(ui);
+        assert.match(rendered.line, /━{3}─{7} 150k\/500k/);
+        assert.doesNotMatch(rendered.line, /compact at boundary/);
+        await session.dispose?.();
+      },
+    );
+
+    // 3. Untrusted project .pi/settings.json is ignored by Pi -> global 300k cap stands.
+    await withPiHome(
+      {
+        modelsJson: custom1mModelsJson(provider.url),
+        agentFiles: {
+          "settings.json": {
+            compaction: {
+              reserveTokens: 32_768,
+              modelOverrides: {
+                [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 781_344 },
+              },
+            },
+          },
+        },
+        projectSettings: {
+          compaction: {
+            modelOverrides: {
+              [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 581_344 },
+            },
+          },
+        },
+      },
+      async (home) => {
+        const { session, ui } = await startVirtualWindowSession(home, { projectTrusted: false });
+        await session.prompt("hello");
+        const rendered = renderFooterWithTones(ui);
+        assert.match(rendered.line, /━{5}─{5} 150k\/300k · compact at boundary/);
+        await session.dispose?.();
+      },
+    );
   } finally {
     provider.server.close();
   }

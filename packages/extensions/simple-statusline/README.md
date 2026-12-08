@@ -23,11 +23,22 @@ the theme's `borderMuted`. If Pi reports only token usage, the statusline comput
 share from the model window; with no window and no percentage, it shows the
 token count without a meter.
 
+When auto-compaction is enabled and `compaction.modelOverrides["<provider>/<id>"].reserveTokens`
+sets a reserve larger than the base `compaction.reserveTokens` (or Pi's built-in
+`16384` default when unset), the footer displays the model's **effective operating
+window** (`contextWindow - (overrideReserve - baseReserve)`) and recomputes the
+meter and pressure thresholds against it. This keeps compaction pressure visible
+for models—including virtual models—that run on a large physical context window
+with a smaller operating envelope enforced by `compaction.modelOverrides`.
+Models without a larger override, sessions with `compaction.enabled: false`, and
+malformed or degenerate overrides (`overrideReserve >= contextWindow`) fall back
+cleanly to the physical `contextWindow`.
+
 At **50%** of the window, the context segment turns warning-colored and appends
-`compact at boundary`. This is a display-only planning hint: it does not compact
-automatically, does not write session entries, and never enters model context.
-The hint refreshes with normal footer state after compaction or branch/tree
-navigation.
+`compact at boundary` (and turns error-colored at **90%**). This is a
+display-only planning hint: it does not compact automatically, does not write
+session entries, and never enters model context. The hint refreshes with normal
+footer state after compaction, model switches, or branch/tree navigation.
 
 ## Cache metric
 
@@ -165,8 +176,12 @@ From the Git repo with a package filter, add this to `~/.pi/agent/settings.json`
 
 `simple-statusline` does not require its own config file.
 
-It reads no other extension's config or state, and requires none of them to be
-installed. Everything extension-specific reaches it through generic contracts:
+It reads Pi's own merged settings via `pi.getSettings()` (respecting global
+`settings.json`, trusted project `.pi/settings.json`, and runtime overrides) to
+resolve `compaction.modelOverrides` effective windows without doing disk I/O
+while painting. It reads no other extension's config or state, and requires none
+of them to be installed. Everything extension-specific reaches it through
+generic contracts:
 
 - **Short extension statuses** ride beside the model; longer ones go in the second
   row. That is a width rule, not a list of known extensions — an extension you
