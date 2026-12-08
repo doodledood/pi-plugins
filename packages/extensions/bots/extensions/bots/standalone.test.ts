@@ -30,10 +30,20 @@ test("INV-G2/INV-G3/INV-G4: shipped runtime has zero sibling imports, runtime de
     assert.doesNotMatch(content, /\\x1b\[\?(?:1000|1002|1003|1006)/, `${file} must not write raw terminal mouse-mode escape sequences`);
 
     // INV-G4 & docs/adr/20261208-use-in-tab-rpc-worker-console-overlay.md: never call switchSession on worker files.
-    if (file === "worker-console.ts" || file === "workers.ts") {
-      assert.doesNotMatch(content, /\bswitchSession\s*\(/, `${file} must never call switchSession`);
+    // Structurally allowlist switchSession calls to the two known bot-session switches in commands.ts (`bp.session` and `detachedFile`).
+    const switchMatches = [...content.matchAll(/\bswitchSession\s*\(([^\n;]+)/g)];
+    if (file !== "commands.ts") {
+      assert.equal(switchMatches.length, 0, `${file} must never call switchSession`);
+    } else {
+      for (const m of switchMatches) {
+        const callExpr = m[1] ?? "";
+        assert.match(
+          callExpr,
+          /^(?:bp\.session|detachedFile)\b/,
+          `commands.ts switchSession call must only target bp.session or detachedFile (got: ${callExpr.trim()})`,
+        );
+      }
     }
-    assert.doesNotMatch(content, /switchSession\s*\([^)]*(?:worker|action\.sessionFile)/i, `${file} must never switchSession to a worker file`);
   }
 });
 
