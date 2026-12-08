@@ -31,6 +31,8 @@ export interface EffectiveTrigger {
 interface BotTriggerBase {
   id: string;
   name?: string;
+  /** Optional trimmed single-line description of how a bot arms, configures, or uses this trigger. */
+  usage?: string;
   enabled: boolean;
   timeoutMs?: number;
   pauseAfterErrors?: number;
@@ -157,7 +159,8 @@ export type InboxEnvelope = {
   message: string;
 } & SendMessageSender;
 
-export type WorkerStatus = "working" | "waiting_input" | "idle" | "stopped" | "error";
+export type WorkerStatus = "working" | "waiting_input" | "idle" | "interrupted" | "stopped" | "error";
+export type WorkerInterruptedFrom = "working" | "waiting_input";
 
 export interface PendingWorkerDialog {
   requestId: string;
@@ -185,6 +188,10 @@ export interface WorkerRecord {
   lastAssistantText?: string;
   lastError?: string;
   pendingDialog?: PendingWorkerDialog;
+  /** Active status prior to reload/shutdown/crash interruption (present only while status === "interrupted"). */
+  interruptedFrom?: WorkerInterruptedFrom;
+  /** True once the post-restart notice for this interruption has been delivered (absent until delivered; cleared on leave). */
+  interruptedNotified?: boolean;
 }
 
 export class ValidationError extends Error {

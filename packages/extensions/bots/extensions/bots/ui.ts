@@ -172,7 +172,7 @@ function wrapPathLines(filePath: string, width: number): string[] {
 }
 
 function isWorkerUnlinkableStatus(status: WorkerRecord["status"]): boolean {
-  return status === "idle" || status === "stopped" || status === "error";
+  return status === "idle" || status === "interrupted" || status === "stopped" || status === "error";
 }
 
 /** Wraps ` · `-separated key hints onto multiple lines without ever slicing a hint mid-word. */
@@ -214,10 +214,16 @@ export function formatWorkerStatusHuman(status: WorkerRecord["status"]): string 
       return "working";
     case "idle":
       return "idle";
+    case "interrupted":
+      return "interrupted";
     case "stopped":
       return "stopped";
     case "error":
       return "error";
+    default: {
+      const exhaustive: never = status;
+      throw new Error(`Unhandled worker status: ${String(exhaustive)}`);
+    }
   }
 }
 
@@ -714,7 +720,7 @@ export class BotsPanel implements Component {
             this.requestRender();
             return;
           }
-          if (w.status !== "working" && w.status !== "waiting_input" && w.status !== "idle") {
+          if (w.status !== "working" && w.status !== "waiting_input" && w.status !== "idle" && w.status !== "interrupted") {
             this.inlineFeedback = { level: "info", text: `Worker "${w.workerId}" is already stopped.` };
             this.requestRender();
             return;
@@ -967,6 +973,7 @@ export class BotsPanel implements Component {
     const title = this.paint.bold(this.paint.fg("text", "Bots"));
     const fleetSessionParts = [
       ...(fleetWorkers.active > 0 ? [`${fleetWorkers.active} active`] : []),
+      ...(fleetWorkers.interrupted > 0 ? [`${fleetWorkers.interrupted} interrupted`] : []),
       ...(fleetWorkers.idle > 0 ? [`${fleetWorkers.idle} idle`] : []),
     ];
     const metaParts: string[] =
@@ -1022,6 +1029,10 @@ export class BotsPanel implements Component {
       }
       if (wc.waitingInput > 0) {
         const s = `${wc.waitingInput} needs input`;
+        stateParts.push({ raw: s, styled: this.paint.fg("warning", s) });
+      }
+      if (wc.interrupted > 0) {
+        const s = `${wc.interrupted} interrupted`;
         stateParts.push({ raw: s, styled: this.paint.fg("warning", s) });
       }
       if (wc.idle > 0) {
@@ -1138,9 +1149,11 @@ export class BotsPanel implements Component {
     const workersTabText =
       wc.active > 0
         ? `Workers (${wc.active} active / ${wc.total})`
-        : wc.idle > 0
-          ? `Workers (${wc.idle} idle / ${wc.total})`
-          : `Workers (${wc.total})`;
+        : wc.interrupted > 0
+          ? `Workers (${wc.interrupted} interrupted / ${wc.total})`
+          : wc.idle > 0
+            ? `Workers (${wc.idle} idle / ${wc.total})`
+            : `Workers (${wc.total})`;
 
     const resumeHint = bot.isCurrent ? [] : ["o resume"];
     const compactDetail = maxBodyRows <= 16;
@@ -1223,6 +1236,9 @@ export class BotsPanel implements Component {
         }
         const rowLines = [`${cursor} ${padRight(leftStyled, leftBudget)} ${this.paint.fg(badgeColor, badgeText)}`];
         if (overflowMetaLine) rowLines.push(overflowMetaLine);
+        if (t.usage) {
+          rowLines.push(`  ${this.paint.fg("muted", cut(t.usage, width - 2))}`);
+        }
         if (st?.lastError) {
           rowLines.push(`  ${this.paint.fg("error", cut(`err: ${st.lastError}`, width - 2))}`);
         }
@@ -1254,14 +1270,40 @@ export class BotsPanel implements Component {
         wc.working > 0 ? `${wc.working} working` : "",
         wc.waitingInput > 0 ? `${wc.waitingInput} needs input` : "",
       ].filter(Boolean);
-      const summaryParts = [
-        wc.active > 0 ? `Active: ${activeDetail.join(", ")}` : "No active sessions",
-        ...(wc.idle > 0 ? [`${wc.idle} idle`] : []),
-        ...(wc.error > 0 ? [`${wc.error} error`] : []),
-        ...(wc.stopped > 0 ? [`${wc.stopped} stopped`] : []),
+      const summarySegments: Array<{ raw: string; styled: string }> = [
+        {
+          raw: wc.active > 0 ? `Active: ${activeDetail.join(", ")}` : "No active sessions",
+          styled: this.paint.fg("muted", wc.active > 0 ? `Active: ${activeDetail.join(", ")}` : "No active sessions"),
+        },
+        ...(wc.interrupted > 0
+          ? [{ raw: `${wc.interrupted} interrupted`, styled: this.paint.fg("warning", `${wc.interrupted} interrupted`) }]
+          : []),
+        ...(wc.idle > 0 ? [{ raw: `${wc.idle} idle`, styled: this.paint.fg("muted", `${wc.idle} idle`) }] : []),
+        ...(wc.error > 0 ? [{ raw: `${wc.error} error`, styled: this.paint.fg("muted", `${wc.error} error`) }] : []),
+        ...(wc.stopped > 0 ? [{ raw: `${wc.stopped} stopped`, styled: this.paint.fg("muted", `${wc.stopped} stopped`) }] : []),
       ];
+      const summaryLines: string[] = [];
+      const sumSep = this.paint.fg("muted", " · ");
+      let sumCurRaw = "";
+      let sumCurStyled = "";
+      for (const seg of summarySegments) {
+        if (!sumCurRaw) {
+          sumCurRaw = seg.raw;
+          sumCurStyled = seg.styled;
+          continue;
+        }
+        const cand = `${sumCurRaw} · ${seg.raw}`;
+        if (visibleWidth(cand) <= width) {
+          sumCurRaw = cand;
+          sumCurStyled = `${sumCurStyled}${sumSep}${seg.styled}`;
+        } else {
+          summaryLines.push(sumCurStyled);
+          sumCurRaw = seg.raw;
+          sumCurStyled = seg.styled;
+        }
+      }
+      if (sumCurStyled) summaryLines.push(sumCurStyled);
       // Group summary with the Workers tab header, omitting only the trailing blank line when height is tight.
-      const summaryLines = wrapKeyHints(summaryParts, width).map((l) => this.paint.fg("muted", l));
       const workersHeader = compactDetail
         ? [...baseHeader, ...summaryLines]
         : [...baseHeader, ...summaryLines, ""];
@@ -1272,7 +1314,7 @@ export class BotsPanel implements Component {
         const color: PaintColor =
           w.status === "error"
             ? "error"
-            : w.status === "waiting_input"
+            : w.status === "waiting_input" || w.status === "interrupted"
               ? "warning"
               : w.status === "working"
                 ? "accent"
@@ -1291,6 +1333,10 @@ export class BotsPanel implements Component {
           ? `${formatLabel(cut(w.label, labelBudget))}${this.paint.fg("dim", idSuffix)}`
           : formatLabel(cut(w.workerId, leftBudget));
         const rowLines = [`${cursor} ${padRight(labelStyled, leftBudget)} ${this.paint.fg(color, statusText)}`];
+        if (w.status === "interrupted") {
+          const prevPart = w.interruptedFrom ? ` (was ${w.interruptedFrom})` : "";
+          rowLines.push(`  ${this.paint.fg("warning", cut(`interrupted by reload/shutdown${prevPart}`, width - 2))}`);
+        }
         if (w.pendingDialog) {
           rowLines.push(`  ${this.paint.fg("warning", cut(`waiting: ${w.pendingDialog.title ?? w.pendingDialog.method}`, width - 2))}`);
         }
@@ -1306,8 +1352,12 @@ export class BotsPanel implements Component {
       const canStop = Boolean(
         bot.isCurrent &&
           selectedWorker &&
-          (selectedWorker.status === "working" || selectedWorker.status === "waiting_input" || selectedWorker.status === "idle"),
+          (selectedWorker.status === "working" ||
+            selectedWorker.status === "waiting_input" ||
+            selectedWorker.status === "idle" ||
+            selectedWorker.status === "interrupted"),
       );
+      const stopHint = selectedWorker?.status === "interrupted" ? "x mark stopped" : "x stop";
       const canUnlink = Boolean(
         selectedWorker && isWorkerUnlinkableStatus(selectedWorker.status) && (!bot.active || bot.isCurrent),
       );
@@ -1319,7 +1369,7 @@ export class BotsPanel implements Component {
             "tab switch",
             bot.isCurrent ? "enter open" : "enter view",
             ...(canAbort ? ["a abort"] : []),
-            ...(canStop ? ["x stop"] : []),
+            ...(canStop ? [stopHint] : []),
             ...(canUnlink ? ["u unlink"] : []),
             ...resumeHint,
             "e edit",
@@ -1459,6 +1509,9 @@ export class BotsPanel implements Component {
         }
         const rowLines = [`${cursor} ${padRight(leftStyled, leftBudget)} ${this.paint.fg(badgeColor, badgeText)}`];
         if (overflowMetaLine) rowLines.push(overflowMetaLine);
+        if (t.usage) {
+          rowLines.push(`  ${this.paint.fg("muted", cut(t.usage, width - 2))}`);
+        }
         return { lines: rowLines, selected };
       });
 

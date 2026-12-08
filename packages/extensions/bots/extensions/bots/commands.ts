@@ -46,7 +46,12 @@ import {
   type WorkerConsoleMode,
   type WorkerDialogAnswer,
 } from "./worker-console.ts";
-import { readWorkerRecords, unlinkOfflineWorkerRecord, type WorkerSupervisor } from "./workers.ts";
+import {
+  normalizeOfflineWorkerStatus,
+  readWorkerRecords,
+  unlinkOfflineWorkerRecord,
+  type WorkerSupervisor,
+} from "./workers.ts";
 
 export interface BotCommandsHandle {
   store: BotStore;
@@ -396,9 +401,14 @@ export async function openWorkerConsole(
             if (latest) {
               cachedWorkerRecord = latest;
             } else if (!cachedOwnerActive) {
+              const prevStatus = cachedWorkerRecord.status;
+              const nextStatus = normalizeOfflineWorkerStatus(prevStatus);
               cachedWorkerRecord = {
                 ...cachedWorkerRecord,
-                status: cachedWorkerRecord.status === "error" ? "error" : "stopped",
+                status: nextStatus,
+                ...(nextStatus === "interrupted" && (prevStatus === "working" || prevStatus === "waiting_input")
+                  ? { interruptedFrom: prevStatus }
+                  : {}),
                 pendingDialog: undefined,
               };
             }
@@ -509,12 +519,15 @@ export async function executePanelAction(
           },
         };
       }
+      const wasInterrupted = workerSupervisor.getRecord?.(action.workerId)?.status === "interrupted";
       await workerSupervisor.stopWorker(action.workerId, "owner");
       handle.refreshStatusBadge(ctx);
       return {
         feedback: {
           level: "info" as const,
-          text: `Stopped worker "${action.workerId}"; session preserved on disk.`,
+          text: wasInterrupted
+            ? `Marked interrupted worker "${action.workerId}" as stopped; session preserved on disk.`
+            : `Stopped worker "${action.workerId}"; session preserved on disk.`,
         },
       };
     }

@@ -58,7 +58,7 @@ export interface BotsOverrides {
  * name length so live operational signals stay visible across `simple-statusline` and Pi's footer.
  */
 export function formatStatusBadge(botName: string, counts: WorkerCounts, pausedTriggers: number): string {
-  if (counts.live === 0 && pausedTriggers === 0) {
+  if (counts.live === 0 && counts.interrupted === 0 && pausedTriggers === 0) {
     return `bot:${cut(botName, DEFAULT_BADGE_NAME_MAX)}`;
   }
 
@@ -81,39 +81,44 @@ export function formatStatusBadge(botName: string, counts: WorkerCounts, pausedT
         : `${counts.active}a`
       : "";
 
+  const hasPriorityAlert = counts.active > 0 || counts.interrupted > 0 || pausedTriggers > 0;
   const rawNameWidth = Math.max(1, visibleWidth(botName));
   const preferredNameWidth = Math.min(DEFAULT_BADGE_NAME_MAX, rawNameWidth);
   const tiers: Array<{ parts: string[]; minName: number }> = [
     {
       parts: [
         activeFull,
+        counts.interrupted > 0 ? `${counts.interrupted} interrupted` : "",
         counts.idle > 0 ? `${counts.idle} idle` : "",
         pausedTriggers > 0 ? `${pausedTriggers} paused` : "",
       ],
-      // Only include secondary `idle` alongside `active`/`paused` when the bot name stays reasonably readable.
-      minName: counts.active > 0 || pausedTriggers > 0 ? Math.min(preferredNameWidth, 12) : Math.min(preferredNameWidth, MIN_BADGE_NAME_WIDTH),
+      // Only include secondary `idle` alongside `active`/`interrupted`/`paused` when the bot name stays reasonably readable.
+      minName: hasPriorityAlert ? Math.min(preferredNameWidth, 12) : Math.min(preferredNameWidth, MIN_BADGE_NAME_WIDTH),
     },
     {
       parts: [
         activeFull,
+        counts.interrupted > 0 ? `${counts.interrupted} interrupted` : "",
         pausedTriggers > 0 ? `${pausedTriggers} paused` : "",
-        counts.active === 0 && pausedTriggers === 0 && counts.idle > 0 ? `${counts.idle} idle` : "",
+        !hasPriorityAlert && counts.idle > 0 ? `${counts.idle} idle` : "",
       ],
       minName: Math.min(preferredNameWidth, 8),
     },
     {
       parts: [
         activeCompact,
+        counts.interrupted > 0 ? `${counts.interrupted} int` : "",
         pausedTriggers > 0 ? `${pausedTriggers}p` : "",
-        counts.active === 0 && pausedTriggers === 0 && counts.idle > 0 ? `${counts.idle} idle` : "",
+        !hasPriorityAlert && counts.idle > 0 ? `${counts.idle} idle` : "",
       ],
       minName: Math.min(preferredNameWidth, MIN_BADGE_NAME_WIDTH),
     },
     {
       parts: [
         activeUltra,
+        counts.interrupted > 0 ? `${counts.interrupted}!` : "",
         pausedTriggers > 0 ? `${pausedTriggers}p` : "",
-        counts.active === 0 && pausedTriggers === 0 && counts.idle > 0 ? `${counts.idle}i` : "",
+        !hasPriorityAlert && counts.idle > 0 ? `${counts.idle}i` : "",
       ],
       minName: Math.min(preferredNameWidth, 3),
     },
@@ -222,12 +227,22 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     target.ui.setStatus(STATUS_KEY, formatStatusBadge(cfg.name, counts, paused));
   };
 
-  const refreshPromptSnapshot = (botId: string, preloadedCfg?: BotConfig) => {
+  const refreshPromptSnapshot = (botId: string, preloadedCfg?: BotConfig, ctx?: ExtensionContext) => {
     const cfg = preloadedCfg ?? safeGetConfig(botId);
     if (!cfg) {
       return;
     }
-    const fresh = buildBotPromptSnapshot(store, cfg);
+    let fresh: BotPromptSnapshot;
+    try {
+      fresh = buildBotPromptSnapshot(store, cfg);
+    } catch (error) {
+      notify(
+        "warning",
+        `Could not refresh prompt triggers for bot "${botId}": ${error instanceof Error ? error.message : String(error)}`,
+        ctx,
+      );
+      return;
+    }
     // Keep the exact existing snapshot object when unchanged so consecutive turns stay byte-identical.
     if (!promptSnapshot || promptSnapshot.botId !== fresh.botId || promptSnapshot.sectionText !== fresh.sectionText) {
       promptSnapshot = fresh;
@@ -340,7 +355,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     const cfg = safeGetConfig(botId);
     if (!cfg) return; // Transient malformed JSON: keep previous snapshot & warn loudly.
 
-    refreshPromptSnapshot(botId, cfg);
+    refreshPromptSnapshot(botId, cfg, targetCtx);
 
     if (targetCtx) {
       if (cfg.model !== appliedConfigModel) {
@@ -401,7 +416,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     activeLockPath = bp.lock;
     appliedConfigModel = cfg.model;
     appliedConfigThinking = cfg.thinking;
-    refreshPromptSnapshot(botId, cfg);
+    refreshPromptSnapshot(botId, cfg, ctx);
     await applyBotModel(cfg, ctx);
     applyBotThinking(cfg, ctx);
 
@@ -412,9 +427,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
       store,
       botId,
       notifier,
-      deliver: (text) => {
-        deliverToSession(text);
-      },
+      deliver: (text) => deliverToSession(text),
       onNotify: (level, text) => notify(level, text),
       onStateChange: () => refreshStatusBadge(),
       now,

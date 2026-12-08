@@ -2,6 +2,7 @@
   {
     "id": "memory-prune",
     "name": "Weekly memory prune",
+    "usage": "Weekly zero-token memory hygiene; wakes only when MEMORY.md or memory/*.md changed since last prune.",
     "kind": "script",
     "cron": "0 18 * * 0",
     "scriptPath": "memory-prune.mjs",
@@ -12,6 +13,7 @@
   {
     "id": "slack-watch",
     "name": "Slack thread/channel watcher",
+    "usage": "Watch Slack threads or channels at zero tokens by adding { link, until, expiresAt } entries to <bot>/slack-watches.json.",
     "kind": "script",
     "intervalMs": 120000,
     "scriptPath": "slack-watch.mjs",
@@ -22,6 +24,7 @@
   {
     "id": "slack-inbox",
     "name": "Hybrid Slack inbox & fleet router",
+    "usage": "Fleet-leased Slack inbox triage & router; configure routing in _shared/slack-inbox.config.json and mute via _shared/slack-muted.json.",
     "kind": "script",
     "intervalMs": 120000,
     "scriptPath": "slack-inbox.mjs",
@@ -33,6 +36,7 @@
   {
     "id": "slack-self-dm",
     "name": "Self-DM 'hey bot' chat watcher",
+    "usage": "Fleet-leased self-DM 'hey bot' chat & takeover listener; replies in self-DM threads and grants temporary thread takeovers.",
     "kind": "script",
     "intervalMs": 25000,
     "scriptPath": "slack-self-dm.mjs",
@@ -44,6 +48,7 @@
   {
     "id": "pr-watch",
     "name": "GitHub PR watcher",
+    "usage": "Watch GitHub PRs at zero tokens by adding { url, on?, requiredChecks?, expiresAt? } entries to <bot>/pr-watches.json.",
     "kind": "script",
     "intervalMs": 180000,
     "scriptPath": "pr-watch.mjs",

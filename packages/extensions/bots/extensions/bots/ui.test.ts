@@ -8,8 +8,10 @@ import { buildPanelSnapshot, executePanelAction, type BotCommandsHandle } from "
 import { BotLockManager } from "./locks.ts";
 import { escapeAppleScriptString } from "./notify.ts";
 import { createBotHarness } from "./pi-harness.ts";
-import { BotStore, getSingleBotPaths, writeJsonAtomic } from "./store.ts";
+import { BotStore, getSingleBotPaths, parseTrigger, writeJsonAtomic } from "./store.ts";
+import { stripControlChars } from "./types.ts";
 import { BotsPanel, type BotsPanelAction, type BotsPanelSnapshot, type Paint } from "./ui.ts";
+import { readWorkerRecords } from "./workers.ts";
 
 const plainPaint: Paint = {
   fg: (_c, text) => text,
@@ -1252,6 +1254,235 @@ test("/bots Workers tab filters stale >3d workers, supports u unlink with target
       ["w-error001"],
     );
     assert.equal(readFileSync(stalePath, "utf8"), staleContent, "stale .jsonl still preserved on disk");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("/bots renders trigger usage cleanly in bot detail Triggers and Shared triggers tabs at 60/100/140 cols and short panes, and bundled triggers.example.json has valid usage strings", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-ui-usage-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  const locks = new BotLockManager({ instanceId: "ui-usage" });
+  store.writeSharedTriggers([
+    {
+      id: "pr-watch",
+      name: "GitHub PR watcher",
+      usage: "Watch GitHub PRs at zero tokens by adding { url, on?, requiredChecks? } entries to <bot>/pr-watches.json.",
+      kind: "script",
+      intervalMs: 180_000,
+      scriptPath: "pr-watch.mjs",
+      enabled: true,
+    },
+  ]);
+  store.createBot({ id: "ops", name: "Ops", role: "Operations", cwd: workspace });
+  store.mutateBotConfig("ops", (cfg) => {
+    cfg.triggers.push({
+      id: "morning-brief",
+      name: "Morning brief",
+      usage: "Daily morning brief with catch-up window.",
+      kind: "cron",
+      cron: "0 10 * * 1-5",
+      prompt: "Brief.",
+      enabled: true,
+    });
+    return { config: cfg, result: undefined };
+  });
+
+  const handle: BotCommandsHandle = {
+    store,
+    locks,
+    now: Date.now,
+    getActiveBotId: () => "ops",
+    getTriggerScheduler: () => undefined,
+    getWorkerSupervisor: () => undefined,
+    notify: () => {},
+    refreshStatusBadge: () => {},
+  };
+
+  try {
+    for (const width of [60, 100, 140]) {
+      const panel = new BotsPanel(() => buildPanelSnapshot(handle), async () => {}, () => {}, ansiPaint, () => {}, 24);
+      panel.handleInput("i"); // detail -> triggers
+      const detailLines = panel.render(width);
+      assertValidAnsiAndWidth(detailLines, width, `triggers-usage-detail@${width}`);
+      const detailPlain = stripControlChars(detailLines.join("\n"));
+      assert.match(detailPlain, /Daily morning brief with catch-up/, `bot trigger usage visible at ${width}`);
+      assert.match(detailPlain, /Watch GitHub PRs/, `shared trigger usage visible in detail at ${width}`);
+
+      panel.handleInput("s"); // shared -> triggers
+      const sharedLines = panel.render(width);
+      assertValidAnsiAndWidth(sharedLines, width, `triggers-usage-shared@${width}`);
+      assert.match(stripControlChars(sharedLines.join("\n")), /Watch GitHub PRs/, `shared trigger usage visible in shared view at ${width}`);
+    }
+
+    // Tight 14-row split pane keeps selected trigger, usage, and footer intact.
+    const shortPanel = new BotsPanel(() => buildPanelSnapshot(handle), async () => {}, () => {}, ansiPaint, () => {}, 14);
+    shortPanel.handleInput("i");
+    const shortLines = shortPanel.render(60);
+    assertValidAnsiAndWidth(shortLines, 60, "triggers-usage-short@60x14");
+    assert.ok(shortLines.length <= 14, `short triggers panel exceeded 14 rows: ${shortLines.length}`);
+    assert.match(stripControlChars(shortLines.join("\n")), /esc back/);
+
+    // Bundled templates/triggers.example.json must carry crisp 1-line usage on every trigger and parse cleanly!
+    const tplPath = join(import.meta.dirname, "../../templates/triggers.example.json");
+    const rawTpl = JSON.parse(readFileSync(tplPath, "utf8")) as Array<Record<string, unknown>>;
+    assert.ok(rawTpl.length >= 5);
+    for (const entry of rawTpl) {
+      const parsed = parseTrigger(entry);
+      assert.equal(typeof parsed.usage, "string", `templates/triggers.example.json trigger ${parsed.id} must define valid usage`);
+      assert.ok((parsed.usage ?? "").length > 10, `trigger ${parsed.id} usage must be non-trivial`);
+      assert.doesNotMatch(entry.usage as string, /[\r\n]/, `trigger ${parsed.id} usage must be single-line`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("/bots highlights interrupted workers distinctly from stopped across list, Workers tab, x dismiss, and u unlink at 60/100/140 cols and short panes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-ui-interrupted-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const nowMs = Date.parse("2026-12-08T12:00:00.000Z");
+  const isoNow = new Date(nowMs).toISOString();
+  const store = new BotStore(agentDir, () => nowMs);
+  const locks = new BotLockManager({ instanceId: "ui-int", now: () => nowMs });
+  store.createBot({ id: "ops", name: "Ops", role: "Operations", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "ops");
+  mkdirSync(bp.workersDir, { recursive: true });
+  const intFile = join(bp.workersDir, "w-int001.jsonl");
+  const stopFile = join(bp.workersDir, "w-stp001.jsonl");
+  writeFileSync(intFile, `{"type":"session","version":3,"id":"int"}\n`, "utf8");
+  writeFileSync(stopFile, `{"type":"session","version":3,"id":"stp"}\n`, "utf8");
+
+  writeJsonAtomic(bp.workersRegistry, {
+    schemaVersion: 1,
+    workers: [
+      {
+        schemaVersion: 1,
+        workerId: "w-stp001",
+        label: "planned-stop",
+        cwd: workspace,
+        sessionFile: stopFile,
+        status: "stopped",
+        createdAt: isoNow,
+        updatedAt: isoNow,
+        lastActivityAt: isoNow,
+      },
+      {
+        schemaVersion: 1,
+        workerId: "w-int001",
+        label: "interrupted-build",
+        cwd: workspace,
+        sessionFile: intFile,
+        status: "interrupted",
+        interruptedFrom: "working",
+        createdAt: isoNow,
+        updatedAt: isoNow,
+        lastActivityAt: isoNow,
+      },
+    ],
+  });
+
+  const stoppedCalls: string[] = [];
+  const handle: BotCommandsHandle = {
+    store,
+    locks,
+    now: () => nowMs,
+    getActiveBotId: () => "ops",
+    getTriggerScheduler: () => undefined,
+    getWorkerSupervisor: () =>
+      ({
+        listRecords: () => readWorkerRecords(store, "ops", { isBotLive: true, now: () => nowMs }),
+        stopWorker: async (workerId: string) => {
+          stoppedCalls.push(workerId);
+          return {
+            schemaVersion: 1 as const,
+            workerId,
+            cwd: workspace,
+            sessionFile: intFile,
+            status: "stopped" as const,
+            createdAt: isoNow,
+            updatedAt: isoNow,
+            lastActivityAt: isoNow,
+          };
+        },
+      }) as any,
+    notify: () => {},
+    refreshStatusBadge: () => {},
+  };
+
+  try {
+    for (const width of [60, 100, 140]) {
+      const fired: BotsPanelAction[] = [];
+      const panel = new BotsPanel(
+        () => buildPanelSnapshot(handle),
+        async (a) => {
+          fired.push(a);
+        },
+        () => {},
+        ansiPaint,
+        () => {},
+        24,
+      );
+
+      // List view highlights interrupted count cleanly in header and bot row.
+      const listLines = panel.render(width);
+      assertValidAnsiAndWidth(listLines, width, `interrupted-list@${width}`);
+      assert.match(stripControlChars(listLines.join("\n")), /1 interrupted/);
+
+      // Workers tab ranks interrupted ahead of stopped, renders warning status + reason, and offers x + u.
+      panel.handleInput("w");
+      const workersLines = panel.render(width);
+      assertValidAnsiAndWidth(workersLines, width, `interrupted-workers@${width}`);
+      const workersPlain = stripControlChars(workersLines.join("\n"));
+      assert.match(workersPlain, /Workers \(1 interrupted \/ 2\)/);
+      assert.match(workersPlain, /interrupted-build \(w-int001\).*interrupted/);
+      assert.match(workersPlain, /was working/);
+      assert.ok(workersPlain.indexOf("w-int001") < workersPlain.indexOf("w-stp001"), "interrupted sorts ahead of stopped");
+      assert.match(workersPlain, /x mark stopped|x stop/);
+      assert.match(workersPlain, /u unlink/);
+
+      // Pressing x on interrupted worker dispatches stop_worker to dismiss it to stopped!
+      panel.handleInput("x");
+      assert.deepEqual(fired, [{ kind: "stop_worker", botId: "ops", workerId: "w-int001" }]);
+      await new Promise((r) => setImmediate(r));
+
+      // Pressing u on interrupted worker opens target-named confirm-unlink-worker preserving .jsonl!
+      panel.handleInput("u");
+      assert.equal(panel.mode, "confirm-unlink-worker");
+      const confirmLines = panel.render(width);
+      assertValidAnsiAndWidth(confirmLines, width, `interrupted-unlink@${width}`);
+      assert.match(stripControlChars(confirmLines.join("\n")), /w-int001\.jsonl/);
+      panel.handleInput("n");
+    }
+
+    // Tight 14-row split pane keeps interrupted worker + footer visible, AND renders `1 interrupted` in warning ANSI color in Workers summary!
+    const shortPanel = new BotsPanel(() => buildPanelSnapshot(handle), async () => {}, () => {}, ansiPaint, () => {}, 14);
+    shortPanel.handleInput("w");
+    const shortLines = shortPanel.render(60);
+    assertValidAnsiAndWidth(shortLines, 60, "interrupted-short@60x14");
+    assert.ok(shortLines.length <= 14);
+    assert.match(shortLines.join("\n"), /\x1b\[33m1 interrupted\x1b\[39m/, "Workers summary highlights interrupted count in warning color");
+    assert.match(stripControlChars(shortLines.join("\n")), /interrupted/);
+    assert.match(stripControlChars(shortLines.join("\n")), /esc back/);
+
+    // executePanelAction("stop_worker") delegates to stopWorker on interrupted worker.
+    const stopRes = await executePanelAction(
+      handle,
+      { kind: "stop_worker", botId: "ops", workerId: "w-int001" },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.deepEqual(stoppedCalls, ["w-int001"]);
+    assert.match(stopRes.feedback?.text ?? "", /w-int001/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

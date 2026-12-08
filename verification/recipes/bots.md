@@ -23,27 +23,32 @@ Run: `npm run test --workspace @doodledood/pi-bots`
 Proves: the package works standalone (zero dependency on other `pi-plugins` packages) and with
 `pi-mcp-adapter` across isolated temp `PI_CODING_AGENT_DIR` fixtures and scripted fake models:
 - Store, single-owner locks (PID + `ps lstart` + `instanceId`, stale reclaim, protocol checks),
-  cache-safe static base prompt, editable `_shared/INSTRUCTIONS.md`, `bot_manage` CRUD (including
-  safe self-deletion), `/resume_bot` picker/switch, and quiet statusline badge.
+  cache-safe static base prompt (including deterministic `### Active Triggers` with zero volatile
+  runtime state), editable `_shared/INSTRUCTIONS.md`, `bot_manage` CRUD (including safe
+  self-deletion), `/resume_bot` picker/switch, and quiet statusline badge.
 - Rule engine (`<bot>/rules.json` over `_shared/rules.json`, `defaultEffect` allow/ask/deny,
   `allowSelfRuleEdit` false vs true, zero double-prompting with `pi-mcp-adapter`, zero interference
   in non-bot sessions).
 - In-process crons/intervals/one-shots, single-flight shell (`exit`/`changed`) and `.mjs` MCP
-  triggers (`outputGuard` spill files, `origin: "script"` policy, live reload, error backoff), and
+  triggers (`usage` single-line validation/CRUD, `outputGuard` spill files, `origin: "script"`
+  policy, live reload, error backoff, bundled `templates/triggers.example.json` schema checks), and
   two-way bot-to-bot messaging (`inbox/` atomic claims, live & offline catch-up, no hop cutoff).
 - Managed persisted Pi RPC worker sessions (`bot_session`: `start`, `send`, `respond`, `list`,
   `read`, `abort`, `stop`, `resume`, `delete`, `done`/`needs_input`/`problem`/`paused`/`quiet`
-  relays, 30m idle auto-stop keeping `working`/`waiting_input`/console-attached workers live, 3d
-  stale `stopped`/`error` auto-unlink, clean shutdown, and strict `.jsonl` preservation on disk).
+  relays, reload/shutdown/crash `interrupted` state recording with once-per-interruption
+  `session_start` surfacing, delivery-failure rollback, clear-on-resume/stop/delete, 30m idle
+  auto-stop keeping `working`/`waiting_input`/console-attached workers live, 3d stale non-live
+  auto-unlink, clean shutdown, and strict `.jsonl` preservation on disk).
 - Live in-tab worker console overlay (`worker-console.ts`) wired directly to `WorkerSupervisor`
   (fake + real `pi --mode rpc` delta streaming, `get_messages` hydration, steer/follow-up/dequeue,
   native dialog answering, explicit `Ctrl+X` abort, `Esc` returning to the bot without aborting,
-  lazy-resume for stopped workers, read-only live-tail for unowned/non-bot tabs, watch-vs-drive
-  concurrency handback, serialized overlay-hide background approval coordination, and clean
-  teardown on `stopAll()`/`session_shutdown`).
-- Unified active/needs-input/idle worker session status across the 42-cell-bounded footer badge
-  and all `/bots` surfaces (list header, bot row, active-first `Workers` tab with `w`/`a`/`x`/`u`
-  shortcuts, target-named worker unlink confirmation, stale-worker filtering, and bot delete
+  lazy-resume for stopped and interrupted workers, read-only live-tail + offline normalization for
+  unowned/non-bot tabs, watch-vs-drive concurrency handback, serialized overlay-hide background
+  approval coordination, and clean teardown on `stopAll()`/`session_shutdown`).
+- Unified active/needs-input/interrupted/idle worker session status across the 42-cell-bounded
+  footer badge and all `/bots` surfaces (list header, bot row, triggers `usage` rendering,
+  active-first `Workers` tab with `w`/`a`/`x`/`u` shortcuts including marking interrupted workers
+  stopped, target-named worker unlink confirmation, stale-worker filtering, and bot delete
   confirmation), plus directory-wide static scans enforcing standalone operation, zero daemon/tab
   spawners, native mouse routing, and single-writer worker safety.
 - `/bots` and worker console interactive TUI overlays render cleanly at 60, 100, and 140 columns

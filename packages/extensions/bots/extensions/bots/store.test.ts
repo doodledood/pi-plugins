@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { BotLockManager } from "./locks.ts";
-import { botIdFromSessionFile, BotStore, getSingleBotPaths } from "./store.ts";
+import { botIdFromSessionFile, BotStore, getSingleBotPaths, parseTrigger } from "./store.ts";
 import { ValidationError } from "./types.ts";
 
 function makeTempWorkspace(): { root: string; agentDir: string; projectDir: string } {
@@ -412,5 +412,50 @@ test("shared roster and shared-triggers mutation locks serialize concurrent writ
     assert.equal(existsSync(trigLockPath), false, "shared-triggers lock released cleanly after mutation");
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("parseTrigger validates optional single-line usage, collapses whitespace/newlines, clears empty usage, and rejects non-strings", () => {
+  const withUsage = parseTrigger({
+    id: "pr-watch",
+    name: "PR watcher",
+    kind: "script",
+    intervalMs: 60_000,
+    scriptPath: "pr-watch.mjs",
+    enabled: true,
+    usage: "  Add { url } entries\n\tto  <bot>/pr-watches.json \x1b[31mfast\x1b[0m  ",
+  });
+  assert.equal(withUsage.usage, "Add { url } entries to <bot>/pr-watches.json fast");
+
+  const cleared = parseTrigger({
+    id: "pr-watch",
+    kind: "interval",
+    intervalMs: 60_000,
+    prompt: "check",
+    usage: "   \n\t  ",
+  });
+  assert.equal("usage" in cleared, false, "blank usage must be omitted from parsed trigger");
+
+  const omitted = parseTrigger({
+    id: "no-usage",
+    kind: "interval",
+    intervalMs: 60_000,
+    prompt: "check",
+  });
+  assert.equal("usage" in omitted, false);
+
+  for (const bad of [123, true, null, ["x"], { a: 1 }]) {
+    assert.throws(
+      () =>
+        parseTrigger({
+          id: "bad-usage",
+          kind: "interval",
+          intervalMs: 60_000,
+          prompt: "check",
+          usage: bad,
+        }),
+      ValidationError,
+      `non-string usage (${JSON.stringify(bad)}) must throw ValidationError`,
+    );
   }
 });

@@ -350,6 +350,7 @@ test("AC-2.1/AC-2.2: formatStatusBadge, summarizeWorkerCounts, and sortWorkersAc
   const mixed = [
     mk("w-stop-new", "stopped", "2026-12-08T12:05:00Z"),
     mk("w-idle", "idle", "2026-12-08T12:04:00Z"),
+    mk("w-int", "interrupted", "2026-12-08T12:02:00Z"),
     mk("w-err", "error", "2026-12-08T12:06:00Z"),
     mk("w-work-old", "working", "2026-12-08T12:01:00Z"),
     mk("w-work-new", "working", "2026-12-08T12:03:00Z"),
@@ -362,62 +363,81 @@ test("AC-2.1/AC-2.2: formatStatusBadge, summarizeWorkerCounts, and sortWorkersAc
     idle: 1,
     active: 3,
     live: 4,
+    interrupted: 1,
     stopped: 1,
     error: 1,
-    total: 6,
+    total: 7,
   });
   assert.deepEqual(
     sortWorkersActiveFirst(mixed).map((w) => w.workerId),
-    ["w-wait", "w-work-new", "w-work-old", "w-idle", "w-err", "w-stop-new"],
-    "workers sort active-first (waiting_input -> working -> idle -> error -> stopped) and newest updatedAt within tier",
+    ["w-wait", "w-work-new", "w-work-old", "w-idle", "w-int", "w-err", "w-stop-new"],
+    "workers sort active-first (waiting_input -> working -> idle -> interrupted -> error -> stopped) and newest updatedAt within tier",
   );
 
   // Exact literal expectations across badge states.
   assert.equal(formatStatusBadge("Chief of Staff", summarizeWorkerCounts([]), 0), "bot:Chief of Staff");
   assert.equal(
-    formatStatusBadge("Chief of Staff", { working: 1, waitingInput: 0, idle: 0, active: 1, live: 1, stopped: 0, error: 0, total: 1 }, 0),
+    formatStatusBadge("Chief of Staff", { working: 1, waitingInput: 0, idle: 0, active: 1, live: 1, interrupted: 0, stopped: 0, error: 0, total: 1 }, 0),
     "bot:Chief of Staff · 1 active",
   );
   assert.equal(
-    formatStatusBadge("Chief of Staff", { working: 2, waitingInput: 1, idle: 0, active: 3, live: 3, stopped: 0, error: 0, total: 3 }, 0),
+    formatStatusBadge("Chief of Staff", { working: 2, waitingInput: 1, idle: 0, active: 3, live: 3, interrupted: 0, stopped: 0, error: 0, total: 3 }, 0),
     "bot:Chief of Staff · 3 active (1 input)",
   );
   assert.equal(
-    formatStatusBadge("Chief of Staff", { working: 0, waitingInput: 0, idle: 2, active: 0, live: 2, stopped: 0, error: 0, total: 2 }, 0),
+    formatStatusBadge("Chief of Staff", { working: 0, waitingInput: 0, idle: 0, active: 0, live: 0, interrupted: 1, stopped: 0, error: 0, total: 1 }, 0),
+    "bot:Chief of Staff · 1 interrupted",
+  );
+  assert.equal(
+    formatStatusBadge("Chief of Staff", { working: 0, waitingInput: 0, idle: 2, active: 0, live: 2, interrupted: 0, stopped: 0, error: 0, total: 2 }, 0),
     "bot:Chief of Staff · 2 idle",
   );
   assert.equal(
-    formatStatusBadge("Chief of Staff", { working: 1, waitingInput: 0, idle: 2, active: 1, live: 3, stopped: 0, error: 0, total: 3 }, 0),
+    formatStatusBadge("Chief of Staff", { working: 1, waitingInput: 0, idle: 2, active: 1, live: 3, interrupted: 0, stopped: 0, error: 0, total: 3 }, 0),
     "bot:Chief of Staff · 1 active · 2 idle",
   );
 
   // Worst-case simultaneous combinations must NEVER exceed 42 cells and never emit bare `Nw`.
-  const stressCases: Array<{ name: string; working: number; waiting: number; idle: number; paused: number }> = [
-    { name: "Chief of Staff", working: 1, waiting: 1, idle: 1, paused: 1 },
-    { name: "Checkout Feature Orchestrator Extra Long", working: 2, waiting: 1, idle: 3, paused: 2 },
-    { name: "Checkout Feature Orchestrator Extra Long", working: 12, waiting: 4, idle: 5, paused: 3 },
-    { name: "UltraLongBotDisplayNameExceeding22Chars", working: 999, waiting: 99, idle: 50, paused: 99 },
-    { name: "UltraLongBotDisplayNameExceeding22Chars", working: 0, waiting: 0, idle: 12, paused: 4 },
+  const stressCases: Array<{ name: string; working: number; waiting: number; idle: number; interrupted: number; paused: number }> = [
+    { name: "Chief of Staff", working: 1, waiting: 1, idle: 1, interrupted: 0, paused: 1 },
+    { name: "Chief of Staff", working: 1, waiting: 1, idle: 1, interrupted: 2, paused: 1 },
+    { name: "Checkout Feature Orchestrator Extra Long", working: 2, waiting: 1, idle: 3, interrupted: 0, paused: 2 },
+    { name: "Checkout Feature Orchestrator Extra Long", working: 2, waiting: 1, idle: 3, interrupted: 2, paused: 2 },
+    { name: "Checkout Feature Orchestrator Extra Long", working: 12, waiting: 4, idle: 5, interrupted: 3, paused: 3 },
+    { name: "UltraLongBotDisplayNameExceeding22Chars", working: 999, waiting: 99, idle: 50, interrupted: 9, paused: 99 },
+    { name: "UltraLongBotDisplayNameExceeding22Chars", working: 0, waiting: 0, idle: 12, interrupted: 0, paused: 4 },
+    { name: "UltraLongBotDisplayNameExceeding22Chars", working: 0, waiting: 0, idle: 0, interrupted: 3, paused: 0 },
   ];
   for (const sc of stressCases) {
     const active = sc.working + sc.waiting;
     const badge = formatStatusBadge(
       sc.name,
-      { working: sc.working, waitingInput: sc.waiting, idle: sc.idle, active, live: active + sc.idle, stopped: 0, error: 0, total: active + sc.idle },
+      {
+        working: sc.working,
+        waitingInput: sc.waiting,
+        idle: sc.idle,
+        active,
+        live: active + sc.idle,
+        interrupted: sc.interrupted,
+        stopped: 0,
+        error: 0,
+        total: active + sc.idle + sc.interrupted,
+      },
       sc.paused,
     );
     assert.ok(visibleWidth(badge) <= STATUS_BADGE_MAX_WIDTH, `badge exceeded 42 cells (${visibleWidth(badge)}): ${badge}`);
     assert.doesNotMatch(badge, /\b\d+w\b/, `badge must never use opaque Nw format: ${badge}`);
     if (sc.paused > 0) assert.match(badge, new RegExp(`${sc.paused}(?: paused|p)`), `paused alert preserved: ${badge}`);
     if (active > 0) assert.match(badge, new RegExp(`${active}(?: active|a)`), `active count preserved: ${badge}`);
+    if (sc.interrupted > 0) assert.match(badge, new RegExp(`${sc.interrupted}(?: interrupted| int|!)`), `interrupted alert preserved: ${badge}`);
   }
     assert.equal(
-      formatStatusBadge("Orch", { working: 8, waitingInput: 4, idle: 0, active: 12, live: 12, stopped: 0, error: 0, total: 12 }, 2),
+      formatStatusBadge("Orch", { working: 8, waitingInput: 4, idle: 0, active: 12, live: 12, interrupted: 0, stopped: 0, error: 0, total: 12 }, 2),
       "bot:Orch · 12 active (4 input) · 2 paused",
       "short bot name (<6 cells) keeps full readable input/paused labels when fitting <=42 cells",
     );
     assert.equal(
-      formatStatusBadge("Builder", { working: 1, waitingInput: 1, idle: 0, active: 2, live: 2, stopped: 0, error: 0, total: 2 }, 1),
+      formatStatusBadge("Builder", { working: 1, waitingInput: 1, idle: 0, active: 2, live: 2, interrupted: 0, stopped: 0, error: 0, total: 2 }, 1),
       "bot:Builder · 2 active (1in) · 1p",
       "medium bot name stays whole before compacting (1in) · 1p",
     );
@@ -1849,7 +1869,7 @@ test("Continued-look regressions: nested toJsonObject/toJsonValue preservation, 
       comp.dispose();
     }
 
-    // 4. Read-only console normalizes working -> stopped & clears pendingDialog when owner goes offline even if record is absent from workers.json!
+    // 4. Read-only console normalizes working -> interrupted and idle -> stopped (clearing pendingDialog) when owner goes offline even if record is absent from workers.json!
     let online = true;
     const roWorking = new WorkerConsoleOverlay({
       worker: { ...dialogRec, status: "working", pendingDialog: undefined },
@@ -1868,8 +1888,29 @@ test("Continued-look regressions: nested toJsonObject/toJsonValue preservation, 
     });
     await roWorking.ready;
     online = false;
-    await waitUntil(() => stripTerminalSequences(roWorking.render(80).join("\n")).includes("stopped"), 1500);
+    await waitUntil(() => stripTerminalSequences(roWorking.render(80).join("\n")).includes("interrupted"), 1500);
     roWorking.dispose();
+
+    let idleOnline = true;
+    const roIdle = new WorkerConsoleOverlay({
+      worker: { ...dialogRec, status: "idle", pendingDialog: undefined },
+      mode: {
+        kind: "readonly",
+        ownerBotId: "orch",
+        ownerBotName: "Orch",
+        ownerBotActive: true,
+        onPollRecord: () => ({ record: undefined, ownerBotActive: idleOnline }),
+      },
+      tui: makeFakeTui(24, 80),
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+      readOnlyPollMs: 30,
+    });
+    await roIdle.ready;
+    idleOnline = false;
+    await waitUntil(() => stripTerminalSequences(roIdle.render(80).join("\n")).includes("stopped"), 1500);
+    roIdle.dispose();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -2081,6 +2122,100 @@ process.stdin.on("end", () => process.exit(0));
     assert.equal(sup!.getRecord(wSwap.workerId)?.status, "working", "FL-G6-2: stale close must not clobber respawned worker");
   } finally {
     await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("WorkerConsoleOverlay renders interrupted status + resume hint cleanly across 60/100/140 cols and clears interrupted on lazy resume", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-console-interrupted-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeRichFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Console interrupted test", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+
+  // Start active worker and simulate reload via h1.dispose()!
+  let sup1: WorkerSupervisor | undefined;
+  const h1 = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      triggerTickMs: 60_000,
+      workerSpawnConfig: { piBin: fakeBin },
+      onWorkers: (s) => {
+        sup1 = s;
+      },
+    },
+  });
+  let interruptedId = "";
+  try {
+    const w = await sup1!.startWorker({ label: "interrupted-task", prompt: "RUN_LONG" });
+    await waitUntil(() => sup1!.getRecord(w.workerId)?.status === "working", 4000);
+    interruptedId = w.workerId;
+  } finally {
+    await h1.dispose();
+  }
+
+  let sup2: WorkerSupervisor | undefined;
+  const h2 = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      triggerTickMs: 60_000,
+      workerSpawnConfig: { piBin: fakeBin },
+      onWorkers: (s) => {
+        sup2 = s;
+      },
+    },
+  });
+  try {
+    const rec = sup2!.getRecord(interruptedId)!;
+    assert.equal(rec.status, "interrupted");
+    assert.equal(rec.interruptedFrom, "working");
+
+    const kb = makeKeybindings();
+    const consoleOverlay = new WorkerConsoleOverlay({
+      worker: rec,
+      mode: {
+        kind: "owned",
+        supervisor: sup2!,
+        botName: "Orch",
+        isBotRunning: () => false,
+        onAnswerDialog: async () => undefined,
+      },
+      tui: makeFakeTui(24, 100),
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+    });
+    await consoleOverlay.ready;
+
+    for (const width of [60, 100, 140]) {
+      const lines = consoleOverlay.render(width);
+      for (const line of lines) {
+        assert.ok(visibleWidth(line) <= width, `console interrupted line exceeded ${width} cols: ${stripTerminalSequences(line)}`);
+      }
+      const plain = stripTerminalSequences(lines.join("\n"));
+      assert.match(plain, /○ interrupted/);
+      assert.match(plain, /Interrupted by reload\/shutdown/);
+      assert.match(plain, /enter resume & send/);
+    }
+
+    // Typing a message lazily resumes the interrupted worker and clears interrupted state!
+    for (const ch of "continue work") consoleOverlay.handleInput(ch);
+    consoleOverlay.handleInput("\r");
+    await waitUntil(() => sup2!.getRecord(interruptedId)?.status === "idle", 4000);
+    assert.equal(sup2!.getRecord(interruptedId)?.interruptedFrom, undefined);
+    assert.equal(sup2!.getRecord(interruptedId)?.interruptedNotified, undefined);
+    consoleOverlay.dispose();
+  } finally {
+    await h2.dispose();
     rmSync(root, { recursive: true, force: true });
   }
 });
