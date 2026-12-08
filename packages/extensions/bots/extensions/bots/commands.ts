@@ -351,7 +351,15 @@ export async function openWorkerConsole(
             const latest = readWorkerRecords(store, cfg.id, { isBotLive: cachedOwnerActive, now }).find(
               (w) => w.workerId === workerId,
             );
-            if (latest) cachedWorkerRecord = latest;
+            if (latest) {
+              cachedWorkerRecord = latest;
+            } else if (!cachedOwnerActive) {
+              cachedWorkerRecord = {
+                ...cachedWorkerRecord,
+                status: cachedWorkerRecord.status === "error" ? "error" : "stopped",
+                pendingDialog: undefined,
+              };
+            }
           }
           return { record: cachedWorkerRecord, ownerBotActive: cachedOwnerActive };
         },

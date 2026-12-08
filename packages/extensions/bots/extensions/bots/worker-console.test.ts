@@ -19,7 +19,14 @@ import { BotsPanel, OverlayUiCoordinator } from "./ui.ts";
 import { WorkerConsoleOverlay } from "./worker-console.ts";
 import type { WorkerRecord } from "./types.ts";
 import {
+  MAX_TAIL_READ_BYTES,
+  readSessionMessagesIncremental,
+  toJsonObject,
+  toJsonValue,
+} from "./worker-protocol.ts";
+import {
   applyRpcMessageUpdate,
+  parseAgentMessage,
   sortWorkersActiveFirst,
   summarizeWorkerCounts,
   type WorkerSupervisor,
@@ -1682,6 +1689,185 @@ test("Regression checks: answerWorkerDialogWithUi all 4 methods, short-terminal 
     assert.equal(dyingSup!.workerCounts().live, 0, "dead child must never be counted as live in workerCounts()");
   } finally {
     await hDie.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Continued-look regressions: nested toJsonObject/toJsonValue preservation, Buffer-safe incremental UTF-8 + >512KB burst tail, notice priority on 18-24 row select dialogs, and read-only offline normalization", async () => {
+  // 1. toJsonObject & toJsonValue preserve nested plain objects, arrays of objects, and toolResult.details while guarding real cycles.
+  const nestedInput = { command: "ls", nested: { a: 1, b: "two" }, edits: [{ old: "x", new: "y" }] };
+  assert.deepEqual(toJsonObject(nestedInput), nestedInput);
+  assert.deepEqual(toJsonValue({ exitCode: 0, stdout: "ok" }), { exitCode: 0, stdout: "ok" });
+  const parsedToolRes = parseAgentMessage({
+    role: "toolResult",
+    toolCallId: "tc-1",
+    toolName: "bash",
+    content: [{ type: "text", text: "ok" }],
+    details: { exitCode: 0, meta: { ok: true } },
+    isError: false,
+    timestamp: 42,
+  });
+  assert.equal(parsedToolRes?.role, "toolResult");
+  assert.deepEqual((parsedToolRes as any).details, { exitCode: 0, meta: { ok: true } });
+
+  const cyclic: Record<string, unknown> = { ok: true };
+  cyclic.self = cyclic;
+  assert.deepEqual(toJsonObject(cyclic), { ok: true, self: "[Circular]" });
+
+  // 2. readSessionMessagesIncremental preserves split multi-byte UTF-8 across partial flushes AND jumps to tail on >512KB burst!
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-inc-utf8-"));
+  try {
+    const file = join(root, "worker.jsonl");
+    const utf8Line =
+      JSON.stringify({
+        type: "message",
+        id: "u1",
+        parentId: null,
+        timestamp: "2026-12-08T12:00:00Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Hello 🚀 — café ─ ok" }], timestamp: 1 },
+      }) + "\n";
+    const lineBuf = Buffer.from(utf8Line, "utf8");
+    const rocketIdx = lineBuf.indexOf(Buffer.from("🚀", "utf8"));
+    // Write first half splitting the 4-byte emoji mid-codepoint!
+    writeFileSync(file, lineBuf.subarray(0, rocketIdx + 2));
+    const step1 = readSessionMessagesIncremental(file, undefined);
+    assert.equal(step1.messages.length, 0, "incomplete line buffered without corrupting split UTF-8");
+    appendFileSync(file, lineBuf.subarray(rocketIdx + 2));
+    const step2 = readSessionMessagesIncremental(file, step1.cursor);
+    assert.equal(step2.reset, false);
+    assert.equal(step2.messages.length, 1);
+    const decoded = (step2.messages[0] as any).content[0].text;
+    assert.equal(decoded, "Hello 🚀 — café ─ ok", "split 4-byte UTF-8 emoji reassembled losslessly");
+
+    // Append >512KB burst ending with FINAL_BURST_REPLY -> single poll jumps directly to tail without dropping final message!
+    const padLine =
+      JSON.stringify({
+        type: "message",
+        id: "pad",
+        parentId: null,
+        timestamp: "2026-12-08T12:00:00Z",
+        message: { role: "assistant", content: [{ type: "text", text: "P".repeat(4000) }], timestamp: 2 },
+      }) + "\n";
+    const count = Math.ceil((MAX_TAIL_READ_BYTES + 40_000) / Buffer.byteLength(padLine));
+    const finalLine =
+      JSON.stringify({
+        type: "message",
+        id: "final",
+        parentId: null,
+        timestamp: "2026-12-08T12:00:00Z",
+        message: { role: "assistant", content: [{ type: "text", text: "FINAL_BURST_REPLY" }], timestamp: 3 },
+      }) + "\n";
+    appendFileSync(file, padLine.repeat(count) + finalLine, "utf8");
+    const step3 = readSessionMessagesIncremental(file, step2.cursor);
+    assert.equal(step3.reset, true, ">512KB burst jumps cleanly to bounded tail");
+    assert.ok(
+      step3.messages.some((m) => m.role === "assistant" && (m.content[0] as any)?.text === "FINAL_BURST_REPLY"),
+      "final message after >512KB burst is never dropped",
+    );
+
+    // 3. inlineNotice (dialog-blocked warning + RPC error) stays visible alongside 5-option select dialog on 24x80, 20x100, and 18x60!
+    const kb = makeKeybindings();
+    const fakeSup = {
+      attachUser() {},
+      detachUser() {},
+      subscribe() {
+        return () => {};
+      },
+      isLive() {
+        return true;
+      },
+      isUserDriving() {
+        return false;
+      },
+      markUserDriving() {},
+      getStreamSeq() {
+        return 1;
+      },
+      async getWorkerMessages() {
+        return [{ role: "user", content: "migrate", timestamp: 1 }];
+      },
+      getLiveSnapshot() {
+        return undefined;
+      },
+      getRecord() {
+        return dialogRec;
+      },
+    } as unknown as WorkerSupervisor;
+
+    const dialogRec: WorkerRecord = {
+      schemaVersion: 1,
+      workerId: "w-dlg-budget",
+      label: "migration",
+      cwd: root,
+      sessionFile: file,
+      status: "waiting_input",
+      createdAt: "2026-12-08T12:00:00Z",
+      updatedAt: "2026-12-08T12:00:00Z",
+      lastActivityAt: "2026-12-08T12:00:00Z",
+      pendingDialog: {
+        requestId: "d-budget",
+        method: "select",
+        title: "Choose database migration strategy for checkout tables",
+        message: "Affects live production traffic; select rollout mode.",
+        options: ["Expand/contract", "Maintenance lock", "Shadow backfill", "Blue-green swap", "Deferred"],
+        requestedAt: "2026-12-08T12:00:00Z",
+      },
+    };
+
+    for (const [rows, cols] of [
+      [24, 80],
+      [20, 100],
+      [18, 60],
+    ] as const) {
+      const targetMax = Math.max(10, Math.min(Math.floor(rows * 0.92), rows - 2));
+      const comp = new WorkerConsoleOverlay({
+        worker: dialogRec,
+        mode: {
+          kind: "owned",
+          supervisor: fakeSup,
+          botName: "Checkout",
+          isBotRunning: () => false,
+          onAnswerDialog: async () => undefined,
+        },
+        tui: makeFakeTui(rows, cols),
+        theme: ansiTheme,
+        keybindings: kb,
+        onClose: () => {},
+      });
+      await comp.ready;
+      for (const ch of "my draft") comp.handleInput(ch);
+      comp.handleInput("\r");
+      const frame = comp.render(cols);
+      assertValidAnsiAndWidth(frame, cols, `notice-budget-${rows}x${cols}`);
+      assert.ok(frame.length <= targetMax, `frame ${frame.length} > ${targetMax} on ${rows}x${cols}`);
+      const plain = stripTerminalSequences(frame.join("\n"));
+      assert.match(plain, /Pending select dialog/, `dialog-blocked warning stays visible on ${rows}x${cols}`);
+      assert.match(plain, /esc back to bot/, `exit hint stays visible on ${rows}x${cols}`);
+      comp.dispose();
+    }
+
+    // 4. Read-only console normalizes working -> stopped & clears pendingDialog when owner goes offline even if record is absent from workers.json!
+    let online = true;
+    const roWorking = new WorkerConsoleOverlay({
+      worker: { ...dialogRec, status: "working", pendingDialog: undefined },
+      mode: {
+        kind: "readonly",
+        ownerBotId: "orch",
+        ownerBotName: "Orch",
+        ownerBotActive: true,
+        onPollRecord: () => ({ record: undefined, ownerBotActive: online }),
+      },
+      tui: makeFakeTui(24, 80),
+      theme: ansiTheme,
+      keybindings: kb,
+      onClose: () => {},
+      readOnlyPollMs: 30,
+    });
+    await roWorking.ready;
+    online = false;
+    await waitUntil(() => stripTerminalSequences(roWorking.render(80).join("\n")).includes("stopped"), 1500);
+    roWorking.dispose();
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

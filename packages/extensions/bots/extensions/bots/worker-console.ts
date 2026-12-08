@@ -366,6 +366,11 @@ export class WorkerConsoleOverlay implements Component, Focusable {
             this.syncActivityTimer();
             changed = true;
           }
+          if (!this.ownerBotActive && this.record.status !== "error" && this.record.status !== "stopped") {
+            this.record = { ...this.record, status: "stopped", pendingDialog: undefined };
+            this.syncActivityTimer();
+            changed = true;
+          }
         }
         if (this.pollReadOnlyMessages()) {
           changed = true;
@@ -399,9 +404,9 @@ export class WorkerConsoleOverlay implements Component, Focusable {
         const persisted = readSessionMessages(this.record.sessionFile);
         this.hydrateMessages(persisted);
       }
-      const watermark = supervisor.getLiveSnapshot(workerId)?.seq ?? 0;
+      const watermark = supervisor.getStreamSeq();
       this.hydrating = false;
-      this.drainBufferedEvents(watermark);
+      this.reconcileBufferedEvents(watermark, undefined);
       this.requestRender();
       return;
     }
@@ -420,34 +425,13 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     this.sessionFileMissing = false;
     this.hydrateMessages(messages);
 
-    // Read the live snapshot synchronously right before flipping hydrating=false; any buffered
-    // stream event with seq <= snap.seq is already reflected in `messages` or `snap`.
+    // Read the live snapshot (and global stream watermark even if the worker exited mid-await)
+    // synchronously right before flipping hydrating=false, then reconcile pre-watermark completed
+    // messages BEFORE rendering snap's newer streamingMessage/activeTools to preserve exact order.
     const snap = supervisor.getLiveSnapshot(workerId);
-    const snapshotSeq = snap?.seq ?? 0;
-    if (snap) {
-      this.record = { ...snap.record };
-      this.queuedSteering = [...snap.queuedSteering];
-      this.queuedFollowUp = [...snap.queuedFollowUp];
-      if (snap.streamingMessage) {
-        const key = this.messageDedupKey(snap.streamingMessage);
-        if (!this.hydratedMessageKeys.has(key)) {
-          this.beginStreamingAssistant(snap.streamingMessage);
-        }
-      }
-      for (const tool of snap.activeTools) {
-        const comp = this.ensureToolComponent(tool.toolName, tool.toolCallId, tool.args);
-        if (tool.started) comp.markExecutionStarted();
-        if (tool.partialResult !== undefined) {
-          const projected = projectToolResult(tool.partialResult, false);
-          comp.updateResult(projected, true);
-          this.updateToolByteParts(comp, { result: estimateBytes(projected) });
-        }
-      }
-      this.syncActivityTimer();
-    }
-
+    const watermark = snap?.seq ?? supervisor.getStreamSeq();
     this.hydrating = false;
-    this.drainBufferedEvents(snapshotSeq);
+    this.reconcileBufferedEvents(watermark, snap);
     this.requestRender();
   }
 
@@ -554,18 +538,61 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     this.pendingTools.delete(msg.toolCallId);
   }
 
-  private drainBufferedEvents(snapshotSeq: number): void {
+  private reconcileBufferedEvents(
+    watermark: number,
+    snap: ReturnType<WorkerSupervisor["getLiveSnapshot"]>,
+  ): void {
     const queued = this.bufferedEvents;
     this.bufferedEvents = [];
+
+    const preEvents: WorkerStreamEvent[] = [];
+    const postEvents: WorkerStreamEvent[] = [];
     for (const event of queued) {
-      if (snapshotSeq > 0 && event.seq <= snapshotSeq) {
-        // Reconcile only completed messages that arrived after get_messages was answered by the child
-        // but before snapshotSeq was read; skip message_start/message_update already absorbed by snap.
-        if (event.type === "message_end" && !this.hydratedMessageKeys.has(this.messageDedupKey(event.message))) {
-          this.hydrateMessages([event.message]);
-        }
-        continue;
+      if (event.seq <= watermark) preEvents.push(event);
+      else postEvents.push(event);
+    }
+
+    // 1. Hydrate any completed messages that arrived between get_messages and watermark BEFORE
+    //    attaching snap's newer in-flight streamingMessage/activeTools, preserving exact order.
+    for (const event of preEvents) {
+      if (event.type === "message_end" && !this.hydratedMessageKeys.has(this.messageDedupKey(event.message))) {
+        this.hydrateMessages([event.message]);
+      } else if (!snap && (event.type === "status" || event.type === "queue_update" || event.type === "dialog_cleared" || event.type === "notice")) {
+        this.applyStreamEvent(event);
       }
+    }
+
+    // 2. Apply live snapshot (or latest supervisor record if worker exited while hydrating).
+    if (snap) {
+      this.record = { ...snap.record };
+      this.queuedSteering = [...snap.queuedSteering];
+      this.queuedFollowUp = [...snap.queuedFollowUp];
+      if (snap.streamingMessage) {
+        const key = this.messageDedupKey(snap.streamingMessage);
+        if (!this.hydratedMessageKeys.has(key)) {
+          this.beginStreamingAssistant(snap.streamingMessage);
+        }
+      }
+      for (const tool of snap.activeTools) {
+        const comp = this.ensureToolComponent(tool.toolName, tool.toolCallId, tool.args);
+        if (tool.started) comp.markExecutionStarted();
+        if (tool.partialResult !== undefined) {
+          const projected = projectToolResult(tool.partialResult, false);
+          comp.updateResult(projected, true);
+          this.updateToolByteParts(comp, { result: estimateBytes(projected) });
+        }
+      }
+      this.syncActivityTimer();
+    } else if (this.mode.kind === "owned") {
+      const latest = this.mode.supervisor.getRecord(this.record.workerId);
+      if (latest) {
+        this.record = { ...latest };
+        this.syncActivityTimer();
+      }
+    }
+
+    // 3. Apply strictly post-watermark events in order.
+    for (const event of postEvents) {
       if ((event.type === "message_start" || event.type === "message_end") && this.hydratedMessageKeys.has(this.messageDedupKey(event.message))) {
         continue;
       }
@@ -981,7 +1008,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
   }
 
   private async handleAnswerDialog(): Promise<void> {
-    if (this.mode.kind !== "owned" || this.disposed || this.answeringDialog) return;
+    if (this.mode.kind !== "owned" || this.disposed || this.answeringDialog || this.submitting) return;
     const dialog = this.record.pendingDialog;
     if (!dialog) {
       this.inlineNotice = { level: "info", text: "Worker has no pending input dialog.", kind: "transient" };
@@ -1149,7 +1176,7 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       return;
     }
     if (matchesKey(data, Key.ctrl("r"))) {
-      void this.handleAnswerDialog();
+      if (!this.submitting) void this.handleAnswerDialog();
       return;
     }
     if (this.keybindings.matches(data, "app.message.followUp") || matchesKey(data, Key.alt("enter"))) {
@@ -1163,7 +1190,13 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       return;
     }
 
-    if (matchesKey(data, Key.enter) && this.record.pendingDialog && this.editor && this.editor.getText().trim().length === 0) {
+    if (
+      !this.submitting &&
+      matchesKey(data, Key.enter) &&
+      this.record.pendingDialog &&
+      this.editor &&
+      this.editor.getText().trim().length === 0
+    ) {
       void this.handleAnswerDialog();
       return;
     }
@@ -1220,7 +1253,11 @@ export class WorkerConsoleOverlay implements Component, Focusable {
       }
       if (total > shownCount && lines.length + reserveHint < maxRows) {
         const extra = total - shownCount;
-        lines.push(this.theme.fg("dim", `  +${extra} more ${extra === 1 ? "option" : "options"}`));
+        const overflowLabel =
+          shownCount === 0
+            ? `${total} ${total === 1 ? "option" : "options"}`
+            : `+${extra} more ${extra === 1 ? "option" : "options"}`;
+        lines.push(this.theme.fg("dim", `  ${overflowLabel}`));
       }
     }
 
@@ -1411,13 +1448,26 @@ export class WorkerConsoleOverlay implements Component, Focusable {
     const minTranscriptRows = targetHeight - pinnedChrome - lowerDividerCount >= 3 ? 2 : targetHeight - pinnedChrome - lowerDividerCount >= 1 ? 1 : 0;
     let extraBudget = Math.max(0, targetHeight - pinnedChrome - lowerDividerCount - minTranscriptRows);
 
-    const dialogLines = this.renderDialogBanner(contentWidth, extraBudget);
+    // Reserve inlineNotice rows ahead of dialog option previews so error/warning/abort feedback
+    // is never starved to 0 rows when a multi-option select dialog is open on 18–24 row terminals.
+    const rawWrappedNotice = this.inlineNotice ? wrapPlain(this.inlineNotice.text, contentWidth) : [];
+    const noticeReserve =
+      rawWrappedNotice.length === 0 || extraBudget === 0
+        ? 0
+        : this.record.pendingDialog
+          ? Math.min(rawWrappedNotice.length, extraBudget >= 4 ? 2 : 1)
+          : Math.min(rawWrappedNotice.length, extraBudget);
+
+    const dialogBudget = this.record.pendingDialog ? Math.max(extraBudget > 0 ? 1 : 0, extraBudget - noticeReserve) : 0;
+    const dialogLines = this.renderDialogBanner(contentWidth, dialogBudget);
     extraBudget = Math.max(0, extraBudget - dialogLines.length);
 
     let noticeLines: string[] = [];
     if (this.inlineNotice && extraBudget > 0) {
-      const wrapped = wrapPlain(this.inlineNotice.text, contentWidth);
-      const kept = wrapped.length <= extraBudget ? wrapped : [...wrapped.slice(0, extraBudget - 1), cut(wrapped.slice(extraBudget - 1).join(" "), contentWidth)];
+      const kept =
+        rawWrappedNotice.length <= extraBudget
+          ? rawWrappedNotice
+          : [...rawWrappedNotice.slice(0, extraBudget - 1), cut(rawWrappedNotice.slice(extraBudget - 1).join(" "), contentWidth)];
       const noticeColor =
         this.inlineNotice.level === "error" ? "error" : this.inlineNotice.level === "warning" ? "warning" : "muted";
       noticeLines = kept.map((l) => this.theme.fg(noticeColor, l));

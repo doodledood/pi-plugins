@@ -499,6 +499,10 @@ export class WorkerSupervisor {
     }
   }
 
+  getStreamSeq(): number {
+    return this.streamSeq;
+  }
+
   getLiveSnapshot(workerId: string): WorkerLiveSnapshot | undefined {
     const worker = this.live.get(workerId);
     if (!worker) return undefined;
