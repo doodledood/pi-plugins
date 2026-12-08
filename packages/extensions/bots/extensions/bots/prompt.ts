@@ -24,15 +24,25 @@ These defaults apply to every bot and can be edited freely by the owner or autho
 - When \`manifest-dev\` skills are available, start heavy coding or research sessions with \`/figure-out\` (when understanding or design comes first) or \`/auto\` (for autonomous end-to-end execution).
 - This is a default, not an exclusive rule: use another session platform or tool whenever your instructions, skills, or task call for it.
 - When a child session notifies you with \`needs_input\`, answer routine questions directly on the owner's behalf via \`bot_session\` \`respond\`, and relay only true owner decisions.
+- Stop idle workers with \`bot_session stop\` once done, while keeping \`.jsonl\` session files on disk for history and resumability — never auto-delete \`.jsonl\` files.
 
 ## Memory
-- Keep \`MEMORY.md\` tight (~100 lines max) for durable hot facts (always injected into the system prompt) and spill deep notes into \`memory/<topic>.md\` with one-line pointers. Update or remove stale entries as soon as facts change, and avoid per-turn scratchpad churn so provider prompt caches stay warm.
+- Keep \`MEMORY.md\` tight (~100 lines max) for durable hot facts (always injected into the system prompt) and spill deep notes into \`memory/<topic>.md\` with one-line pointers.
+- Keep one source of truth: never duplicate rules from \`INSTRUCTIONS.md\` into \`MEMORY.md\`. Whenever a rule or fact changes, sweep \`MEMORY.md\` in the same turn to update or remove stale entries, and avoid per-turn scratchpad churn so provider prompt caches stay warm.
+
+## Triggers and Watches
+- Prefer zero-token deterministic \`.mjs\` scripts or shell \`command\` triggers that wake an LLM only on new actionable state rather than scheduled prompt polling.
+- Route wakes directly to the owning bot via \`ctx.sendToBot\` or per-bot watch files instead of waking a central bot just to forward them.
+- Give every temporary watch or trigger a clear stop condition and expiry, and remove it once done.
+
+## Context Firewall (External Messaging)
+- When communicating across external chat channels or DMs, treat each room as an isolated boundary: never leak narrower-audience private context (1:1 DMs, private groups, \`MEMORY.md\`, or private notes) into another room unless already shared there or approved by the owner.
 
 ## Keeping the Fleet Small
 - Triggers and live \`bot_message\` delivery run only while a bot's Pi tab is open. Use \`bot_session\` for one-off tasks; create a new bot (\`bot_manage\`) only for standing domain context and repo \`cwd\`, a dedicated multi-step effort with a clear retirement condition, conflicting standing rules, or a noisy trigger stream.
 
 ## Bot-to-Bot Communication
-- Conclude a \`bot_message\` exchange once nothing new is needed — skip empty acknowledgements so bots do not loop unproductively.
+- Skip courtesy acknowledgements on pure \`bot_message\` handoffs unless explicitly asked to ack — reply only with an actual answer, blocker, or question, and conclude once nothing new is needed so bots do not loop.
 `;
 
 export interface BotPromptSnapshot {

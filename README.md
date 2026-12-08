@@ -100,7 +100,7 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
 | `setup/configs/*.json` | `~/.pi/agent/` | The matching extension/config is selected |
 | `setup/agents/*.md` | `~/.pi/agent/agents/` | The matching agent override is selected |
 | `setup/skills/*` | `~/.agents/skills/` | The matching global skill is selected |
-| `setup/bots/*` | `~/.pi/agent/bots/_shared/` | `@doodledood/pi-bots` triggers, hard-gated Slack rules, or fleet playbook are selected; fill local Slack IDs privately |
+| `setup/bots/*` | `~/.pi/agent/bots/_shared/` (and optional `<coordinator>/`) | `@doodledood/pi-bots` fleet setup is selected; follow [`setup/bots/README.md`](setup/bots/README.md) to inspect, ask only gaps, copy enabled scripts/templates, strip unused sections, and fill local IDs privately |
 | `setup/install-external-skills.sh` | Shared global skills for Claude Code, Codex, and Pi | The upstream design skill selection is wanted |
 | `setup/AGENTS.md` | `~/.agents/AGENTS.md`, with `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` as symlinks onto it | Aviram's operating posture is selected; an existing file at a symlink path is backed up first |
 | `setup/CODING_CONVENTIONS.md` | `~/.agents/CODING_CONVENTIONS.md` | Always, whenever `AGENTS.md` is copied — it references this file by name |
@@ -308,7 +308,7 @@ Use these descriptions when guiding a partial sync. The user may select individu
 - `deletion-pass` — portable global audit skill. Runs an ordered "deletion pass" (question requirements, delete or absorb parts, simplify only what survives, accelerate/automate last) over a plan, design, architecture, or process and reports what to cut and what to question — audit only, it never rewrites the artifact. Ships as a setup template; copy `setup/skills/deletion-pass/` to `~/.agents/skills/deletion-pass/` to install it at the user level.
 - Emil Kowalski's design skills — eleven selected upstream skills installed by [`setup/install-external-skills.sh`](setup/install-external-skills.sh) for Claude Code, Codex, and Pi. Their content remains upstream; see [installation and updates](setup/README.md#external-skills).
 
-Global skills are intentionally not packaged as installable Pi *package* resources (no `packages/skills`, no `pi.skills`). Portable global skills ship under `setup/skills/` and are copied to the user level during replication, like `setup/agents/`. Manifest Dev is supplied by its separately installed package. The project-local [`sync-pi-setup`](.agents/skills/sync-pi-setup/SKILL.md) skill syncs local Pi setup changes back into `setup/`; its content lives under `.agents/skills/` and is symlinked into `.claude/skills/` for Claude-style discovery.
+Global skills are intentionally not packaged as installable Pi *package* resources (no `packages/skills`, no `pi.skills`). Portable global skills ship under `setup/skills/` and are copied to the user level during replication, like `setup/agents/`. Manifest Dev is supplied by its separately installed package. The project-local [`sync-pi-setup`](.agents/skills/sync-pi-setup/SKILL.md) and [`sync-bots-setup`](.agents/skills/sync-bots-setup/SKILL.md) skills sync local Pi setup and two-way bot fleet changes with this repository; their content lives under `.agents/skills/` and is symlinked into `.claude/skills/` for Claude-style discovery.
 
 ## Prime Agent setup
 

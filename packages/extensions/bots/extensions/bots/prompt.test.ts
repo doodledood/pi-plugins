@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -40,6 +40,16 @@ test("prompt snapshot includes base guidance, editable _shared/INSTRUCTIONS.md, 
     assert.match(snap1.sectionText, /<bot_instructions>/);
     assert.match(snap1.sectionText, /<bot_memory>/);
     assert.match(snap1.sectionText, /edited freely by the owner or authorized bots/);
+    assert.match(snap1.sectionText, /bot_session stop/i);
+    assert.match(snap1.sectionText, /never auto-delete `\.jsonl` files/i);
+    assert.match(snap1.sectionText, /never duplicate rules from `INSTRUCTIONS\.md` into `MEMORY\.md`/i);
+    assert.match(snap1.sectionText, /ctx\.sendToBot/);
+    assert.match(snap1.sectionText, /Context Firewall/i);
+    assert.match(snap1.sectionText, /Skip courtesy acknowledgements on pure `bot_message` handoffs/i);
+    // Built-in defaults stay channel-agnostic (no Slack, GitHub, or workspace coupling).
+    const seededShared = readFileSync(store.paths().sharedInstructions, "utf8");
+    assert.doesNotMatch(seededShared, /\b(slack|github|gh pr|D_YOUR_SELF_DM)\b/i);
+    assert.ok(seededShared.split("\n").length <= 45, `DEFAULT_SHARED_INSTRUCTIONS should stay lean (got ${seededShared.split("\n").length} lines)`);
     assert.doesNotMatch(snap1.sectionText, /<shared_memory>/, "empty default _shared/MEMORY.md spends zero prompt tokens");
     // Must not inject live active/offline status into the fleet roster.
     const rosterSection = snap1.sectionText.split("### Fleet Roster")[1]?.split("<")[0] ?? "";

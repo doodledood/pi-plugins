@@ -1,0 +1,86 @@
+# Fleet Operations Reference (Cold)
+
+<!-- Setup agent: copy to ~/.pi/agent/bots/_shared/memory/fleet-ops.md, replace D_YOUR_SELF_DM_CHANNEL_ID
+     (or delete Slack/PR sections the user does not use), and remove this comment. -->
+
+Read on demand when adding/removing watches, muting Slack threads, checking Slack logs, configuring the morning brief, designing triggers, or creating/retiring bots.
+
+## Watching Slack threads/channels (`slack-watches.json`)
+
+*(Remove if Slack is unused.)*
+
+- Add an entry to `<bot>/slack-watches.json` (zero-token polling via shared `slack-watch` trigger):
+  ```json
+  {
+    "id": "short-slug",
+    "link": "https://YOUR-WORKSPACE.slack.com/archives/C_EXAMPLE_CHANNEL/p1700000000000001",
+    "until": "<clear stop condition>",
+    "expiresAt": "<ISO-8601 UTC, default +72h for threads>",
+    "note": "<what to look for or do>"
+  }
+  ```
+- Set `"kind": "channel"` for whole-channel watches; threads are auto-detected from `/p...` or `?thread_ts=...`.
+- Always set `until` and `expiresAt`, and remove the entry once `until` is met (or `bot_trigger remove` for one-off triggers).
+
+## Watching GitHub PRs (`pr-watches.json`)
+
+*(Remove if GitHub PR watching is unused.)*
+
+- Add an entry to `<bot>/pr-watches.json` (zero-token polling via shared `pr-watch` trigger, `_shared/pr-watch.mjs`):
+  ```json
+  {
+    "id": "billing-api-42",
+    "url": "https://github.com/example-org/billing-api/pull/42",
+    "on": ["approved", "ci_green", "ci_failed", "changes_requested", "conflict", "merged", "closed"],
+    "requiredChecks": ["CI / build-and-test"],
+    "autoUnsubscribeOn": ["merged", "closed"],
+    "emitIfAlreadyApproved": false,
+    "until": "merged",
+    "expiresAt": "<ISO-8601 UTC>",
+    "note": "Notify owner once approved and required checks pass"
+  }
+  ```
+- `on`, `requiredChecks`, `autoUnsubscribeOn`, `emitIfAlreadyApproved`, `until`, `expiresAt`, and `note` are optional.
+- `requiredChecks` fires `ci_green` as soon as the named checks pass without waiting on slow optional checks.
+- Default `autoUnsubscribeOn` is `["merged", "closed"]`; add `"approved"` for one-shot approval watches.
+
+## Muting Slack, per-thread takeovers & reading Slack history
+
+*(Remove if Slack is unused.)*
+
+- **Mute a thread or channel:** Append `{ "id": "slug", "channel_id": "C_EXAMPLE", "thread_ts": "1700000000.000001", "note": "..." }` (or `"link": "..."`, optional `"expiresAt"`) to `~/.pi/agent/bots/_shared/slack-muted.json`, and remove any matching entry from `slack-watches.json`. Both MCP polling and macOS `usernoted` capture respect `slack-muted.json`.
+- **Per-thread opt-in / hard stop:** The owner can opt a thread in via `hey bot handle <link>` / `hey <bot> handle <link>` in `D_YOUR_SELF_DM_CHANNEL_ID` or `hey, bot ...` in-thread (24h bot-scoped `allow` rule + watch). `stop` or `hey bot stop` revokes the rule, removes the watch, and mutes the thread.
+- **Daily activity lookup ("what happened on Slack today?"):** Read `~/.pi/agent/bots/_shared/state/slack-inbox.jsonl` directly.
+
+## Morning brief (`morning-brief.mjs`)
+
+- Install `morning-brief.mjs` as a **bot-local** trigger on your coordinator bot (default `chief-of-staff`) rather than in shared `_shared/triggers.json`, polling every 5 minutes (`intervalMs: 300000`).
+- Configure timezone, workdays, window, and custom checks under `"morningBrief"` in `_shared/slack-inbox.config.json`:
+  - `timeZone`: IANA timezone (empty = host local timezone)
+  - `workdays`: array of weekday numbers `0` (Sun) through `6` (Sat); defaults to `[1, 2, 3, 4, 5]` (Mon–Fri)
+  - `startHour` / `catchupEndHour`: morning fire window (defaults to `9`–`15`, firing at most once per calendar day)
+  - `includeGitHubPrs`: set `false` on machines without `gh` CLI (defaults to `true`)
+  - `extraChecks`: optional strings appended to the brief's checklist (for example, your issue tracker)
+- Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured, or directly in the Pi bot tab when Slack is not configured.
+
+## Designing triggers & monitors (token efficiency)
+
+- **Zero tokens when idle:** Use deterministic `.mjs` scripts or `command` triggers that poll, filter, dedup, and coalesce in plain code — wake an LLM only on genuinely new actionable state (never scheduled prompt polling).
+- **Direct routing, no coordinator hop:** Route wakes directly to the owning bot via `ctx.sendToBot` (for shared `fleetLease: true` pollers) or per-bot watch files (`slack-watches.json`, `pr-watches.json`) instead of waking `chief-of-staff` just to forward them.
+- **Cheap stateless routing when needed:** When a fleet trigger needs semantic triage, call a fast stateless model (`triage.model` + optional `triage.serviceTier` and `triage.fallbackModels`, zero session history) inside the script rather than waking a full reasoning bot.
+- **Bounded lifecycle:** Every temporary watch or trigger carries a stop condition and `expiresAt`, and auto-unsubscribes once done.
+
+## Growing & retiring bots
+
+Keep the fleet small — triggers and live `bot_message` delivery run only while a bot's Pi tab is open.
+- **Create a bot ONLY when** the work needs at least one of:
+  1. Standing domain context and repo `cwd` (for example, a dedicated `payments-api` bot),
+  2. A dedicated multi-PR / multi-repo effort with its own watches, release state, and an explicit retirement condition,
+  3. Conflicting standing rules or permissions, or
+  4. A noisy trigger stream that would clutter your coordinator bot.
+- **Do NOT create a bot** for one-off tasks, single PRs, or raw coding/research — use a local `bot_session` worker.
+- **Setup checklist:**
+  - Write a sharp, distinct `role` in `bot.json` (used automatically by `slack-inbox` and `slack-self-dm` routing).
+  - Shared triggers live-inherit from `_shared/triggers.json` — do not hand-copy them into `bot.json`.
+  - Add a `routingHints.<id>` entry in `_shared/slack-inbox.config.json` when the bot owns specific Slack channels or topics.
+  - For temporary effort bots, state the retirement condition in `INSTRUCTIONS.md` and propose `bot_manage delete <id>` once shipped.

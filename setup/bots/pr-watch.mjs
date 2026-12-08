@@ -1,6 +1,6 @@
 // Shared zero-token GitHub PR watcher for Pi bots.
 // Reads <bot.dir>/pr-watches.json:
-//   [{ id?, url?, repo?, number?, on?, autoUnsubscribeOn?, emitIfAlreadyApproved?, until?, expiresAt?, note?, notifyOnExpire? }]
+//   [{ id?, url?, repo?, number?, on?, requiredChecks?, autoUnsubscribeOn?, emitIfAlreadyApproved?, until?, expiresAt?, note?, notifyOnExpire? }]
 // Polls GitHub via `gh pr view` at zero LLM tokens, supports subscribing/unsubscribing by editing
 // pr-watches.json, auto-removes expired or auto-unsubscribed watches atomically, and wakes the bot
 // only when tracked PR state transitions match.
@@ -60,12 +60,48 @@ export function summarizeChecks(rollup = []) {
   return { pass, pending, fail, summary: `pass:${pass},pending:${pending},fail:${fail}` };
 }
 
-export function buildSnapshot(pr) {
+export function evaluateRequiredChecks(rollup = [], requiredChecks = []) {
+  if (!Array.isArray(requiredChecks) || requiredChecks.length === 0) {
+    return { hasRequired: false, allGreen: false, anyFailed: false, summary: "" };
+  }
+  const byName = new Map();
+  for (const c of rollup || []) {
+    const name = c.__typename === "CheckRun" ? c.name : c.__typename === "StatusContext" ? c.context : "";
+    if (!name) continue;
+    let state = "pending";
+    if (c.__typename === "CheckRun") {
+      if (c.status !== "COMPLETED") state = "pending";
+      else if (["SUCCESS", "NEUTRAL", "SKIPPED"].includes(c.conclusion)) state = "pass";
+      else state = "fail";
+    } else if (c.__typename === "StatusContext") {
+      if (c.state === "SUCCESS") state = "pass";
+      else if (c.state === "PENDING") state = "pending";
+      else state = "fail";
+    }
+    const prev = byName.get(name);
+    if (!prev || prev === "pending" || state === "pass") {
+      byName.set(name, state);
+    }
+  }
+  let allGreen = true;
+  let anyFailed = false;
+  const parts = [];
+  for (const req of requiredChecks) {
+    const st = byName.get(req) || "missing";
+    if (st !== "pass") allGreen = false;
+    if (st === "fail") anyFailed = true;
+    parts.push(`${req}:${st}`);
+  }
+  return { hasRequired: true, allGreen, anyFailed, summary: parts.join(",") };
+}
+
+export function buildSnapshot(pr, requiredChecks = []) {
   const latestByAuthor = (pr.latestReviews || [])
     .map((r) => `${r.author?.login || "unknown"}:${r.state}`)
     .sort()
     .join(",");
   const checks = summarizeChecks(pr.statusCheckRollup);
+  const req = evaluateRequiredChecks(pr.statusCheckRollup, requiredChecks);
   return {
     state: pr.state || "",
     reviewDecision: pr.reviewDecision || "",
@@ -78,6 +114,13 @@ export function buildSnapshot(pr) {
     checksPass: checks.pass,
     checksPending: checks.pending,
     checksFail: checks.fail,
+    ...(req.hasRequired
+      ? {
+          requiredChecksGreen: req.allGreen,
+          requiredChecksFailed: req.anyFailed,
+          requiredChecksSummary: req.summary,
+        }
+      : {}),
   };
 }
 
@@ -115,12 +158,25 @@ export function detectEvents(prev, curr) {
     }
   }
 
-  if (prev.checks !== curr.checks) {
+  const hasReq = typeof curr.requiredChecksGreen === "boolean";
+  if (prev.checks !== curr.checks || prev.requiredChecksSummary !== curr.requiredChecksSummary) {
     events.add("ci_change");
-    const wasGreen = prev.checksPending === 0 && prev.checksFail === 0 && prev.checksPass > 0;
-    const isGreen = curr.checksPending === 0 && curr.checksFail === 0 && curr.checksPass > 0;
-    if (isGreen && !wasGreen) events.add("ci_green");
-    if (curr.checksFail > 0 && curr.checksFail > (prev.checksFail || 0)) events.add("ci_failed");
+    if (hasReq) {
+      if (typeof prev.requiredChecksGreen === "boolean") {
+        if (curr.requiredChecksGreen && !prev.requiredChecksGreen) events.add("ci_green");
+        if (
+          (curr.requiredChecksFailed && !prev.requiredChecksFailed) ||
+          (curr.checksFail > 0 && curr.checksFail > (prev.checksFail || 0))
+        ) {
+          events.add("ci_failed");
+        }
+      }
+    } else {
+      const wasGreen = prev.checksPending === 0 && prev.checksFail === 0 && prev.checksPass > 0;
+      const isGreen = curr.checksPending === 0 && curr.checksFail === 0 && curr.checksPass > 0;
+      if (isGreen && !wasGreen) events.add("ci_green");
+      if (curr.checksFail > 0 && curr.checksFail > (prev.checksFail || 0)) events.add("ci_failed");
+    }
   }
 
   if (prev.mergeable !== curr.mergeable || prev.mergeStateStatus !== curr.mergeStateStatus) {
@@ -230,7 +286,7 @@ export async function run(ctx, deps = {}) {
 
   for (const { watch, target } of active) {
     const pr = await fetchPr(target.repo, target.number, ctx.signal);
-    const curr = buildSnapshot(pr);
+    const curr = buildSnapshot(pr, watch.requiredChecks);
     const prev = prevSnapshots[target.id] && typeof prevSnapshots[target.id] === "object"
       ? prevSnapshots[target.id]
       : null;
@@ -306,7 +362,7 @@ export async function run(ctx, deps = {}) {
         `### PR "${target.id}" — ${pr.url || target.url}`,
         pr.title ? `Title: ${pr.title}` : "",
         `Events: ${matchedEvents.join(", ")}${unsubscribed ? " (auto-unsubscribed from pr-watches.json)" : ""}`,
-        `Status: state=${curr.state}, review=${curr.reviewDecision || "PENDING"}, merge=${curr.mergeable}/${curr.mergeStateStatus}, checks=${curr.checks}, head=${curr.head}, base=${curr.base}${curr.reviews ? `, reviews=${curr.reviews}` : ""}`,
+        `Status: state=${curr.state}, review=${curr.reviewDecision || "PENDING"}, merge=${curr.mergeable}/${curr.mergeStateStatus}, checks=${curr.checks}${curr.requiredChecksSummary ? `, required=${curr.requiredChecksSummary}` : ""}, head=${curr.head}, base=${curr.base}${curr.reviews ? `, reviews=${curr.reviews}` : ""}`,
         watch.note ? `Note: ${watch.note}` : "",
         watch.until ? `Stop when: ${watch.until}` : "",
       ].filter(Boolean);
