@@ -88,7 +88,9 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     if (live && target?.hasUI) target.ui.notify(text, level);
   };
 
-  const store = new BotStore(agentDir, now, (msg) => notify("warning", msg));
+  const store = new BotStore(agentDir, now, (msg) => notify("warning", msg), {
+    ...(overrides.lockDeps ? { lockDeps: overrides.lockDeps } : {}),
+  });
 
   const deliverToSession = (text: string): boolean => {
     if (!live || !activeBotId) return false;
@@ -123,8 +125,14 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
       return;
     }
     let paused = 0;
-    for (const t of cfg.triggers) {
-      if (store.readTriggerState(cfg.id, t.id).pausedForErrors) paused++;
+    let effectiveIds: string[];
+    try {
+      effectiveIds = store.getEffectiveTriggers(cfg.id).map((e) => e.trigger.id);
+    } catch {
+      effectiveIds = cfg.triggers.map((t) => t.id);
+    }
+    for (const id of effectiveIds) {
+      if (store.readTriggerState(cfg.id, id).pausedForErrors) paused++;
     }
     const workersActive = workerSupervisor?.activeCount() ?? 0;
     target.ui.setStatus(STATUS_KEY, formatStatusBadge(cfg.name, workersActive, paused));

@@ -38,6 +38,10 @@ function makeRichSnapshot(): BotsPanelSnapshot {
         { id: "r2", tool: "mcp:slack/slack_send_message", effect: "ask", note: "Confirm channel sends" },
       ],
     },
+    sharedTriggers: [
+      { id: "memory-prune", kind: "cron", enabled: true, cron: "0 18 * * 0", prompt: "Prune memory" },
+      { id: "fleet-inbox", kind: "script", enabled: true, intervalMs: 120_000, scriptPath: "inbox.mjs", fleetLease: true },
+    ],
     bots: [
       {
         config: {
@@ -49,6 +53,7 @@ function makeRichSnapshot(): BotsPanelSnapshot {
           model: "anthropic/claude-opus-5-5",
           thinking: "high",
           inheritSharedRules: true,
+          inheritSharedTriggers: true,
           triggers: [
             { id: "slack-poll", kind: "script", enabled: true, intervalMs: 60_000, scriptPath: "slack.mjs" },
             { id: "ci-watch", kind: "command", enabled: true, cron: "*/10 * * * *", command: "gh pr checks" },
@@ -61,6 +66,23 @@ function makeRichSnapshot(): BotsPanelSnapshot {
         lockPid: 123456,
         inboxCount: 2,
         pausedTriggerCount: 1,
+        effectiveTriggers: [
+          {
+            trigger: { id: "slack-poll", kind: "script", enabled: true, intervalMs: 60_000, scriptPath: "slack.mjs" },
+            source: "bot",
+            overridesShared: false,
+          },
+          {
+            trigger: { id: "ci-watch", kind: "command", enabled: true, cron: "*/10 * * * *", command: "gh pr checks" },
+            source: "bot",
+            overridesShared: false,
+          },
+          {
+            trigger: { id: "memory-prune", kind: "cron", enabled: true, cron: "0 18 * * 0", prompt: "Prune memory" },
+            source: "shared",
+            overridesShared: false,
+          },
+        ],
         triggerStates: {
           "slack-poll": { schemaVersion: 1, errorStreak: 0, history: [] },
           "ci-watch": {
@@ -70,6 +92,7 @@ function makeRichSnapshot(): BotsPanelSnapshot {
             lastError: "gh auth expired; run gh auth login",
             history: [],
           },
+          "memory-prune": { schemaVersion: 1, errorStreak: 0, history: [] },
         },
         workers: [
           {
@@ -112,6 +135,7 @@ function makeRichSnapshot(): BotsPanelSnapshot {
         lockPid: 99999,
         inboxCount: 0,
         pausedTriggerCount: 0,
+        effectiveTriggers: [],
         triggerStates: {},
         workers: [],
         botRules: [],
@@ -134,6 +158,7 @@ function makeRichSnapshot(): BotsPanelSnapshot {
         isCurrent: false,
         inboxCount: 1,
         pausedTriggerCount: 0,
+        effectiveTriggers: [],
         triggerStates: {},
         workers: [],
         botRules: [],
@@ -158,6 +183,7 @@ test("BotsPanel renders strictly within width with real ANSI paint at 60/100/140
   const emptySnap: BotsPanelSnapshot = {
     bots: [],
     sharedRules: { schemaVersion: 1, defaultEffect: "allow", allowSelfRuleEdit: false, rules: [] },
+    sharedTriggers: [],
   };
   for (const paint of [plainPaint, ansiPaint]) {
     for (const w of widths) {
@@ -248,13 +274,21 @@ test("BotsPanel renders strictly within width with real ANSI paint at 60/100/140
       panel.handleInput("y");
       assert.equal(fired.length, 0, "locked bot cannot be deleted");
 
-      // Shared rules view
+      // Shared rules & shared triggers views (Tab switches between them!)
       panel.handleInput("n");
       panel.handleInput("s");
       const sharedLines = panel.render(w);
-      assertValidAnsiAndWidth(sharedLines, w, `shared@${w}`);
+      assertValidAnsiAndWidth(sharedLines, w, `shared-rules@${w}`);
       assert.match(sharedLines.join("\n"), /Shared rules/);
       assert.match(sharedLines.join("\n"), /esc back/);
+
+      panel.handleInput("\t");
+      const sharedTrigLines = panel.render(w);
+      assertValidAnsiAndWidth(sharedTrigLines, w, `shared-triggers@${w}`);
+      assert.match(sharedTrigLines.join("\n"), /Shared triggers/);
+      assert.match(sharedTrigLines.join("\n"), /memory-prune/);
+      assert.match(sharedTrigLines.join("\n"), /fleet/);
+      assert.match(sharedTrigLines.join("\n"), /esc back/);
     }
   }
 });
@@ -272,6 +306,7 @@ test("BotsPanel scrolls long bot lists keeping selection and footer visible, and
   };
   const snap: BotsPanelSnapshot = {
     sharedRules,
+    sharedTriggers: [],
     bots: Array.from({ length: 12 }, (_, i) => ({
       config: {
         schemaVersion: 1 as const,
@@ -288,6 +323,7 @@ test("BotsPanel scrolls long bot lists keeping selection and footer visible, and
       isCurrent: false,
       inboxCount: 0,
       pausedTriggerCount: 0,
+      effectiveTriggers: [],
       triggerStates: {},
       workers: [],
       botRules: [],
@@ -444,6 +480,19 @@ test("executePanelAction supports create_bot, edit_bot (incl. thinking + Escape 
   } as any;
   await executePanelAction(handle, { kind: "create_bot" }, createCtx, withHidden);
   assert.ok(store.getConfig("ops"));
+
+  // Colliding display name via /bots create_bot throws actionable ValidationError naming existing bot.
+  const dupAnswers = ["ops-two", "OPS", "Duplicate", workspace];
+  const dupCtx = {
+    cwd: workspace,
+    hasUI: true,
+    ui: { input: async () => dupAnswers.shift() },
+  } as any;
+  await assert.rejects(
+    () => executePanelAction(handle, { kind: "create_bot" }, dupCtx, withHidden),
+    /Ops.*\(ops\)/,
+  );
+  assert.equal(store.getConfig("ops-two"), undefined);
 
   const editInputs = ["Incident owner", "anthropic/claude-opus-5-5"];
   const editCtx = {
@@ -611,6 +660,143 @@ test("buildPanelSnapshot filters expired rules and BotsPanel renders active expi
       assert.doesNotMatch(sharedText, /old_tool/);
       assert.match(sharedText, /exp 2026-12-09 09:30Z/, `shared rule expiry must show at ${width} cols`);
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("/bots displays (bot)/(shared)/(override) trigger tags, scopes t on shared triggers, and manages _shared/triggers.json cleanly", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-ui-shared-triggers-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  const locks = new BotLockManager({ instanceId: "ui-shared-trigs" });
+  store.writeSharedTriggers([
+    { id: "fleet-inbox", kind: "script", enabled: true, intervalMs: 120_000, scriptPath: "inbox.mjs", fleetLease: true },
+    { id: "pr-watch", kind: "script", enabled: true, intervalMs: 180_000, scriptPath: "pr-watch.mjs" },
+  ]);
+  store.createBot({ id: "ops", name: "Ops", role: "Watches fleet", cwd: workspace });
+  const cfg = store.requireConfig("ops");
+  cfg.triggers.push(
+    { id: "morning-check", kind: "cron", enabled: true, cron: "0 9 * * 1-5", prompt: "Check status" },
+    { id: "pr-watch", kind: "script", enabled: true, intervalMs: 60_000, scriptPath: "custom-pr.mjs" },
+  );
+  store.saveBotConfig(cfg);
+
+  const handle: BotCommandsHandle = {
+    store,
+    locks,
+    now: Date.now,
+    getActiveBotId: () => undefined,
+    getTriggerScheduler: () => undefined,
+    getWorkerSupervisor: () => undefined,
+    notify: () => {},
+    refreshStatusBadge: () => {},
+  };
+
+  try {
+    const snap = buildPanelSnapshot(handle);
+    assert.equal(snap.sharedTriggers.length, 2);
+    assert.deepEqual(
+      snap.bots[0]!.effectiveTriggers.map((e) => ({ id: e.trigger.id, source: e.source, overridesShared: e.overridesShared })),
+      [
+        { id: "morning-check", source: "bot", overridesShared: false },
+        { id: "pr-watch", source: "bot", overridesShared: true },
+        { id: "fleet-inbox", source: "shared", overridesShared: false },
+      ],
+    );
+
+    const actions: BotsPanelAction[] = [];
+    for (const width of [60, 100, 140]) {
+      actions.length = 0;
+      const panel = new BotsPanel(
+        () => buildPanelSnapshot(handle),
+        async (a) => {
+          actions.push(a);
+          const res = await executePanelAction(handle, a, { cwd: workspace, hasUI: true } as any, async (fn) => await fn());
+          return res;
+        },
+        () => {},
+        ansiPaint,
+        () => {},
+      );
+      panel.handleInput("i"); // detail:triggers
+      const lines = panel.render(width);
+      assertValidAnsiAndWidth(lines, width, `effective-triggers@${width}`);
+      const txt = lines.join("\n");
+      assert.match(txt, /Triggers \(3\)/);
+      assert.match(txt, /Inherit shared triggers: yes/);
+      assert.match(txt, /\(bot\)/);
+      assert.match(txt, /\(override\)/);
+      assert.match(txt, /\(shared\)/);
+
+      // Select shared trigger fleet-inbox (idx 2) and press t -> shows guidance instead of mutating _shared/triggers.json!
+      panel.handleInput("j");
+      panel.handleInput("j");
+      panel.handleInput("t");
+      assert.equal(actions.length, 0, "t on non-paused shared trigger inside bot detail must not mutate shared file");
+      const feedbackRendered = panel.render(width);
+      assertValidAnsiAndWidth(feedbackRendered, width, `shared-trigger-guidance@${width}`);
+      assert.match(feedbackRendered.join(" "), /Press s to manage shared[\s\S]*triggers\./);
+
+      // Press s from detail:triggers -> jumps to Shared triggers, esc returns to detail!
+      panel.handleInput("s");
+      assert.equal(panel.mode, "shared");
+      assert.equal(panel.sharedSection, "triggers");
+      const sharedView = panel.render(width);
+      assertValidAnsiAndWidth(sharedView, width, `shared-triggers-from-detail@${width}`);
+      assert.match(sharedView.join("\n"), /Shared triggers/);
+      assert.match(sharedView.join("\n"), /fleet-inbox/);
+      panel.handleInput("\x1b");
+      assert.equal(panel.mode, "detail", "esc from detail-opened shared triggers returns to bot detail");
+    }
+
+    // Exercise executePanelAction: toggle_shared_trigger, toggle_inherit_shared_triggers, unpause_trigger, remove_shared_trigger!
+    await executePanelAction(
+      handle,
+      { kind: "toggle_shared_trigger", triggerId: "fleet-inbox", enabled: false },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.equal(store.readSharedTriggers().find((t) => t.id === "fleet-inbox")?.enabled, false);
+
+    store.writeTriggerState("ops", "fleet-inbox", {
+      schemaVersion: 1,
+      errorStreak: 5,
+      pausedForErrors: true,
+      lastError: "boom",
+      history: [],
+    });
+    await executePanelAction(
+      handle,
+      { kind: "unpause_trigger", botId: "ops", triggerId: "fleet-inbox" },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.equal(store.readTriggerState("ops", "fleet-inbox").pausedForErrors, false);
+
+    await executePanelAction(
+      handle,
+      { kind: "toggle_inherit_shared_triggers", botId: "ops", enabled: false },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.equal(store.requireConfig("ops").inheritSharedTriggers, false);
+    assert.equal(buildPanelSnapshot(handle).bots[0]!.effectiveTriggers.length, 2);
+
+    await executePanelAction(
+      handle,
+      { kind: "remove_shared_trigger", triggerId: "fleet-inbox" },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.deepEqual(
+      store.readSharedTriggers().map((t) => t.id),
+      ["pr-watch"],
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

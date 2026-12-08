@@ -23,7 +23,13 @@ import {
   type BotsPanelSnapshot,
   type Paint,
 } from "./ui.ts";
-import { VALID_THINKING_LEVELS, type BotConfig, type BotThinkingLevel, type RuleEffect } from "./types.ts";
+import {
+  VALID_THINKING_LEVELS,
+  type BotConfig,
+  type BotThinkingLevel,
+  type BotTrigger,
+  type RuleEffect,
+} from "./types.ts";
 import { readWorkerRecords, type WorkerSupervisor } from "./workers.ts";
 
 export interface BotCommandsHandle {
@@ -53,6 +59,13 @@ export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot
     notices.push(error instanceof Error ? error.message : String(error));
   }
 
+  let sharedTriggers: BotTrigger[] = [];
+  try {
+    sharedTriggers = store.readSharedTriggers();
+  } catch (error) {
+    notices.push(error instanceof Error ? error.message : String(error));
+  }
+
   const { corrupt } = store.listConfigsWithErrors();
   for (const c of corrupt) {
     notices.push(`Invalid bot.json for "${c.id}": ${c.error}`);
@@ -60,9 +73,10 @@ export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot
 
   const summaries = store.listSummaries(locks);
   const bots = summaries.map((s) => {
+    const effectiveTriggers = store.getEffectiveTriggers(s.config.id, sharedTriggers);
     const triggerStates: Record<string, ReturnType<typeof store.readTriggerState>> = {};
-    for (const t of s.config.triggers) {
-      triggerStates[t.id] = store.readTriggerState(s.config.id, t.id);
+    for (const entry of effectiveTriggers) {
+      triggerStates[entry.trigger.id] = store.readTriggerState(s.config.id, entry.trigger.id);
     }
 
     let botRules = [] as ReturnType<typeof store.readBotRules>["rules"];
@@ -94,6 +108,7 @@ export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot
       ...(s.lockPid !== undefined ? { lockPid: s.lockPid } : {}),
       inboxCount: s.inboxCount,
       pausedTriggerCount: s.pausedTriggerCount,
+      effectiveTriggers,
       triggerStates,
       workers,
       botRules,
@@ -107,6 +122,7 @@ export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot
   return {
     bots,
     sharedRules,
+    sharedTriggers,
     ...(activeBotId ? { activeBotId } : {}),
     ...(notices.length > 0 ? { notice: { level: "error" as const, text: notices[0]! } } : {}),
   };
@@ -300,15 +316,17 @@ export async function executePanelAction(
     }
 
     case "toggle_trigger": {
-      const cfg = store.requireConfig(action.botId);
-      const idx = cfg.triggers.findIndex((t) => t.id === action.triggerId);
-      if (idx >= 0) {
+      const toggled = store.mutateBotConfig(action.botId, (cfg) => {
+        const idx = cfg.triggers.findIndex((t) => t.id === action.triggerId);
+        if (idx < 0) return { unchanged: true as const, result: false };
         cfg.triggers[idx] = { ...cfg.triggers[idx]!, enabled: action.enabled };
-        store.saveBotConfig(cfg);
+        return { config: cfg, result: true };
+      });
+      if (toggled) {
         if (action.enabled) {
-          store.resetTriggerErrorState(cfg.id, action.triggerId);
+          store.resetTriggerErrorState(action.botId, action.triggerId);
         }
-        if (activeBotId === cfg.id) {
+        if (activeBotId === action.botId) {
           triggerScheduler?.reload();
           handle.refreshStatusBadge(ctx);
         }
@@ -317,6 +335,99 @@ export async function executePanelAction(
         feedback: {
           level: "info" as const,
           text: `Trigger "${action.triggerId}" ${action.enabled ? "enabled" : "disabled"}.`,
+        },
+      };
+    }
+
+    case "unpause_trigger": {
+      store.requireConfig(action.botId);
+      store.resetTriggerErrorState(action.botId, action.triggerId);
+      if (activeBotId === action.botId) {
+        triggerScheduler?.reload();
+        handle.refreshStatusBadge(ctx);
+      }
+      return {
+        feedback: {
+          level: "info" as const,
+          text: `Trigger "${action.triggerId}" unpaused on "${action.botId}".`,
+        },
+      };
+    }
+
+    case "toggle_shared_trigger": {
+      const found = store.mutateSharedTriggers((shared) => {
+        const idx = shared.findIndex((t) => t.id === action.triggerId);
+        if (idx < 0) return { unchanged: true as const, result: false };
+        shared[idx] = { ...shared[idx]!, enabled: action.enabled };
+        return { triggers: shared, result: true };
+      });
+      if (!found) {
+        return {
+          feedback: {
+            level: "error" as const,
+            text: `Shared trigger "${action.triggerId}" not found in _shared/triggers.json.`,
+          },
+        };
+      }
+      if (action.enabled) {
+        for (const b of store.listConfigs()) {
+          if (b.inheritSharedTriggers === false) continue;
+          if (b.triggers.some((t) => t.id === action.triggerId)) continue;
+          const st = store.readTriggerState(b.id, action.triggerId);
+          if (st.pausedForErrors || st.errorStreak > 0) {
+            store.resetTriggerErrorState(b.id, action.triggerId);
+          }
+        }
+      }
+      if (activeBotId) {
+        triggerScheduler?.reload();
+        handle.refreshStatusBadge(ctx);
+      }
+      return {
+        feedback: {
+          level: "info" as const,
+          text: `Shared trigger "${action.triggerId}" ${action.enabled ? "enabled" : "disabled"}.`,
+        },
+      };
+    }
+
+    case "remove_shared_trigger": {
+      const found = store.mutateSharedTriggers((shared) => {
+        const idx = shared.findIndex((t) => t.id === action.triggerId);
+        if (idx < 0) return { unchanged: true as const, result: false };
+        shared.splice(idx, 1);
+        return { triggers: shared, result: true };
+      });
+      if (!found) {
+        return {
+          feedback: {
+            level: "error" as const,
+            text: `Shared trigger "${action.triggerId}" not found in _shared/triggers.json.`,
+          },
+        };
+      }
+      if (activeBotId) {
+        triggerScheduler?.reload();
+        handle.refreshStatusBadge(ctx);
+      }
+      return {
+        feedback: {
+          level: "info" as const,
+          text: `Removed shared trigger "${action.triggerId}" from _shared/triggers.json.`,
+        },
+      };
+    }
+
+    case "toggle_inherit_shared_triggers": {
+      store.updateBot(action.botId, { inheritSharedTriggers: action.enabled }, locks);
+      if (activeBotId === action.botId) {
+        triggerScheduler?.reload();
+        handle.refreshStatusBadge(ctx);
+      }
+      return {
+        feedback: {
+          level: "info" as const,
+          text: `${action.botId}: inherit shared triggers -> ${action.enabled ? "yes" : "no"}.`,
         },
       };
     }

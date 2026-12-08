@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { nextCronTime, parseCronExpression } from "./cron.ts";
-import { BotLockManager } from "./locks.ts";
+import { BotLockManager, type LockDeps } from "./locks.ts";
 import { DEFAULT_SHARED_INSTRUCTIONS } from "./prompt.ts";
 import {
   assertNonEmptyString,
@@ -34,6 +34,7 @@ import {
   type BotRulesFile,
   type BotThinkingLevel,
   type BotTrigger,
+  type EffectiveTrigger,
   type PolicyRule,
   type RuleEffect,
   type SharedRulesFile,
@@ -46,7 +47,7 @@ export interface BotPaths {
   sharedInstructions: string;
   sharedRules: string;
   sharedMemory: string;
-  sharedDefaultTriggers: string;
+  sharedTriggers: string;
   sharedStateDir: string;
 }
 
@@ -115,7 +116,7 @@ export function getBotPaths(agentDir: string): BotPaths {
     sharedInstructions: join(sharedDir, "INSTRUCTIONS.md"),
     sharedRules: join(sharedDir, "rules.json"),
     sharedMemory: join(sharedDir, "MEMORY.md"),
-    sharedDefaultTriggers: join(sharedDir, "default-triggers.json"),
+    sharedTriggers: join(sharedDir, "triggers.json"),
     sharedStateDir: join(sharedDir, "state"),
   };
 }
@@ -358,6 +359,7 @@ export function parseBotConfig(raw: unknown): BotConfig {
   const model = raw.model !== undefined && raw.model !== "" ? assertNonEmptyString(raw.model, "model") : undefined;
   const thinking = raw.thinking !== undefined && raw.thinking !== "" ? assertThinkingLevel(raw.thinking) : undefined;
   const inheritSharedRules = assertOptionalBoolean(raw.inheritSharedRules, "inheritSharedRules") ?? true;
+  const inheritSharedTriggers = assertOptionalBoolean(raw.inheritSharedTriggers, "inheritSharedTriggers") ?? true;
   if (raw.triggers !== undefined && !Array.isArray(raw.triggers)) {
     throw new ValidationError(`Bot "${id}": triggers must be an array.`);
   }
@@ -379,6 +381,7 @@ export function parseBotConfig(raw: unknown): BotConfig {
     ...(model !== undefined ? { model } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
     inheritSharedRules,
+    inheritSharedTriggers,
     triggers,
     createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso,
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : nowIso,
@@ -435,6 +438,7 @@ export interface BotSummary {
   active: boolean;
   lockPid?: number;
   inboxCount: number;
+  effectiveTriggerCount: number;
   pausedTriggerCount: number;
   tombstoned: boolean;
 }
@@ -454,6 +458,7 @@ export interface CreateBotInput {
   instructions?: string;
   memory?: string;
   inheritSharedRules?: boolean;
+  inheritSharedTriggers?: boolean;
 }
 
 export interface UpdateBotInput {
@@ -465,6 +470,7 @@ export interface UpdateBotInput {
   instructions?: string;
   memory?: string;
   inheritSharedRules?: boolean;
+  inheritSharedTriggers?: boolean;
 }
 
 export type ResolveBotResult =
@@ -486,14 +492,64 @@ const BOT_OWNED_ENTRIES = [
   "session",
 ];
 
+const DEFAULT_MUTATION_LOCK_TIMEOUT_MS = 2_000;
+const MUTATION_LOCK_POLL_MS = 15;
+const SLEEP_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(SLEEP_WAIT_ARRAY, 0, 0, ms);
+}
+
 export class BotStore {
   private readonly tombstones = new Set<string>();
+  private readonly mutationLockDeps?: LockDeps;
+  private readonly mutationLockTimeoutMs: number;
+  private mutationLocks?: BotLockManager;
 
   constructor(
     readonly agentDir: string,
     private readonly now: () => number = Date.now,
     private readonly onCorrupt?: (message: string) => void,
-  ) {}
+    options: { lockDeps?: LockDeps; mutationLockTimeoutMs?: number } = {},
+  ) {
+    this.mutationLockDeps = options.lockDeps;
+    this.mutationLockTimeoutMs = options.mutationLockTimeoutMs ?? DEFAULT_MUTATION_LOCK_TIMEOUT_MS;
+  }
+
+  private getMutationLocks(): BotLockManager {
+    if (!this.mutationLocks) {
+      this.mutationLocks = new BotLockManager({ now: this.now, ...this.mutationLockDeps });
+    }
+    return this.mutationLocks;
+  }
+
+  /**
+   * Serializes read-check-commit mutations on shared fleet state (`_shared/triggers.json`,
+   * bot roster identity) across concurrent Pi sessions via atomic link locks with bounded wait.
+   */
+  private withSharedLock<T>(lockName: string, fn: () => T): T {
+    const lockPath = join(this.paths().sharedStateDir, `.${lockName}.lock`);
+    const locks = this.getMutationLocks();
+    const deadline = Date.now() + this.mutationLockTimeoutMs;
+
+    while (true) {
+      const acquired = locks.acquire(lockPath);
+      if (acquired.ok) {
+        try {
+          return fn();
+        } finally {
+          locks.release(lockPath);
+        }
+      }
+      if (Date.now() >= deadline) {
+        const who = "holder" in acquired ? `PID ${acquired.holder.pid}` : "another active session";
+        throw new ValidationError(
+          `Timed out waiting for shared ${lockName} lock (held by ${who}). Retry shortly.`,
+        );
+      }
+      sleepSyncMs(MUTATION_LOCK_POLL_MS);
+    }
+  }
 
   paths(): BotPaths {
     return getBotPaths(this.agentDir);
@@ -566,9 +622,9 @@ export class BotStore {
     const trimmed = query.trim();
     if (!trimmed) return { kind: "none" };
     const all = this.listConfigs();
-    const byId = all.find((b) => b.id === trimmed);
-    if (byId) return { kind: "exact", bot: byId };
     const lower = trimmed.toLowerCase();
+    const byId = all.find((b) => b.id.toLowerCase() === lower);
+    if (byId) return { kind: "exact", bot: byId };
     const byExactName = all.filter((b) => b.name.toLowerCase() === lower);
     if (byExactName.length === 1) return { kind: "exact", bot: byExactName[0]! };
     if (byExactName.length > 1) return { kind: "ambiguous", matches: byExactName };
@@ -611,6 +667,7 @@ export class BotStore {
         errorStreak: typeof parsed.errorStreak === "number" && Number.isFinite(parsed.errorStreak) ? parsed.errorStreak : 0,
         ...(typeof parsed.lastError === "string" ? { lastError: parsed.lastError } : {}),
         ...(typeof parsed.pausedForErrors === "boolean" ? { pausedForErrors: parsed.pausedForErrors } : {}),
+        ...(typeof parsed.completedRunAt === "string" ? { completedRunAt: parsed.completedRunAt } : {}),
         ...(isPlainObject(parsed.scriptState) ? { scriptState: parsed.scriptState } : {}),
         history: Array.isArray(parsed.history) ? parsed.history.slice(-MAX_TRIGGER_HISTORY) : [],
       };
@@ -645,12 +702,19 @@ export class BotStore {
   }
 
   listSummaries(locks: BotLockManager): BotSummary[] {
+    let sharedTriggers: BotTrigger[] = [];
+    try {
+      sharedTriggers = this.readSharedTriggers();
+    } catch (error) {
+      this.onCorrupt?.(error instanceof Error ? error.message : String(error));
+    }
     return this.listConfigs().map((config) => {
       const bp = this.botPaths(config.id);
       const lock = locks.inspect(bp.lock);
+      const effective = this.getEffectiveTriggers(config.id, sharedTriggers);
       let pausedTriggerCount = 0;
-      for (const t of config.triggers) {
-        const st = this.readTriggerState(config.id, t.id);
+      for (const entry of effective) {
+        const st = this.readTriggerState(config.id, entry.trigger.id);
         if (st.pausedForErrors) pausedTriggerCount++;
       }
       return {
@@ -658,6 +722,7 @@ export class BotStore {
         active: lock.locked,
         ...(lock.locked && lock.holder ? { lockPid: lock.holder.pid } : {}),
         inboxCount: this.countInbox(config.id),
+        effectiveTriggerCount: effective.length,
         pausedTriggerCount,
         tombstoned: this.tombstones.has(config.id),
       };
@@ -768,8 +833,23 @@ export class BotStore {
     return botRules;
   }
 
-  readSharedDefaultTriggers(): BotTrigger[] {
-    const file = this.paths().sharedDefaultTriggers;
+  private parseTriggerList(raw: unknown, sourceLabel: string): BotTrigger[] {
+    if (!Array.isArray(raw)) {
+      throw new ValidationError(`${sourceLabel} must be a JSON array of trigger definitions.`);
+    }
+    const triggers = raw.map(parseTrigger);
+    const seen = new Set<string>();
+    for (const t of triggers) {
+      if (seen.has(t.id)) {
+        throw new ValidationError(`Duplicate trigger id "${t.id}" in ${sourceLabel}.`);
+      }
+      seen.add(t.id);
+    }
+    return triggers;
+  }
+
+  readSharedTriggers(): BotTrigger[] {
+    const file = this.paths().sharedTriggers;
     if (!existsSync(file)) return [];
     let raw: unknown;
     try {
@@ -777,18 +857,94 @@ export class BotStore {
     } catch (error) {
       throw new ValidationError(`Invalid JSON in ${file}: ${(error as Error).message}`);
     }
-    if (!Array.isArray(raw)) {
-      throw new ValidationError(`${file} must be a JSON array of trigger definitions.`);
-    }
-    const triggers = raw.map(parseTrigger);
-    const seen = new Set<string>();
-    for (const t of triggers) {
-      if (seen.has(t.id)) {
-        throw new ValidationError(`Duplicate trigger id "${t.id}" in ${file}.`);
+    return this.parseTriggerList(raw, file);
+  }
+
+  writeSharedTriggers(triggers: readonly BotTrigger[]): BotTrigger[] {
+    return this.withSharedLock("shared-triggers", () => {
+      const file = this.paths().sharedTriggers;
+      const validated = this.parseTriggerList(triggers, file);
+      this.ensureShared();
+      writeJsonAtomic(file, validated);
+      return validated;
+    });
+  }
+
+  /**
+   * Owning serialized read-modify-write helper for `_shared/triggers.json`.
+   * Re-reads the latest file strictly inside `_shared/state/.shared-triggers.lock` so concurrent
+   * bot sessions cannot silently clobber each other's shared trigger updates.
+   */
+  mutateSharedTriggers<T>(
+    mutator: (current: BotTrigger[]) => { triggers: readonly BotTrigger[]; result: T } | { unchanged: true; result: T },
+  ): T {
+    return this.withSharedLock("shared-triggers", () => {
+      const current = this.readSharedTriggers();
+      const outcome = mutator([...current]);
+      if ("unchanged" in outcome) {
+        return outcome.result;
       }
-      seen.add(t.id);
+      const file = this.paths().sharedTriggers;
+      const validated = this.parseTriggerList(outcome.triggers, file);
+      this.ensureShared();
+      writeJsonAtomic(file, validated);
+      return outcome.result;
+    });
+  }
+
+  getEffectiveTriggers(botId: string, preloadedShared?: readonly BotTrigger[]): EffectiveTrigger[] {
+    const cfg = this.requireConfig(botId);
+    if (cfg.inheritSharedTriggers === false) {
+      return cfg.triggers.map((trigger) => ({ trigger, source: "bot", overridesShared: false }));
     }
-    return triggers;
+    const shared = preloadedShared ?? this.readSharedTriggers();
+    const sharedIds = new Set(shared.map((t) => t.id));
+    const botIds = new Set(cfg.triggers.map((t) => t.id));
+    const botEntries: EffectiveTrigger[] = cfg.triggers.map((trigger) => ({
+      trigger,
+      source: "bot",
+      overridesShared: sharedIds.has(trigger.id),
+    }));
+    const sharedEntries: EffectiveTrigger[] = shared
+      .filter((t) => !botIds.has(t.id))
+      .map((trigger) => ({
+        trigger,
+        source: "shared",
+        overridesShared: false,
+      }));
+    return [...botEntries, ...sharedEntries];
+  }
+
+  /**
+   * Enforces case-insensitive uniqueness across all bots' `id` and `name` (`trim().toLowerCase()`).
+   * Pass `excludeBotId` on update so a bot may keep or re-case its own `name` (e.g. "ops" -> "OPS").
+   */
+  private assertUniqueBotIdentity(candidateId: string, candidateName: string, excludeBotId?: string): void {
+    const normId = candidateId.trim().toLowerCase();
+    const normName = candidateName.trim().toLowerCase();
+    for (const other of this.listConfigs()) {
+      if (excludeBotId && other.id === excludeBotId) continue;
+      const otherId = other.id.trim().toLowerCase();
+      const otherName = other.name.trim().toLowerCase();
+      if (normId === otherId) {
+        throw new ValidationError(`Bot "${candidateId}" already exists (conflicts with "${other.name}" (${other.id})).`);
+      }
+      if (normId === otherName) {
+        throw new ValidationError(
+          `Bot id "${candidateId}" collides with existing bot "${other.name}" (${other.id}). Pick a unique id.`,
+        );
+      }
+      if (normName === otherName) {
+        throw new ValidationError(
+          `Bot name "${candidateName}" is already used by bot "${other.name}" (${other.id}). Pick a unique name.`,
+        );
+      }
+      if (normName === otherId) {
+        throw new ValidationError(
+          `Bot name "${candidateName}" collides with existing bot id "${other.id}" ("${other.name}"). Pick a unique name.`,
+        );
+      }
+    }
   }
 
   createBot(input: CreateBotInput): BotConfig {
@@ -806,95 +962,138 @@ export class BotStore {
     }
     const model = input.model !== undefined && input.model !== "" ? assertNonEmptyString(input.model, "model") : undefined;
     const thinking = input.thinking !== undefined ? assertThinkingLevel(input.thinking) : undefined;
-    const inheritSharedRules = input.inheritSharedRules ?? true;
+    const inheritSharedRules = assertOptionalBoolean(input.inheritSharedRules, "inheritSharedRules") ?? true;
+    const inheritSharedTriggers = assertOptionalBoolean(input.inheritSharedTriggers, "inheritSharedTriggers") ?? true;
 
     this.ensureShared();
-    const defaultTriggers = this.readSharedDefaultTriggers();
     const bp = this.botPaths(id);
-    if (existsSync(bp.config)) {
-      throw new ValidationError(`Bot "${id}" already exists.`);
-    }
+    return this.withSharedLock("roster", () => {
+      if (existsSync(bp.config)) {
+        throw new ValidationError(`Bot "${id}" already exists.`);
+      }
+      this.assertUniqueBotIdentity(id, name);
 
-    mkdirSync(bp.dir, { recursive: true });
-    mkdirSync(bp.inboxDir, { recursive: true });
-    mkdirSync(bp.stateDir, { recursive: true });
-    mkdirSync(bp.triggersDir, { recursive: true });
+      mkdirSync(bp.dir, { recursive: true });
+      mkdirSync(bp.inboxDir, { recursive: true });
+      mkdirSync(bp.stateDir, { recursive: true });
+      mkdirSync(bp.triggersDir, { recursive: true });
 
-    const nowIso = new Date(this.now()).toISOString();
-    const config: BotConfig = {
-      schemaVersion: SCHEMA_VERSION,
-      id,
-      name,
-      role,
-      cwd,
-      ...(model !== undefined ? { model } : {}),
-      ...(thinking !== undefined ? { thinking } : {}),
-      inheritSharedRules,
-      triggers: defaultTriggers,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
+      const nowIso = new Date(this.now()).toISOString();
+      const config: BotConfig = {
+        schemaVersion: SCHEMA_VERSION,
+        id,
+        name,
+        role,
+        cwd,
+        ...(model !== undefined ? { model } : {}),
+        ...(thinking !== undefined ? { thinking } : {}),
+        inheritSharedRules,
+        inheritSharedTriggers,
+        triggers: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
 
-    writeJsonAtomic(bp.config, config);
-    const instructionsText = input.instructions !== undefined ? input.instructions : `# ${name}\n\nRole: ${role}\n`;
-    writeFileAtomic(bp.instructions, instructionsText);
-    writeFileAtomic(bp.memory, input.memory !== undefined ? input.memory : "");
-    initPiSessionFile(bp.session, cwd);
-    return config;
+      writeJsonAtomic(bp.config, config);
+      const instructionsText = input.instructions !== undefined ? input.instructions : `# ${name}\n\nRole: ${role}\n`;
+      writeFileAtomic(bp.instructions, instructionsText);
+      writeFileAtomic(bp.memory, input.memory !== undefined ? input.memory : "");
+      initPiSessionFile(bp.session, cwd);
+      return config;
+    });
   }
 
   updateBot(botId: string, patch: UpdateBotInput, locks?: BotLockManager): BotConfig {
-    const current = this.requireConfig(botId);
-    const bp = this.botPaths(current.id);
+    return this.withSharedLock("roster", () => {
+      const current = this.requireConfig(botId);
+      const bp = this.botPaths(current.id);
 
-    const nextCwd = patch.cwd !== undefined ? resolve(assertNonEmptyString(patch.cwd, "cwd")) : current.cwd;
-    if (patch.cwd !== undefined && (!existsSync(nextCwd) || !statSync(nextCwd).isDirectory())) {
-      throw new ValidationError(`Working directory "${nextCwd}" does not exist or is not a directory.`);
-    }
+      const nextCwd = patch.cwd !== undefined ? resolve(assertNonEmptyString(patch.cwd, "cwd")) : current.cwd;
+      if (patch.cwd !== undefined && (!existsSync(nextCwd) || !statSync(nextCwd).isDirectory())) {
+        throw new ValidationError(`Working directory "${nextCwd}" does not exist or is not a directory.`);
+      }
 
-    const nextModel =
-      patch.model === null
-        ? undefined
-        : patch.model !== undefined
-          ? assertNonEmptyString(patch.model, "model")
-          : current.model;
-    const nextThinking =
-      patch.thinking === null
-        ? undefined
-        : patch.thinking !== undefined
-          ? assertThinkingLevel(patch.thinking)
-          : current.thinking;
+      const nextModel =
+        patch.model === null
+          ? undefined
+          : patch.model !== undefined
+            ? assertNonEmptyString(patch.model, "model")
+            : current.model;
+      const nextThinking =
+        patch.thinking === null
+          ? undefined
+          : patch.thinking !== undefined
+            ? assertThinkingLevel(patch.thinking)
+            : current.thinking;
+      const nextInheritSharedRules =
+        patch.inheritSharedRules !== undefined
+          ? assertOptionalBoolean(patch.inheritSharedRules, "inheritSharedRules") ?? true
+          : current.inheritSharedRules;
+      const nextInheritSharedTriggers =
+        patch.inheritSharedTriggers !== undefined
+          ? assertOptionalBoolean(patch.inheritSharedTriggers, "inheritSharedTriggers") ?? true
+          : (current.inheritSharedTriggers ?? true);
 
-    const updated: BotConfig = {
-      ...current,
-      name: patch.name !== undefined ? assertNonEmptyString(patch.name, "name") : current.name,
-      role: patch.role !== undefined ? assertNonEmptyString(patch.role, "role") : current.role,
-      cwd: nextCwd,
-      ...(nextModel !== undefined ? { model: nextModel } : {}),
-      ...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
-      inheritSharedRules: patch.inheritSharedRules !== undefined ? Boolean(patch.inheritSharedRules) : current.inheritSharedRules,
-      updatedAt: new Date(this.now()).toISOString(),
-    };
-    if (nextModel === undefined) delete updated.model;
-    if (nextThinking === undefined) delete updated.thinking;
+      const nextName = patch.name !== undefined ? assertNonEmptyString(patch.name, "name") : current.name;
+      this.assertUniqueBotIdentity(current.id, nextName, current.id);
 
-    writeJsonAtomic(bp.config, updated);
-    if (patch.cwd !== undefined && (!locks || !locks.heldByOther(bp.lock).held)) {
-      syncSessionHeaderCwd(bp.session, nextCwd);
-    }
-    if (patch.instructions !== undefined) {
-      writeFileAtomic(bp.instructions, patch.instructions);
-    }
-    if (patch.memory !== undefined) {
-      writeFileAtomic(bp.memory, patch.memory);
-    }
-    return updated;
+      const updated: BotConfig = {
+        ...current,
+        name: nextName,
+        role: patch.role !== undefined ? assertNonEmptyString(patch.role, "role") : current.role,
+        cwd: nextCwd,
+        ...(nextModel !== undefined ? { model: nextModel } : {}),
+        ...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
+        inheritSharedRules: nextInheritSharedRules,
+        inheritSharedTriggers: nextInheritSharedTriggers,
+        updatedAt: new Date(this.now()).toISOString(),
+      };
+      if (nextModel === undefined) delete updated.model;
+      if (nextThinking === undefined) delete updated.thinking;
+
+      writeJsonAtomic(bp.config, updated);
+      if (patch.cwd !== undefined && (!locks || !locks.heldByOther(bp.lock).held)) {
+        syncSessionHeaderCwd(bp.session, nextCwd);
+      }
+      if (patch.instructions !== undefined) {
+        writeFileAtomic(bp.instructions, patch.instructions);
+      }
+      if (patch.memory !== undefined) {
+        writeFileAtomic(bp.memory, patch.memory);
+      }
+      return updated;
+    });
   }
 
   saveBotConfig(config: BotConfig): BotConfig {
-    const validated = parseBotConfig({ ...config, updatedAt: new Date(this.now()).toISOString() });
-    writeJsonAtomic(this.botPaths(validated.id).config, validated);
-    return validated;
+    return this.withSharedLock("roster", () => {
+      const validated = parseBotConfig({ ...config, updatedAt: new Date(this.now()).toISOString() });
+      this.assertUniqueBotIdentity(validated.id, validated.name, validated.id);
+      writeJsonAtomic(this.botPaths(validated.id).config, validated);
+      return validated;
+    });
+  }
+
+  /**
+   * Owning serialized read-modify-write helper for `<bot>/bot.json`.
+   * Re-reads the latest `bot.json` strictly inside `_shared/state/.roster.lock` so concurrent
+   * `updateBot`, `bot_trigger`, `/bots`, and `once` completion writes never clobber each other.
+   */
+  mutateBotConfig<T>(
+    botId: string,
+    mutator: (current: BotConfig) => { config: BotConfig; result: T } | { unchanged: true; result: T },
+  ): T {
+    return this.withSharedLock("roster", () => {
+      const current = this.requireConfig(botId);
+      const outcome = mutator({ ...current, triggers: [...current.triggers] });
+      if ("unchanged" in outcome) {
+        return outcome.result;
+      }
+      const validated = parseBotConfig({ ...outcome.config, id: current.id, updatedAt: new Date(this.now()).toISOString() });
+      this.assertUniqueBotIdentity(validated.id, validated.name, validated.id);
+      writeJsonAtomic(this.botPaths(validated.id).config, validated);
+      return outcome.result;
+    });
   }
 
   /**

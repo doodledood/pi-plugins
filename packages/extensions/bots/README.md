@@ -55,7 +55,7 @@ Prime Agent (deliberately ref-less so `prime-agent package update` keeps trackin
 | Command | What it does |
 | --- | --- |
 | `/resume_bot [name\|id]` | Switch the current Pi session into that bot's ongoing `session.jsonl` (and working directory). Opens an interactive picker when called with no argument or an ambiguous query. |
-| `/bots` | Interactive TUI panel to browse all bots, inspect active/offline state, triggers, worker sessions, and rules, create or edit bots, open bot or worker sessions, and delete bots (with target-named confirmation). |
+| `/bots` | Interactive TUI panel to browse all bots, inspect active/offline state, effective triggers (bot + shared), worker sessions, and rules, create or edit bots, open bot or worker sessions, manage shared rules and triggers, and delete bots (with target-named confirmation). |
 
 In an active bot session, Pi's status bar shows a quiet badge (`bot:<name>`, plus active worker count `<N>w` and paused-trigger alerts `<N>!` when non-zero). Non-bot Pi sessions are completely untouched: no bot system prompt, no rule checks, no status badge, and no MCP approval interception.
 
@@ -63,8 +63,8 @@ In an active bot session, Pi's status bar shows a quiet badge (`bot:<name>`, plu
 
 Every setup and lifecycle action available in `/bots` is also exposed to bots through five schema-enforcing tools — so an autonomous `builder` bot can spin up, configure, wire triggers for, message, and delete specialist bots on its own:
 
-- **`bot_manage`** (`list | get | create | update | delete`) — validates schemas and IDs, initializes `bot.json`, `INSTRUCTIONS.md`, `MEMORY.md`, and a valid Pi v3 `session.jsonl` with the configured `cwd`, and refuses to delete a bot locked by another live Pi session.
-- **`bot_trigger`** (`list | add | update | remove | run_now`) — manages 5-field `cron`, `interval`, `once`, deterministic shell `command` (`exit` / `changed` SHA-256), and `.mjs` `script` triggers (with `ctx.mcp.call`, `ctx.sendToBot`, `ctx.listBots`, `ctx.botsRoot`, `ctx.manual`/`ctx.force`, native ESM live hot-reload, and optional `fleetLease: true` single-runner failover across open bots); reloads live timers immediately (including across sessions when `bot.json` changes on disk).
+- **`bot_manage`** (`list | get | create | update | delete`) — validates schemas, IDs, and case-insensitive uniqueness across all bots' `id` and `name`, initializes `bot.json` (with `inheritSharedRules` and `inheritSharedTriggers` defaulting to `true` and `triggers: []`), `INSTRUCTIONS.md`, `MEMORY.md`, and a valid Pi v3 `session.jsonl` with the configured `cwd`, and refuses to delete a bot locked by another live Pi session.
+- **`bot_trigger`** (`list | add | update | remove | run_now`) — manages 5-field `cron`, `interval`, `once`, deterministic shell `command` (`exit` / `changed` SHA-256), and `.mjs` `script` triggers (with `ctx.mcp.call`, `ctx.sendToBot`, `ctx.listBots`, `ctx.botsRoot`, `ctx.manual`/`ctx.force`, native ESM live hot-reload, and optional `fleetLease: true` single-runner failover across open bots) on either `scope: "bot"` (default; bot-local triggers and overrides in `bot.json`) or `scope: "shared"` (`_shared/triggers.json`, live-inherited by every bot unless `inheritSharedTriggers: false`). Reloads live timers immediately (and within 1 second across other open tabs when `bot.json` or `_shared/triggers.json` changes on disk); `run_now` runs any effective trigger (including inherited shared triggers) on the active bot.
 - **`bot_rule`** (`list | add | remove | propose | set_policy`) — manages `allow` / `ask` / `deny` rules (including optional ISO-8601 UTC `expiresAt` temporary rules) plus `defaultEffect` and `allowSelfRuleEdit` on both per-bot and `_shared` scopes.
 - **`bot_message`** (`{ to, message, replyTo? }`) — sends atomic messages to any peer bot's `inbox/` (delivered live if open, or queued in chronological order until opened). No artificial hop limit or cooldown; loop etiquette lives in editable `_shared/INSTRUCTIONS.md`.
 - **`bot_session`** (`start | send | respond | list | read | abort | stop | resume`) — spawns and orchestrates real persisted `pi --mode rpc --session` worker sessions stored as sidecar sessions under `<bot>/session/workers/<workerId>.jsonl` (so session-tree cost accounting such as `simple-statusline` counts worker spend automatically). Streams `done`, `needs_input` (including `ask_user_question` dialogs), `problem`, `paused`, and `quiet` events back to the bot; cleanly shuts down child processes on parent exit while preserving `.jsonl` files on disk for later `resume`.
@@ -83,9 +83,10 @@ All state lives under `$PI_CODING_AGENT_DIR/bots/` (default `~/.pi/agent/bots/`)
                              # bot_session + /figure-out / /auto defaults when manifest-dev exists)
     rules.json               # Shared baseline policy (defaultEffect, allowSelfRuleEdit, rules[])
     MEMORY.md                # Durable shared facts across all bots (auto-injected into prompt)
-    default-triggers.json    # Optional JSON array of BotTrigger specs auto-seeded onto newly created bots
+    triggers.json            # Optional JSON array of BotTrigger specs live-inherited by all bots
+                             # (unless a bot sets inheritSharedTriggers: false or overrides by id)
   <bot-id>/
-    bot.json                 # Schema-validated bot metadata and triggers[] (schemaVersion: 1)
+    bot.json                 # Schema-validated bot metadata and bot-local triggers[] (schemaVersion: 1)
     INSTRUCTIONS.md          # Bot-specific responsibilities and operating guidance
     MEMORY.md                # Bot-specific durable memory (auto-injected; optional memory/*.md read on demand)
     rules.json               # Optional per-bot rule overrides (evaluated before _shared/rules.json)
@@ -97,7 +98,7 @@ All state lives under `$PI_CODING_AGENT_DIR/bots/` (default `~/.pi/agent/bots/`)
     session/workers/*.jsonl  # Persisted sidecar Pi sessions spawned via bot_session
 ```
 
-Changes to `INSTRUCTIONS.md`, `_shared/INSTRUCTIONS.md`, `MEMORY.md`, `_shared/MEMORY.md`, `bot.json` (`name`, `role`, `model`, `thinking`, `triggers`), `rules.json`, `.mjs` triggers, or the peer bot roster are picked up automatically without `/reload` (including when a bot edits itself). Whenever nothing on disk changed, the system prompt remains byte-identical across consecutive turns — never carrying per-turn timestamps or volatile counts — so provider prompt caches stay intact. Changing `cwd` applies immediately to new `bot_session` workers and triggers, and takes effect for the active tab's built-in file/shell tools on the next `/resume_bot` or `/reload`.
+Changes to `INSTRUCTIONS.md`, `_shared/INSTRUCTIONS.md`, `MEMORY.md`, `_shared/MEMORY.md`, `bot.json` (`name`, `role`, `model`, `thinking`, `inheritSharedTriggers`, `triggers`), `_shared/triggers.json`, `rules.json`, `.mjs` triggers, or the peer bot roster are picked up automatically without `/reload` (including when a bot edits itself; `_shared/triggers.json` edits reload across every open bot tab within 1 second). Relative `scriptPath` entries resolve against `<bot>/triggers/` for bot-local triggers and `_shared/` for shared triggers (absolute paths work for both). Whenever nothing on disk changed, the system prompt remains byte-identical across consecutive turns — never carrying per-turn timestamps or volatile counts — so provider prompt caches stay intact. Changing `cwd` applies immediately to new `bot_session` workers and triggers, and takes effect for the active tab's built-in file/shell tools on the next `/resume_bot` or `/reload`.
 
 Single-instance guarantee: opening a bot acquires an atomic link-published `<bot-id>/.lock` (`pid` + process start time + instance ID). Only one active Pi session per bot can run at a time on a machine; stale locks from crashed processes are reclaimed automatically, while a second live tab is refused cleanly so two tabs never race on `session.jsonl` or duplicate triggers. Every `/resume_bot <name|id>` always resumes that bot's single continuous `session.jsonl`.
 

@@ -69,7 +69,7 @@ Keep the fleet small — triggers and live `bot_message` delivery only run while
 - **Do NOT create a bot** for one-off tasks, single PRs, or raw research/coding workload — use a local **`bot_session`** worker instead.
 - **Setup hygiene when creating a bot:**
   - Write a sharp, distinct `role` in `bot.json` (used automatically by `slack-inbox` and `slack-self-dm` routing).
-  - Shared triggers auto-seed from `_shared/default-triggers.json` — do not hand-copy them.
+  - Shared triggers are live-inherited from `_shared/triggers.json` — do not hand-copy them into `bot.json` (manage shared triggers via `bot_trigger` with `scope: "shared"`, and use `scope: "bot"` only for bot-specific triggers or overrides).
   - Add a `routingHints.<id>` entry in `_shared/slack-inbox.config.json` if the bot owns specific Slack channels or topics.
   - For temporary effort bots, state the retirement condition in `INSTRUCTIONS.md` and propose `bot_manage delete <id>` once shipped.
 - **Proactive high-signal setup suggestions (ask first):** When any bot spots a genuinely recurring manual step, missing watch/trigger, or instruction/rule gap, pitch a concise proposal to the owner and wait for approval before changing triggers or rules.
@@ -77,4 +77,4 @@ Keep the fleet small — triggers and live `bot_message` delivery only run while
 ## Multi-bot collaboration & live self-updates
 
 - Use `bot_message` to collaborate or hand off domain work. Stop replying once a question is settled, and escalate unresolved disagreements or blockers to the owner.
-- Edits to `INSTRUCTIONS.md`, `_shared/INSTRUCTIONS.md`, `MEMORY.md`, `bot.json`, `rules.json`, and `triggers/` apply automatically without `/reload` (the prompt stays cache-identical whenever nothing changed on disk).
+- Edits to `INSTRUCTIONS.md`, `_shared/INSTRUCTIONS.md`, `MEMORY.md`, `bot.json`, `_shared/triggers.json`, `rules.json`, and `triggers/` apply automatically without `/reload` (the prompt stays cache-identical whenever nothing changed on disk).

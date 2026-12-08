@@ -22,6 +22,7 @@ import {
   ValidationError,
   type BotConfig,
   type BotTrigger,
+  type EffectiveTrigger,
   type TriggerRunRecord,
 } from "./types.ts";
 
@@ -144,6 +145,15 @@ export function computeScriptReloadToken(scriptFile: string): string {
     // Fall back to entry file stat alone.
   }
   return `${maxMtime}-${totalSize}`;
+}
+
+function fileStatStamp(filePath: string): string {
+  try {
+    const st = statSync(filePath);
+    return `${st.mtimeMs}:${st.size}:${st.ino}`;
+  } catch {
+    return "missing";
+  }
 }
 
 function sha256(text: string): string {
@@ -340,8 +350,10 @@ export class TriggerScheduler {
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
   private lastTickAt: number;
-  private lastConfigMtimeMs = 0;
+  private lastConfigStat = "";
+  private lastSharedTriggersStat = "";
   private lastConfig: BotConfig | undefined;
+  private lastEffectiveTriggers: EffectiveTrigger[] = [];
   private lastSyncError: string | undefined;
   private nextRunAt = new Map<string, ScheduledSlot>();
   private inFlight = new Set<string>();
@@ -392,7 +404,8 @@ export class TriggerScheduler {
   }
 
   reload(): void {
-    this.lastConfigMtimeMs = 0;
+    this.lastConfigStat = "";
+    this.lastSharedTriggersStat = "";
     this.syncFromDisk(false, false);
   }
 
@@ -402,13 +415,17 @@ export class TriggerScheduler {
     this.onNotify("warning", message);
   }
 
-  private computeNextSlot(trigger: BotTrigger, fromMs: number): number | undefined {
+  private computeNextSlot(entry: EffectiveTrigger, fromMs: number): number | undefined {
+    const { trigger, source } = entry;
     if (!trigger.enabled) return undefined;
     const state = this.store.readTriggerState(this.botId, trigger.id);
     if (state.pausedForErrors) return undefined;
 
     if (trigger.kind === "once") {
       if (trigger.completedAt) return undefined;
+      if (source === "shared" && !trigger.fleetLease && state.completedRunAt === trigger.runAt) {
+        return undefined;
+      }
       const target = Date.parse(trigger.runAt);
       if (Number.isNaN(target)) return undefined;
       return target < fromMs - 60_000 ? undefined : target;
@@ -423,44 +440,86 @@ export class TriggerScheduler {
     return undefined;
   }
 
-  private syncFromDisk(forceRescheduleAll: boolean, notifyConfigChange = false): BotConfig | undefined {
+  private syncFromDisk(
+    forceRescheduleAll: boolean,
+    notifyConfigChange = false,
+  ): { cfg: BotConfig; triggers: EffectiveTrigger[] } | undefined {
     const bp = this.store.botPaths(this.botId);
-    let mtime = 0;
-    try {
-      mtime = statSync(bp.config).mtimeMs;
-    } catch {
-      return undefined;
+    const configStat = fileStatStamp(bp.config);
+    if (configStat === "missing") return undefined;
+    const sharedStat = fileStatStamp(this.store.paths().sharedTriggers);
+
+    // Short-circuit BEFORE reading/parsing bot.json or _shared/triggers.json on unchanged stat
+    // stamps (avoids 1 Hz disk reads while catching same-ms atomic writes via mtime+size+inode).
+    if (
+      !forceRescheduleAll &&
+      this.lastConfig &&
+      configStat === this.lastConfigStat &&
+      sharedStat === this.lastSharedTriggersStat
+    ) {
+      return { cfg: this.lastConfig, triggers: this.lastEffectiveTriggers };
     }
 
-    // Short-circuit BEFORE reading/parsing bot.json on unchanged mtime (avoids 1 Hz disk reads).
-    if (!forceRescheduleAll && this.lastConfig && mtime === this.lastConfigMtimeMs) {
-      return this.lastConfig;
-    }
+    const configChanged = configStat !== this.lastConfigStat || !this.lastConfig;
+    const sharedChanged = sharedStat !== this.lastSharedTriggersStat;
 
-    let cfg: BotConfig | undefined;
-    try {
-      cfg = this.store.getConfig(this.botId);
-    } catch (error) {
-      this.reportSyncError(`Could not reload triggers for bot "${this.botId}": ${(error as Error).message}`);
-      return this.lastConfig;
+    let cfg: BotConfig | undefined = this.lastConfig;
+    if (configChanged || forceRescheduleAll) {
+      try {
+        cfg = this.store.getConfig(this.botId);
+      } catch (error) {
+        this.reportSyncError(`Could not reload triggers for bot "${this.botId}": ${(error as Error).message}`);
+        return this.lastConfig ? { cfg: this.lastConfig, triggers: this.lastEffectiveTriggers } : undefined;
+      }
+      if (!cfg) return undefined;
     }
     if (!cfg) return undefined;
 
-    const hadPreviousConfig = this.lastConfig !== undefined;
-    this.lastConfigMtimeMs = mtime;
-    this.lastConfig = cfg;
-    this.lastSyncError = undefined;
-    if (notifyConfigChange && hadPreviousConfig) {
-      this.onConfigChanged?.(cfg);
+    let effective: EffectiveTrigger[];
+    try {
+      effective = this.store.getEffectiveTriggers(this.botId);
+    } catch (error) {
+      this.reportSyncError(`Could not reload shared triggers for bot "${this.botId}": ${(error as Error).message}`);
+      if (this.lastConfig) {
+        return { cfg: this.lastConfig, triggers: this.lastEffectiveTriggers };
+      }
+      // Initial start with malformed _shared/triggers.json: still schedule bot-local triggers
+      // while leaving lastSharedTriggersStat unset so fixing the file reloads immediately.
+      effective = cfg.triggers.map((trigger) => ({ trigger, source: "bot" as const, overridesShared: false }));
+      this.lastConfigStat = configStat;
+      this.lastConfig = cfg;
+      this.lastEffectiveTriggers = effective;
+      this.reconcileSchedule(effective, forceRescheduleAll);
+      return { cfg, triggers: effective };
     }
 
+    const hadPreviousConfig = this.lastConfig !== undefined;
+    this.lastConfigStat = configStat;
+    this.lastSharedTriggersStat = sharedStat;
+    this.lastConfig = cfg;
+    this.lastEffectiveTriggers = effective;
+    this.lastSyncError = undefined;
+    if (notifyConfigChange && hadPreviousConfig) {
+      if (configChanged) {
+        this.onConfigChanged?.(cfg);
+      } else if (sharedChanged) {
+        this.onStateChange?.();
+      }
+    }
+
+    this.reconcileSchedule(effective, forceRescheduleAll);
+    return { cfg, triggers: effective };
+  }
+
+  private reconcileSchedule(effective: readonly EffectiveTrigger[], forceRescheduleAll: boolean): void {
     const currentNow = this.now();
-    const activeIds = new Set(cfg.triggers.map((t) => t.id));
+    const activeIds = new Set(effective.map((e) => e.trigger.id));
     for (const oldId of [...this.nextRunAt.keys()]) {
       if (!activeIds.has(oldId)) this.nextRunAt.delete(oldId);
     }
 
-    for (const trigger of cfg.triggers) {
+    for (const entry of effective) {
+      const trigger = entry.trigger;
       if (!trigger.enabled || this.store.readTriggerState(this.botId, trigger.id).pausedForErrors) {
         this.nextRunAt.delete(trigger.id);
         continue;
@@ -469,7 +528,7 @@ export class TriggerScheduler {
       const existing = this.nextRunAt.get(trigger.id);
       if (forceRescheduleAll || !existing || existing.signature !== sig) {
         try {
-          const dueAt = this.computeNextSlot(trigger, currentNow);
+          const dueAt = this.computeNextSlot(entry, currentNow);
           if (dueAt !== undefined) this.nextRunAt.set(trigger.id, { dueAt, signature: sig });
           else this.nextRunAt.delete(trigger.id);
         } catch (error) {
@@ -478,7 +537,6 @@ export class TriggerScheduler {
         }
       }
     }
-    return cfg;
   }
 
   async tick(): Promise<void> {
@@ -488,24 +546,26 @@ export class TriggerScheduler {
       const jump = currentNow - this.lastTickAt;
       this.lastTickAt = currentNow;
 
-      const cfg = this.syncFromDisk(false, true);
-      if (!cfg) return;
+      const synced = this.syncFromDisk(false, true);
+      if (!synced) return;
+      const { cfg, triggers } = synced;
 
       // Sleep-jump protection: skip missed slots rather than storm-replaying stacked crons.
       if (jump > Math.max(this.sleepJumpMs, this.tickMs * 10)) {
-        for (const trigger of cfg.triggers) {
+        for (const entry of triggers) {
           try {
-            const dueAt = this.computeNextSlot(trigger, currentNow);
-            if (dueAt !== undefined) this.nextRunAt.set(trigger.id, { dueAt, signature: scheduleSignature(trigger) });
-            else this.nextRunAt.delete(trigger.id);
+            const dueAt = this.computeNextSlot(entry, currentNow);
+            if (dueAt !== undefined) this.nextRunAt.set(entry.trigger.id, { dueAt, signature: scheduleSignature(entry.trigger) });
+            else this.nextRunAt.delete(entry.trigger.id);
           } catch {
-            this.nextRunAt.delete(trigger.id);
+            this.nextRunAt.delete(entry.trigger.id);
           }
         }
         return;
       }
 
-      for (const trigger of cfg.triggers) {
+      for (const entry of triggers) {
+        const trigger = entry.trigger;
         if (!trigger.enabled) continue;
         const slot = this.nextRunAt.get(trigger.id);
         if (!slot || currentNow < slot.dueAt) continue;
@@ -514,7 +574,7 @@ export class TriggerScheduler {
           this.nextRunAt.delete(trigger.id);
         } else {
           try {
-            const dueAt = this.computeNextSlot(trigger, currentNow);
+            const dueAt = this.computeNextSlot(entry, currentNow);
             if (dueAt !== undefined) this.nextRunAt.set(trigger.id, { dueAt, signature: scheduleSignature(trigger) });
             else this.nextRunAt.delete(trigger.id);
           } catch {
@@ -523,7 +583,7 @@ export class TriggerScheduler {
         }
 
         if (this.inFlight.has(trigger.id)) continue;
-        void this.executeTrigger(cfg, trigger, false);
+        void this.executeTrigger(cfg, entry, false);
       }
     } catch (error) {
       this.reportSyncError(`Trigger scheduler tick error: ${error instanceof Error ? error.message : String(error)}`);
@@ -532,8 +592,9 @@ export class TriggerScheduler {
 
   async runNow(triggerId: string): Promise<TriggerExecutionSummary> {
     const cfg = this.store.requireConfig(this.botId);
-    const trigger = cfg.triggers.find((t) => t.id === triggerId);
-    if (!trigger) throw new ValidationError(`Trigger "${triggerId}" not found on bot "${this.botId}".`);
+    const entry = this.store.getEffectiveTriggers(this.botId).find((e) => e.trigger.id === triggerId);
+    if (!entry) throw new ValidationError(`Trigger "${triggerId}" not found on bot "${this.botId}".`);
+    const trigger = entry.trigger;
     if (this.inFlight.has(trigger.id)) {
       return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "already in flight" };
     }
@@ -541,12 +602,12 @@ export class TriggerScheduler {
     if (st.pausedForErrors || st.errorStreak > 0) {
       this.store.resetTriggerErrorState(this.botId, trigger.id);
     }
-    const res = await this.executeTrigger(cfg, trigger, true);
+    const res = await this.executeTrigger(cfg, entry, true);
     // Restore live schedule if runNow cleared a paused error streak on an enabled trigger
-    // (bot.json mtime did not change, so syncFromDisk's mtime cache would otherwise skip it).
+    // (bot.json/_shared/triggers.json stats did not change, so syncFromDisk's cache would otherwise skip it).
     if (res.outcome !== "error" && trigger.enabled && !this.stopped) {
       try {
-        const dueAt = this.computeNextSlot(trigger, this.now());
+        const dueAt = this.computeNextSlot(entry, this.now());
         if (dueAt !== undefined) {
           this.nextRunAt.set(trigger.id, { dueAt, signature: scheduleSignature(trigger) });
         }
@@ -560,7 +621,13 @@ export class TriggerScheduler {
   private recordHistory(
     trigger: BotTrigger,
     record: TriggerRunRecord,
-    patch: { lastHash?: string | null; error?: string; clearError?: boolean; scriptState?: Record<string, unknown> },
+    patch: {
+      lastHash?: string | null;
+      error?: string;
+      clearError?: boolean;
+      scriptState?: Record<string, unknown>;
+      completedRunAt?: string;
+    },
   ): { pausedNow: boolean } {
     if (this.stopped) return { pausedNow: false };
     const prev = this.store.readTriggerState(this.botId, trigger.id);
@@ -575,6 +642,7 @@ export class TriggerScheduler {
       ...(patch.lastHash === null ? { lastHash: undefined } : patch.lastHash !== undefined ? { lastHash: patch.lastHash } : {}),
       ...(patch.clearError ? { lastError: undefined, pausedForErrors: false } : {}),
       ...(patch.error !== undefined ? { lastError: patch.error, pausedForErrors: pausedNow || prev.pausedForErrors } : {}),
+      ...(patch.completedRunAt !== undefined ? { completedRunAt: patch.completedRunAt } : {}),
       ...(patch.scriptState !== undefined ? { scriptState: patch.scriptState } : {}),
       history: nextHistory,
     };
@@ -618,9 +686,10 @@ export class TriggerScheduler {
 
   private async executeTrigger(
     cfg: BotConfig,
-    trigger: BotTrigger,
+    entry: EffectiveTrigger,
     manual: boolean,
   ): Promise<TriggerExecutionSummary> {
+    const { trigger, source } = entry;
     this.inFlight.add(trigger.id);
     const controller = new AbortController();
     this.activeControllers.add(controller);
@@ -662,18 +731,54 @@ export class TriggerScheduler {
           if (this.stopped || !this.deliver(promptText)) {
             return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "session closed before delivery" };
           }
+          let completedRunAt: string | undefined;
           if (trigger.kind === "once" && !manual) {
-            const fresh = this.store.getConfig(this.botId);
-            if (fresh) {
-              const idx = fresh.triggers.findIndex((t) => t.id === trigger.id);
-              if (idx >= 0 && fresh.triggers[idx]!.kind === "once") {
-                fresh.triggers[idx] = { ...fresh.triggers[idx]!, enabled: false, completedAt: atIso };
-                this.store.saveBotConfig(fresh);
-                this.lastConfig = fresh;
+            if (source === "bot") {
+              try {
+                const updatedCfg = this.store.mutateBotConfig(this.botId, (fresh) => {
+                  const idx = fresh.triggers.findIndex((t) => t.id === trigger.id);
+                  const cur = idx >= 0 ? fresh.triggers[idx] : undefined;
+                  if (
+                    cur &&
+                    cur.kind === "once" &&
+                    cur.enabled &&
+                    cur.runAt === trigger.runAt &&
+                    cur.prompt === trigger.prompt
+                  ) {
+                    fresh.triggers[idx] = { ...cur, enabled: false, completedAt: atIso };
+                    return { config: fresh, result: fresh };
+                  }
+                  return { unchanged: true as const, result: undefined };
+                });
+                if (updatedCfg) this.lastConfig = updatedCfg;
+              } catch {
+                // Bot may have been deleted/tombstoned while trigger was in flight.
               }
+            } else if (trigger.fleetLease) {
+              this.store.mutateSharedTriggers((shared) => {
+                const idx = shared.findIndex((t) => t.id === trigger.id);
+                const cur = idx >= 0 ? shared[idx] : undefined;
+                if (
+                  cur &&
+                  cur.kind === "once" &&
+                  cur.enabled &&
+                  cur.runAt === trigger.runAt &&
+                  cur.prompt === trigger.prompt
+                ) {
+                  shared[idx] = { ...cur, enabled: false, completedAt: atIso };
+                  return { triggers: shared, result: undefined };
+                }
+                return { unchanged: true as const, result: undefined };
+              });
+            } else {
+              completedRunAt = trigger.runAt;
             }
           }
-          this.recordHistory(trigger, { at: atIso, outcome: "woke", durationMs: this.now() - startedAt }, { clearError: true });
+          this.recordHistory(
+            trigger,
+            { at: atIso, outcome: "woke", durationMs: this.now() - startedAt },
+            { clearError: true, ...(completedRunAt !== undefined ? { completedRunAt } : {}) },
+          );
           return { triggerId: trigger.id, outcome: "woke", emittedCount: 1 };
         }
 
@@ -742,7 +847,8 @@ export class TriggerScheduler {
 
         case "script": {
           const bp = this.store.botPaths(this.botId);
-          const scriptFile = isAbsolute(trigger.scriptPath) ? trigger.scriptPath : resolve(join(bp.triggersDir, trigger.scriptPath));
+          const scriptBaseDir = source === "shared" ? this.store.paths().sharedDir : bp.triggersDir;
+          const scriptFile = isAbsolute(trigger.scriptPath) ? trigger.scriptPath : resolve(join(scriptBaseDir, trigger.scriptPath));
           if (!existsSync(scriptFile)) {
             throw new Error(`Trigger script not found: ${scriptFile}`);
           }

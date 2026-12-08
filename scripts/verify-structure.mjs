@@ -307,7 +307,34 @@ const setupBotsDir = join(root, "setup", "bots");
 if (existsSync(setupBotsDir)) {
   const botsReadmePath = join(setupBotsDir, "README.md");
   mustExist(botsReadmePath);
+  mustExist(join(setupBotsDir, "triggers.example.json"));
   const botsReadme = existsSync(botsReadmePath) ? readFileSync(botsReadmePath, "utf8") : "";
+  const actualSetupBotTemplates = walkFiles(setupBotsDir, (p) => p.endsWith(".example.json"))
+    .map((p) => p.slice(setupBotsDir.length + 1))
+    .sort();
+  const expectedSetupBotTemplates = [
+    "rules.example.json",
+    "slack-inbox.config.example.json",
+    "slack-muted.example.json",
+    "triggers.example.json",
+  ];
+  if (JSON.stringify(actualSetupBotTemplates) !== JSON.stringify(expectedSetupBotTemplates)) {
+    errors.push(
+      `setup/bots: template inventory mismatch — expected [${expectedSetupBotTemplates.join(", ")}], found [${actualSetupBotTemplates.join(", ")}]`,
+    );
+  }
+  const triggersExample = readJson(join(setupBotsDir, "triggers.example.json"));
+  if (triggersExample !== undefined) {
+    if (!Array.isArray(triggersExample) || triggersExample.length === 0) {
+      errors.push("setup/bots/triggers.example.json: must be a non-empty JSON array");
+    } else {
+      for (const entry of triggersExample) {
+        if (entry?.kind === "script" && typeof entry.scriptPath === "string" && !entry.scriptPath.startsWith("/")) {
+          mustExist(join(setupBotsDir, entry.scriptPath));
+        }
+      }
+    }
+  }
   for (const full of walkFiles(setupBotsDir, () => true).sort()) {
     const relFromBots = full.slice(setupBotsDir.length + 1);
     if (relFromBots !== "README.md" && !botsReadme.includes(`\`${relFromBots}\``)) {
