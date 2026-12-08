@@ -179,3 +179,57 @@ test("protocol property: randomized acquire/release/crash/PID-reuse sequences pr
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Invariant (docs/adr/20261208-hand-off-live-bot-workers-across-reload.md): atomic same-PID
+// lock rename transfers ownership across reload with zero unlocked gap for competing openers.
+test("transferFrom atomically transfers a live same-PID lock to the reloaded instance while refusing foreign owners", () => {
+  const dir = makeTempDir();
+  try {
+    const lockPath = join(dir, ".lock");
+    const procs = new Map<number, string>([
+      [5001, "Mon Jan 05 00:00:00 2026"],
+      [5002, "Mon Jan 05 00:01:00 2026"],
+    ]);
+    const alive = (pid: number) => procs.has(pid);
+    const startOf = (pid: number): StartReading => {
+      const at = procs.get(pid);
+      return at ? { kind: "started", at } : { kind: "gone" };
+    };
+
+    const prev = new BotLockManager({ pid: 5001, instanceId: "reload-prev", alive, startOf });
+    const next = new BotLockManager({ pid: 5001, instanceId: "reload-next", alive, startOf });
+    const rivalSamePid = new BotLockManager({ pid: 5001, instanceId: "rival-same-pid", alive, startOf });
+    const foreignPid = new BotLockManager({ pid: 5002, instanceId: "foreign-pid", alive, startOf });
+
+    assert.equal(prev.acquire(lockPath).ok, true);
+
+    // Competing same-PID and foreign-PID instances cannot steal lock or hijack transfer.
+    assert.equal(rivalSamePid.acquire(lockPath).ok, false);
+    assert.equal(rivalSamePid.transferFrom(lockPath, "wrong-instance-id").ok, false);
+    assert.equal(foreignPid.transferFrom(lockPath, prev.self.instanceId).ok, false);
+
+    // Legitimate reload successor transfers atomically without releasing lockPath.
+    const transferred = next.transferFrom(lockPath, prev.self.instanceId);
+    assert.equal(transferred.ok, true);
+    const diskAfter = JSON.parse(readFileSync(lockPath, "utf8")) as { pid: number; instanceId: string };
+    assert.equal(diskAfter.pid, 5001);
+    assert.equal(diskAfter.instanceId, "reload-next");
+
+    // Old instance can no longer release the transferred lock, and rivals stay locked out.
+    assert.equal(prev.release(lockPath), false);
+    assert.equal(rivalSamePid.acquire(lockPath).ok, false);
+
+    // Missing or dead-PID lock falls back cleanly to normal acquire.
+    assert.equal(next.release(lockPath), true);
+    const acquiredMissing = rivalSamePid.transferFrom(lockPath, "nonexistent");
+    assert.equal(acquiredMissing.ok, true);
+    assert.equal(rivalSamePid.release(lockPath), true);
+
+    // Dead PID lock is reclaimed cleanly via transferFrom fallback.
+    assert.equal(foreignPid.acquire(lockPath).ok, true);
+    procs.delete(5002);
+    assert.equal(next.transferFrom(lockPath, "reload-prev").ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

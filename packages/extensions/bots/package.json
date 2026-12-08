@@ -1,6 +1,6 @@
 {
   "name": "@doodledood/pi-bots",
-  "version": "0.12.2",
+  "version": "0.13.0",
   "type": "module",
   "description": "Self-contained autonomous local Pi bots: ongoing per-bot sessions, local instructions and memory, flexible allow/ask/deny rules, crons and zero-token deterministic triggers, two-way bot-to-bot messaging, and managed persisted Pi worker sessions.",
   "license": "MIT",

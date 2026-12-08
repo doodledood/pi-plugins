@@ -47,4 +47,5 @@
 | 2026-11-09 | [Add models Pi's catalog does not ship yet through models.json, not alias fields](20261109-add-catalog-lagging-models-through-models-json.md) | Accepted | setup |
 | 2026-12-07 | [Allow direct checker bootstrap extensions in goal-controller config](20261207-allow-direct-checker-bootstrap-extensions.md) | Accepted | goal-controller |
 | 2026-12-07 | [Preserve the parent prompt cache and minimize open latency on BTW forks](20261207-preserve-parent-prompt-cache-on-btw-fork.md) | Accepted | btw |
+| 2026-12-08 | [Hand off live bot workers across `/reload` via cross-module raw-process parking](20261208-hand-off-live-bot-workers-across-reload.md) | Accepted | bots |
 | 2026-12-08 | [Use an in-tab RPC worker console overlay instead of switching sessions](20261208-use-in-tab-rpc-worker-console-overlay.md) | Accepted | bots |

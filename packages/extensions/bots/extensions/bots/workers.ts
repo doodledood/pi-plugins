@@ -8,10 +8,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { StringDecoder } from "node:string_decoder";
-import type { BotLockManager } from "./locks.ts";
+import { BotLockManager } from "./locks.ts";
 import type { DesktopNotifier } from "./notify.ts";
-import { initPiSessionFile, writeJsonAtomic, type BotStore } from "./store.ts";
+import { BotStore, initPiSessionFile, writeJsonAtomic } from "./store.ts";
 import {
   assertNonEmptyString,
   assertThinkingLevel,
@@ -40,8 +39,40 @@ import {
   toJsonObject,
   type StreamingMessageState,
 } from "./worker-protocol.ts";
+import {
+  abortReloadHandoff,
+  attachRebindableLfLineReader,
+  claimReloadHandoff,
+  createReloadHandoffKey,
+  getReloadHandoffRegistry,
+  registerReloadHandoff,
+  RELOAD_HANDOFF_SCHEMA_VERSION,
+  RELOAD_HANDOFF_SYMBOL,
+  runReloadExitCleanupSync,
+  type ParkedBufferedNotification,
+  type ParkedReloadHandoff,
+  type ParkedWorker,
+  type ParkForReloadOptions,
+  type RebindableLineSink,
+} from "./worker-reload.ts";
 
 export { applyRpcMessageUpdate, parseAgentMessage, toJsonObject } from "./worker-protocol.ts";
+export {
+  abortReloadHandoff,
+  attachRebindableLfLineReader,
+  claimReloadHandoff,
+  createReloadHandoffKey,
+  getReloadHandoffRegistry,
+  RELOAD_HANDOFF_SCHEMA_VERSION,
+  RELOAD_HANDOFF_SYMBOL,
+  runReloadExitCleanupSync,
+  type ParkedBufferedNotification,
+  type ParkedChildExit,
+  type ParkedReloadHandoff,
+  type ParkedWorker,
+  type ParkForReloadOptions,
+  type RebindableLineSink,
+} from "./worker-reload.ts";
 
 const MAX_STORED_STOPPED_WORKERS = 50;
 const MAX_TRACKED_ACTIVE_TOOLS = 64;
@@ -65,7 +96,7 @@ export interface WorkerCounts {
   active: number;
   /** All currently running RPC child processes (`working + waitingInput + idle`). */
   live: number;
-  /** Sessions that were actively `working` or `waiting_input` when interrupted by reload, shutdown, or crash. */
+  /** Sessions that were actively `working` or `waiting_input` when interrupted by shutdown or crash. */
   interrupted: number;
   stopped: number;
   error: number;
@@ -158,6 +189,9 @@ export interface WorkerSupervisorDeps {
   idleStopMs?: number;
   staleUnlinkMs?: number;
   spawnConfig?: WorkerSpawnConfig;
+  reloadHandoff?: ParkedReloadHandoff;
+  /** Internal safety guard used during detached fallback if another live owner already holds `.lock`. */
+  suppressRegistryWrites?: boolean;
 }
 
 export type WorkerMutationCaller = "bot" | "owner";
@@ -222,6 +256,8 @@ interface PendingRpcRequest {
 interface LiveWorker {
   record: WorkerRecord;
   child: ChildProcess;
+  stdoutReader?: RebindableLineSink;
+  detachChildListeners: () => void;
   pendingRequests: Map<string, PendingRpcRequest>;
   reqSeq: number;
   stopping: boolean;
@@ -303,6 +339,7 @@ function readWorkerRecordsInternal(
     now?: () => number;
     staleUnlinkMs?: number;
     includeStale?: boolean;
+    excludeWorkerIds?: ReadonlySet<string>;
     onCorrupt?: (message: string) => void;
   },
 ): { records: WorkerRecord[]; normalizedFromCrash: boolean } {
@@ -328,6 +365,7 @@ function readWorkerRecordsInternal(
     let normalizedFromCrash = false;
     for (const item of parsed.workers) {
       if (!isPlainObject(item) || typeof item.workerId !== "string" || typeof item.sessionFile !== "string") continue;
+      if (options.excludeWorkerIds?.has(item.workerId)) continue;
       const rawStatus =
         typeof item.status === "string" && VALID_WORKER_STATUSES.has(item.status as WorkerStatus)
           ? (item.status as WorkerStatus)
@@ -497,33 +535,8 @@ export function readSessionMessages(sessionFile: string, maxMessages = MAX_HYDRA
  * using StringDecoder so multi-byte UTF-8 sequences spanning pipe chunks never corrupt.
  */
 export function attachLfLineReader(stream: NodeJS.ReadableStream, onLine: (line: string) => void): () => void {
-  const decoder = new StringDecoder("utf8");
-  let buffer = "";
-  const onData = (chunk: Buffer | string) => {
-    buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
-    let start = 0;
-    let idx: number;
-    while ((idx = buffer.indexOf("\n", start)) !== -1) {
-      let line = buffer.slice(start, idx);
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      start = idx + 1;
-      if (line.length > 0) onLine(line);
-    }
-    buffer = buffer.slice(start);
-  };
-  const onEnd = () => {
-    buffer += decoder.end();
-    let line = buffer;
-    buffer = "";
-    if (line.endsWith("\r")) line = line.slice(0, -1);
-    if (line.length > 0) onLine(line);
-  };
-  stream.on("data", onData);
-  stream.on("end", onEnd);
-  return () => {
-    stream.off("data", onData);
-    stream.off("end", onEnd);
-  };
+  const reader = attachRebindableLfLineReader(stream, onLine);
+  return () => reader.detach();
 }
 
 function formatDialogDelivery(rec: WorkerRecord, dialog: PendingWorkerDialog): string {
@@ -553,13 +566,13 @@ function formatInterruptedUiNotice(workers: readonly WorkerRecord[]): string {
   const count = workers.length;
   const noun = count === 1 ? "worker was" : "workers were";
   const listed = workers.map(formatInterruptedWorkerBrief).join("; ");
-  return `${count} ${noun} interrupted by reload/shutdown: ${listed}. Inspect via /bots or bot_session.`;
+  return `${count} ${noun} interrupted by shutdown/crash: ${listed}. Inspect via /bots or bot_session.`;
 }
 
 function formatInterruptedStartupMessage(workers: readonly WorkerRecord[]): string {
   const lines: string[] = [
-    "[Workers interrupted by reload/shutdown]",
-    "These worker sessions were active when this bot reloaded or shut down and are now stopped (not auto-resumed; transcripts are intact):",
+    "[Workers interrupted by shutdown/crash]",
+    "These worker sessions were active when this bot shut down or crashed and are now stopped (not auto-resumed; transcripts are intact):",
   ];
   for (const rec of workers) {
     const labelPart = rec.label ? ` (${stripControlChars(rec.label)})` : "";
@@ -593,6 +606,7 @@ export class WorkerSupervisor {
   private readonly idleStopMs: number;
   private readonly staleUnlinkMs: number;
   private readonly spawnConfig: WorkerSpawnConfig;
+  private readonly suppressRegistryWrites: boolean;
 
   private readonly live = new Map<string, LiveWorker>();
   private readonly records = new Map<string, WorkerRecord>();
@@ -601,7 +615,11 @@ export class WorkerSupervisor {
   private streamSeq = 0;
   private quietTimer: ReturnType<typeof setInterval> | undefined;
   private startupNotifyTimer: ReturnType<typeof setTimeout> | undefined;
+  private reloadFlushTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingStartupDelivery: { rollback: () => void; settled: boolean } | undefined;
+  private deferredNotifications: ParkedBufferedNotification[] = [];
+  private deferDeliveries = false;
+  private reclaiming = false;
   private surfacedInterruptedOnBoot = false;
   private closed = false;
 
@@ -622,17 +640,146 @@ export class WorkerSupervisor {
     const fastestWindow = positiveWindows.length > 0 ? Math.min(...positiveWindows) : DEFAULT_WORKER_QUIET_MS;
     this.quietCheckMs = deps.quietCheckMs ?? Math.min(30_000, Math.max(25, Math.floor(fastestWindow / 2)));
     this.spawnConfig = deps.spawnConfig ?? {};
+    this.suppressRegistryWrites = deps.suppressRegistryWrites === true;
+
+    const handoff = deps.reloadHandoff;
+    const handedOffIds = handoff ? new Set(handoff.workers.map((w) => w.record.workerId)) : undefined;
     const loaded = readWorkerRecordsInternal(this.store, this.botId, {
       isBotLive: false,
       now: this.now,
       includeStale: true,
+      ...(handedOffIds && handedOffIds.size > 0 ? { excludeWorkerIds: handedOffIds } : {}),
       onCorrupt: (msg) => this.onNotify?.("warning", msg),
     });
     for (const rec of loaded.records) {
       this.records.set(rec.workerId, rec);
     }
+    if (handoff) {
+      this.reclaimReloadHandoff(handoff);
+    }
     if (this.pruneStaleInMemory() || loaded.normalizedFromCrash) {
       this.saveRegistry();
+    }
+  }
+
+  private emitDeliver(text: string): boolean | void | Promise<boolean | void> {
+    if (this.closed) return false;
+    if (this.deferDeliveries) {
+      this.deferredNotifications.push({ kind: "deliver", text });
+      return true;
+    }
+    return this.deliver(text);
+  }
+
+  private emitDesktopNotify(title: string, body: string): void {
+    if (this.closed) return;
+    if (this.deferDeliveries) {
+      this.deferredNotifications.push({ kind: "desktop_notify", title, body });
+      return;
+    }
+    this.notifier.notify(title, body);
+  }
+
+  private emitUiNotify(level: "info" | "warning" | "error", text: string): void {
+    if (this.closed) return;
+    if (this.deferDeliveries) {
+      this.deferredNotifications.push({ kind: "ui_notify", level, text });
+      return;
+    }
+    this.onNotify?.(level, text);
+  }
+
+  private emitStateChange(): void {
+    if (this.reclaiming) return;
+    this.onStateChange?.();
+  }
+
+  private flushDeferredNotifications(): void {
+    this.reloadFlushTimer = undefined;
+    if (this.closed) return;
+    this.deferDeliveries = false;
+    while (!this.closed && this.deferredNotifications.length > 0) {
+      const next = this.deferredNotifications.shift()!;
+      try {
+        if (next.kind === "deliver") {
+          void this.deliver(next.text);
+        } else if (next.kind === "desktop_notify") {
+          this.notifier.notify(next.title, next.body);
+        } else {
+          this.onNotify?.(next.level, next.text);
+        }
+      } catch {
+        // Isolate callback errors so remaining buffered notifications still flush.
+      }
+    }
+  }
+
+  private reclaimReloadHandoff(handoff: ParkedReloadHandoff): void {
+    this.reclaiming = true;
+    this.deferDeliveries = true;
+    try {
+      // Preserve notifications queued prior to or at park time ahead of events emitted during the gap.
+      for (const note of handoff.bufferedNotifications) {
+        this.deferredNotifications.push(note);
+      }
+
+      // First insert every handed-off worker into `this.records` and `this.live` before replaying
+      // buffered events so any registry write during replay includes all sibling live workers.
+      const reclaimed: Array<{ liveWorker: LiveWorker; parked: ParkedWorker }> = [];
+      for (const parked of handoff.workers) {
+        parked.detachParkedListeners();
+        const record: WorkerRecord = {
+          ...parked.record,
+          ...(parked.record.pendingDialog ? { pendingDialog: { ...parked.record.pendingDialog } } : {}),
+        };
+        const liveWorker: LiveWorker = {
+          record,
+          child: parked.child,
+          stdoutReader: parked.stdoutReader,
+          detachChildListeners: () => {},
+          pendingRequests: new Map(),
+          reqSeq: parked.reqSeq,
+          stopping: false,
+          aborting: parked.aborting,
+          settled: false,
+          stderrTail: parked.stderrTail,
+          pendingTurnError: parked.pendingTurnError,
+          lastQuietNotifiedAt: parked.lastQuietNotifiedAt,
+          streaming: parked.streaming,
+          activeTools: new Map(parked.activeTools.map((t) => [t.toolCallId, { ...t }])),
+          queuedSteering: [...parked.queuedSteering],
+          queuedFollowUp: [...parked.queuedFollowUp],
+        };
+        this.records.set(record.workerId, record);
+        this.live.set(record.workerId, liveWorker);
+        reclaimed.push({ liveWorker, parked });
+      }
+
+      // Replay buffered stdout lines strictly ahead of live stream events, then rebind live listeners
+      // and replay any exit/error that occurred while parked.
+      for (const { liveWorker, parked } of reclaimed) {
+        for (const line of parked.bufferedStdoutLines) {
+          this.handleRpcLine(liveWorker, line);
+        }
+        const alreadyExited =
+          parked.exitEvent !== undefined ||
+          liveWorker.child.exitCode !== null ||
+          liveWorker.child.signalCode !== null;
+        if (alreadyExited) {
+          liveWorker.stdoutReader?.detach();
+          if (parked.exitEvent?.kind === "error") {
+            this.handleChildError(liveWorker, new Error(parked.exitEvent.message));
+          } else {
+            const code = parked.exitEvent?.kind === "close" ? parked.exitEvent.code : liveWorker.child.exitCode;
+            const signal = parked.exitEvent?.kind === "close" ? parked.exitEvent.signal : liveWorker.child.signalCode;
+            this.handleChildClose(liveWorker, code, signal);
+          }
+        } else {
+          this.attachChildListeners(liveWorker, parked.stdoutReader);
+        }
+      }
+    } finally {
+      this.reclaiming = false;
     }
   }
 
@@ -644,6 +791,14 @@ export class WorkerSupervisor {
         void this.sweepLifecycle();
       }, this.quietCheckMs);
       this.quietTimer.unref?.();
+    }
+    if (this.deferDeliveries && !this.reloadFlushTimer) {
+      // Defer post-reload delivery flush to the next macrotask so Pi's session_start finishes
+      // binding extensions and sibling loops before sendUserMessage triggers a bot turn.
+      this.reloadFlushTimer = setTimeout(() => {
+        this.flushDeferredNotifications();
+      }, 0);
+      this.reloadFlushTimer.unref?.();
     }
     this.surfaceInterruptedWorkersOnce();
   }
@@ -846,6 +1001,49 @@ export class WorkerSupervisor {
     return this.userAttachments.get(workerId)?.driving === true;
   }
 
+  private collectAttachmentHandbackNotifications(rec: WorkerRecord, att: UserAttachment): ParkedBufferedNotification[] {
+    const out: ParkedBufferedNotification[] = [];
+    if (rec.pendingDialog) {
+      const wasHeld = att.heldDialogRequestId === rec.pendingDialog.requestId;
+      if (wasHeld || att.driving || att.botBlockedWhileDriving) {
+        const label = rec.label ?? rec.workerId;
+        out.push({ kind: "deliver", text: formatDialogDelivery(rec, rec.pendingDialog) });
+        if (wasHeld) {
+          out.push({
+            kind: "desktop_notify",
+            title: `Pi worker needs input (${label})`,
+            body: rec.pendingDialog.title ?? rec.pendingDialog.message ?? rec.pendingDialog.method,
+          });
+        }
+        return out;
+      }
+    }
+
+    if (att.driving && att.pendingHandback) {
+      const label = rec.label ?? rec.workerId;
+      if (att.pendingHandback.kind === "done") {
+        const body = rec.lastAssistantText ? `\n\n${rec.lastAssistantText}` : "";
+        out.push({
+          kind: "deliver",
+          text: `[Worker "${label}" (${rec.workerId}) done (after owner interaction)]\nSession: ${rec.sessionFile}${body}`,
+        });
+      } else if (att.pendingHandback.kind === "paused") {
+        out.push({
+          kind: "deliver",
+          text: `[Worker "${label}" (${rec.workerId}) paused (after owner interaction)]\nSession: ${rec.sessionFile}\nTurn aborted; resume anytime with bot_session({ action: "send", workerId: "${rec.workerId}", message: "..." }).`,
+        });
+      } else {
+        const detail = att.pendingHandback.detail ?? rec.lastError ?? "Worker error";
+        out.push({
+          kind: "deliver",
+          text: `[Worker "${label}" (${rec.workerId}) problem (after owner interaction)]\nSession: ${rec.sessionFile}\n${stripControlChars(detail)}`,
+        });
+        out.push({ kind: "desktop_notify", title: `Pi worker problem (${label})`, body: detail });
+      }
+    }
+    return out;
+  }
+
   /**
    * Detaches the owner's console cleanly. Flushes any unanswered `needs_input` dialog to the
    * parent bot immediately (whether newly held while open or left pending after driving/blocking
@@ -859,31 +1057,11 @@ export class WorkerSupervisor {
     const rec = this.records.get(workerId);
     if (!rec) return;
 
-    if (rec.pendingDialog) {
-      const wasHeld = att.heldDialogRequestId === rec.pendingDialog.requestId;
-      if (wasHeld || att.driving || att.botBlockedWhileDriving) {
-        const label = rec.label ?? rec.workerId;
-        this.deliver(formatDialogDelivery(rec, rec.pendingDialog));
-        if (wasHeld) {
-          this.notifier.notify(`Pi worker needs input (${label})`, rec.pendingDialog.title ?? rec.pendingDialog.message ?? rec.pendingDialog.method);
-        }
-        return;
-      }
-    }
-
-    if (att.driving && att.pendingHandback) {
-      const label = rec.label ?? rec.workerId;
-      if (att.pendingHandback.kind === "done") {
-        const body = rec.lastAssistantText ? `\n\n${rec.lastAssistantText}` : "";
-        this.deliver(`[Worker "${label}" (${rec.workerId}) done (after owner interaction)]\nSession: ${rec.sessionFile}${body}`);
-      } else if (att.pendingHandback.kind === "paused") {
-        this.deliver(
-          `[Worker "${label}" (${rec.workerId}) paused (after owner interaction)]\nSession: ${rec.sessionFile}\nTurn aborted; resume anytime with bot_session({ action: "send", workerId: "${rec.workerId}", message: "..." }).`,
-        );
-      } else {
-        const detail = att.pendingHandback.detail ?? rec.lastError ?? "Worker error";
-        this.deliver(`[Worker "${label}" (${rec.workerId}) problem (after owner interaction)]\nSession: ${rec.sessionFile}\n${stripControlChars(detail)}`);
-        this.notifier.notify(`Pi worker problem (${label})`, detail);
+    for (const note of this.collectAttachmentHandbackNotifications(rec, att)) {
+      if (note.kind === "deliver") {
+        this.emitDeliver(note.text);
+      } else if (note.kind === "desktop_notify") {
+        this.emitDesktopNotify(note.title, note.body);
       }
     }
   }
@@ -899,6 +1077,7 @@ export class WorkerSupervisor {
   }
 
   private saveRegistry(): void {
+    if (this.suppressRegistryWrites) return;
     const bp = this.store.botPaths(this.botId);
     if (this.store.isTombstoned(this.botId) || !existsSync(bp.dir)) return;
     this.pruneStaleInMemory();
@@ -920,7 +1099,7 @@ export class WorkerSupervisor {
     rec.updatedAt = iso;
     rec.lastActivityAt = iso;
     this.saveRegistry();
-    this.onStateChange?.();
+    this.emitStateChange();
     this.emitStream(rec.workerId, { type: "status", record: { ...rec } });
   }
 
@@ -990,6 +1169,7 @@ export class WorkerSupervisor {
     const worker: LiveWorker = {
       record,
       child,
+      detachChildListeners: () => {},
       pendingRequests: new Map(),
       reqSeq: 0,
       stopping: false,
@@ -1007,115 +1187,146 @@ export class WorkerSupervisor {
     record.status = "idle";
     this.touch(record);
 
-    if (child.stdout) {
-      attachLfLineReader(child.stdout, (line) => this.handleRpcLine(worker, line));
+    this.attachChildListeners(worker);
+    return worker;
+  }
+
+  private attachChildListeners(worker: LiveWorker, existingStdoutReader?: RebindableLineSink): void {
+    const { child } = worker;
+    if (existingStdoutReader) {
+      worker.stdoutReader = existingStdoutReader;
+      existingStdoutReader.setSink((line) => this.handleRpcLine(worker, line));
+    } else if (child.stdout) {
+      worker.stdoutReader = attachRebindableLfLineReader(child.stdout, (line) => this.handleRpcLine(worker, line));
     }
-    child.stderr?.on("data", (chunk: Buffer) => {
+
+    const onStderr = (chunk: Buffer) => {
       worker.stderrTail = `${worker.stderrTail}${chunk.toString("utf8")}`.slice(-2000);
-    });
-    child.on("error", (err) => {
-      if (worker.settled) return;
-      worker.settled = true;
-      worker.streaming = undefined;
-      worker.activeTools.clear();
-      worker.queuedSteering = [];
-      worker.queuedFollowUp = [];
-      this.rejectAllPending(worker, err);
-      // Only the currently live child owns record/stream transitions; stale exits cannot evict a respawned worker.
-      if (this.live.get(record.workerId) !== worker) return;
-      const hadDialog = Boolean(record.pendingDialog);
-      this.live.delete(record.workerId);
-      if (this.records.get(record.workerId) !== record) return;
+    };
+    const onError = (err: Error) => this.handleChildError(worker, err);
+    const onClose = (code: number | null, signal: NodeJS.Signals | null) => this.handleChildClose(worker, code, signal);
+
+    child.stderr?.on("data", onStderr);
+    child.on("error", onError);
+    child.on("close", onClose);
+
+    let detached = false;
+    worker.detachChildListeners = () => {
+      if (detached) return;
+      detached = true;
+      child.stderr?.off("data", onStderr);
+      child.off("error", onError);
+      child.off("close", onClose);
+    };
+  }
+
+  private handleChildError(worker: LiveWorker, err: Error): void {
+    if (worker.settled) return;
+    const { record } = worker;
+    worker.settled = true;
+    worker.detachChildListeners();
+    worker.stdoutReader?.detach();
+    worker.streaming = undefined;
+    worker.activeTools.clear();
+    worker.queuedSteering = [];
+    worker.queuedFollowUp = [];
+    this.rejectAllPending(worker, err);
+    // Only the currently live child owns record/stream transitions; stale exits cannot evict a respawned worker.
+    if (this.live.get(record.workerId) !== worker) return;
+    const hadDialog = Boolean(record.pendingDialog);
+    this.live.delete(record.workerId);
+    if (this.records.get(record.workerId) !== record) return;
+    record.status = "error";
+    record.lastError = err.message;
+    record.pendingDialog = undefined;
+    this.touch(record);
+    if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
+    this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
+    this.emitStream(record.workerId, { type: "notice", level: "error", text: `Failed to spawn Pi RPC worker: ${err.message}` });
+    if (!this.closed) {
+      const att = this.userAttachments.get(record.workerId);
+      if (att) att.heldDialogRequestId = undefined;
+      if (att?.driving) {
+        att.pendingHandback = { kind: "problem", detail: `Failed to spawn Pi RPC worker: ${err.message}` };
+      } else {
+        const label = record.label ?? record.workerId;
+        this.emitDeliver(`[Worker "${label}" (${record.workerId}) problem]\nFailed to spawn Pi RPC worker: ${err.message}`);
+        this.emitDesktopNotify(`Pi worker problem (${label})`, err.message);
+      }
+    }
+  }
+
+  private handleChildClose(worker: LiveWorker, code: number | null, signal: NodeJS.Signals | null): void {
+    if (worker.settled) return;
+    if (worker.stopping && worker.stopPromise) {
+      // terminateWorker's finalize() owns record mutation, stream cleanup, and single registry save.
+      return;
+    }
+    const { record } = worker;
+    worker.settled = true;
+    worker.detachChildListeners();
+    worker.stdoutReader?.detach();
+    worker.streaming = undefined;
+    worker.activeTools.clear();
+    worker.queuedSteering = [];
+    worker.queuedFollowUp = [];
+    const stderrSummary = worker.stderrTail.trim();
+    this.rejectAllPending(
+      worker,
+      new Error(`Worker exited (code=${String(code)}, signal=${String(signal)})${stderrSummary ? `: ${stderrSummary}` : ""}`),
+    );
+    if (this.live.get(record.workerId) !== worker) return;
+    const hadDialog = Boolean(record.pendingDialog);
+    this.live.delete(record.workerId);
+    const priorStatus = record.status;
+    const wasWorking = priorStatus === "working" || priorStatus === "waiting_input";
+    record.pendingDialog = undefined;
+    const att = this.userAttachments.get(record.workerId);
+    if (att) att.heldDialogRequestId = undefined;
+    if (this.records.get(record.workerId) !== record) return;
+    if (worker.stopping || this.closed) {
+      if (this.closed && !worker.stopping && wasWorking) {
+        record.status = "interrupted";
+        record.interruptedFrom = priorStatus as WorkerInterruptedFrom;
+        delete record.interruptedNotified;
+      } else if (this.closed && priorStatus === "error") {
+        clearInterruptedMeta(record);
+      } else {
+        clearInterruptedMeta(record);
+        record.status = "stopped";
+      }
+      record.updatedAt = new Date(this.now()).toISOString();
+      this.saveRegistry();
+      this.emitStateChange();
+      this.emitStream(record.workerId, { type: "status", record: { ...record } });
+      if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
+      this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
+      return;
+    }
+    if (code !== 0 || wasWorking) {
+      const errDetail = stderrSummary || `exited unexpectedly (code=${String(code)}, signal=${String(signal)})`;
       record.status = "error";
-      record.lastError = err.message;
-      record.pendingDialog = undefined;
+      record.lastError = errDetail;
       this.touch(record);
       if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
       this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
-      this.emitStream(record.workerId, { type: "notice", level: "error", text: `Failed to spawn Pi RPC worker: ${err.message}` });
-      if (!this.closed) {
-        const att = this.userAttachments.get(record.workerId);
-        if (att) att.heldDialogRequestId = undefined;
-        if (att?.driving) {
-          att.pendingHandback = { kind: "problem", detail: `Failed to spawn Pi RPC worker: ${err.message}` };
-        } else {
-          const label = record.label ?? record.workerId;
-          this.deliver(`[Worker "${label}" (${record.workerId}) problem]\nFailed to spawn Pi RPC worker: ${err.message}`);
-          this.notifier.notify(`Pi worker problem (${label})`, err.message);
-        }
-      }
-    });
-    child.on("close", (code, signal) => {
-      if (worker.settled) return;
-      if (worker.stopping && worker.stopPromise) {
-        // terminateWorker's finalize() owns record mutation, stream cleanup, and single registry save.
-        return;
-      }
-      worker.settled = true;
-      worker.streaming = undefined;
-      worker.activeTools.clear();
-      worker.queuedSteering = [];
-      worker.queuedFollowUp = [];
-      const stderrSummary = worker.stderrTail.trim();
-      this.rejectAllPending(
-        worker,
-        new Error(`Worker exited (code=${String(code)}, signal=${String(signal)})${stderrSummary ? `: ${stderrSummary}` : ""}`),
-      );
-      if (this.live.get(record.workerId) !== worker) return;
-      const hadDialog = Boolean(record.pendingDialog);
-      this.live.delete(record.workerId);
-      const priorStatus = record.status;
-      const wasWorking = priorStatus === "working" || priorStatus === "waiting_input";
-      record.pendingDialog = undefined;
-      const att = this.userAttachments.get(record.workerId);
-      if (att) att.heldDialogRequestId = undefined;
-      if (this.records.get(record.workerId) !== record) return;
-      if (worker.stopping || this.closed) {
-        if (this.closed && !worker.stopping && wasWorking) {
-          record.status = "interrupted";
-          record.interruptedFrom = priorStatus as WorkerInterruptedFrom;
-          delete record.interruptedNotified;
-        } else if (this.closed && priorStatus === "error") {
-          clearInterruptedMeta(record);
-        } else {
-          clearInterruptedMeta(record);
-          record.status = "stopped";
-        }
-        record.updatedAt = new Date(this.now()).toISOString();
-        this.saveRegistry();
-        this.onStateChange?.();
-        this.emitStream(record.workerId, { type: "status", record: { ...record } });
-        if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
-        this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
-        return;
-      }
-      if (code !== 0 || wasWorking) {
-        const errDetail = stderrSummary || `exited unexpectedly (code=${String(code)}, signal=${String(signal)})`;
-        record.status = "error";
-        record.lastError = errDetail;
-        this.touch(record);
-        if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
-        this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
-        this.emitStream(record.workerId, { type: "notice", level: "error", text: stripControlChars(errDetail) });
-        if (att?.driving) {
-          att.pendingHandback = { kind: "problem", detail: errDetail };
-        } else {
-          const label = record.label ?? record.workerId;
-          this.deliver(`[Worker "${label}" (${record.workerId}) problem]\nSession: ${record.sessionFile}\n${stripControlChars(errDetail)}`);
-          this.notifier.notify(`Pi worker problem (${label})`, errDetail);
-        }
+      this.emitStream(record.workerId, { type: "notice", level: "error", text: stripControlChars(errDetail) });
+      if (att?.driving) {
+        att.pendingHandback = { kind: "problem", detail: errDetail };
       } else {
-        record.status = "stopped";
-        record.updatedAt = new Date(this.now()).toISOString();
-        this.saveRegistry();
-        this.onStateChange?.();
-        this.emitStream(record.workerId, { type: "status", record: { ...record } });
-        if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
-        this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
+        const label = record.label ?? record.workerId;
+        this.emitDeliver(`[Worker "${label}" (${record.workerId}) problem]\nSession: ${record.sessionFile}\n${stripControlChars(errDetail)}`);
+        this.emitDesktopNotify(`Pi worker problem (${label})`, errDetail);
       }
-    });
-
-    return worker;
+    } else {
+      record.status = "stopped";
+      record.updatedAt = new Date(this.now()).toISOString();
+      this.saveRegistry();
+      this.emitStateChange();
+      this.emitStream(record.workerId, { type: "status", record: { ...record } });
+      if (hadDialog) this.emitStream(record.workerId, { type: "dialog_cleared" });
+      this.emitStream(record.workerId, { type: "queue_update", steering: [], followUp: [] });
+    }
   }
 
   private rejectAllPending(worker: LiveWorker, err: Error): void {
@@ -1167,7 +1378,7 @@ export class WorkerSupervisor {
       const msg = typeof event.error === "string" ? event.error : "Unknown extension error";
       const label = rec.label ?? rec.workerId;
       const clean = stripControlChars(msg);
-      this.onNotify?.("warning", `Worker "${label}" extension error: ${clean}`);
+      this.emitUiNotify("warning", `Worker "${label}" extension error: ${clean}`);
       this.emitStream(rec.workerId, { type: "notice", level: "warning", text: `Extension error: ${clean}` });
       return;
     }
@@ -1331,8 +1542,8 @@ export class WorkerSupervisor {
           att.heldDialogRequestId = dialog.requestId;
         } else {
           const label = rec.label ?? rec.workerId;
-          this.deliver(formatDialogDelivery(rec, dialog));
-          this.notifier.notify(`Pi worker needs input (${label})`, dialog.title ?? dialog.message ?? dialog.method);
+          this.emitDeliver(formatDialogDelivery(rec, dialog));
+          this.emitDesktopNotify(`Pi worker needs input (${label})`, dialog.title ?? dialog.message ?? dialog.method);
         }
       }
       return;
@@ -1364,7 +1575,7 @@ export class WorkerSupervisor {
             att.pendingHandback = { kind: "paused" };
           } else {
             const label = rec.label ?? rec.workerId;
-            this.deliver(
+            this.emitDeliver(
               `[Worker "${label}" (${rec.workerId}) paused]\nSession: ${rec.sessionFile}\nTurn aborted; resume anytime with bot_session({ action: "send", workerId: "${rec.workerId}", message: "..." }).`,
             );
           }
@@ -1385,8 +1596,8 @@ export class WorkerSupervisor {
             att.pendingHandback = { kind: "problem", detail: `Error: ${errMsg}` };
           } else {
             const label = rec.label ?? rec.workerId;
-            this.deliver(`[Worker "${label}" (${rec.workerId}) problem]\nSession: ${rec.sessionFile}\nError: ${stripControlChars(errMsg)}`);
-            this.notifier.notify(`Pi worker error (${label})`, errMsg);
+            this.emitDeliver(`[Worker "${label}" (${rec.workerId}) problem]\nSession: ${rec.sessionFile}\nError: ${stripControlChars(errMsg)}`);
+            this.emitDesktopNotify(`Pi worker error (${label})`, errMsg);
           }
         }
         return;
@@ -1402,7 +1613,7 @@ export class WorkerSupervisor {
         } else {
           const label = rec.label ?? rec.workerId;
           const body = rec.lastAssistantText ? `\n\n${rec.lastAssistantText}` : "";
-          this.deliver(`[Worker "${label}" (${rec.workerId}) done]\nSession: ${rec.sessionFile}${body}`);
+          this.emitDeliver(`[Worker "${label}" (${rec.workerId}) done]\nSession: ${rec.sessionFile}${body}`);
         }
       }
     }
@@ -1422,7 +1633,7 @@ export class WorkerSupervisor {
         worker.lastQuietNotifiedAt = nowMs;
         const label = rec.label ?? rec.workerId;
         const mins = Math.max(1, Math.round((nowMs - lastActivityMs) / 60_000));
-        this.deliver(
+        this.emitDeliver(
           `[Worker "${label}" (${rec.workerId}) quiet]\nSession: ${rec.sessionFile}\nStill working with no activity for ~${mins}m. Use bot_session({ action: "read", workerId: "${rec.workerId}" }) to inspect or abort/send if stuck.`,
         );
       }
@@ -1810,6 +2021,8 @@ export class WorkerSupervisor {
     const finalize = () => {
       if (worker.settled) return;
       worker.settled = true;
+      worker.detachChildListeners();
+      worker.stdoutReader?.detach();
       worker.streaming = undefined;
       worker.activeTools.clear();
       worker.queuedSteering = [];
@@ -1839,7 +2052,7 @@ export class WorkerSupervisor {
         }
         if (!options.skipRecordSave) {
           this.saveRegistry();
-          this.onStateChange?.();
+          this.emitStateChange();
           this.emitStream(worker.record.workerId, { type: "status", record: { ...worker.record } });
         }
       }
@@ -1887,12 +2100,17 @@ export class WorkerSupervisor {
     return worker.stopPromise;
   }
 
-  async stopAll(): Promise<void> {
+  private detachSupervisorTimersAndOverlays(): void {
     this.closed = true;
+    this.deferredNotifications = [];
     this.userAttachments.clear();
     if (this.startupNotifyTimer) {
       clearTimeout(this.startupNotifyTimer);
       this.startupNotifyTimer = undefined;
+    }
+    if (this.reloadFlushTimer) {
+      clearTimeout(this.reloadFlushTimer);
+      this.reloadFlushTimer = undefined;
     }
     if (this.pendingStartupDelivery && !this.pendingStartupDelivery.settled) {
       const inflight = this.pendingStartupDelivery;
@@ -1908,6 +2126,202 @@ export class WorkerSupervisor {
       this.emitStream(workerId, { type: "supervisor_shutdown" });
     }
     this.listeners.clear();
+  }
+
+  private detachWorkerToParked(worker: LiveWorker): ParkedWorker {
+    this.live.delete(worker.record.workerId);
+    this.rejectAllPending(worker, new Error("Bot session reloaded while RPC command was pending."));
+    worker.detachChildListeners();
+
+    const parked: ParkedWorker = {
+      record: {
+        ...worker.record,
+        ...(worker.record.pendingDialog ? { pendingDialog: { ...worker.record.pendingDialog } } : {}),
+      },
+      child: worker.child,
+      stdoutReader: worker.stdoutReader,
+      reqSeq: worker.reqSeq,
+      aborting: worker.aborting,
+      stderrTail: worker.stderrTail,
+      pendingTurnError: worker.pendingTurnError,
+      lastQuietNotifiedAt: worker.lastQuietNotifiedAt,
+      streaming: worker.streaming,
+      activeTools: [...worker.activeTools.values()].map((t) => ({ ...t })),
+      queuedSteering: [...worker.queuedSteering],
+      queuedFollowUp: [...worker.queuedFollowUp],
+      bufferedStdoutLines: [],
+      detachParkedListeners: () => {},
+    };
+
+    worker.stdoutReader?.setSink((line) => {
+      parked.bufferedStdoutLines.push(line);
+    });
+
+    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
+      parked.exitEvent = { kind: "close", code: worker.child.exitCode, signal: worker.child.signalCode };
+      return parked;
+    }
+
+    const onStderr = (chunk: Buffer) => {
+      parked.stderrTail = `${parked.stderrTail}${chunk.toString("utf8")}`.slice(-2000);
+    };
+    const onError = (err: Error) => {
+      if (!parked.exitEvent) parked.exitEvent = { kind: "error", message: err.message };
+      parked.detachParkedListeners();
+    };
+    const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (!parked.exitEvent) parked.exitEvent = { kind: "close", code, signal };
+      parked.detachParkedListeners();
+    };
+    worker.child.stderr?.on("data", onStderr);
+    worker.child.on("error", onError);
+    worker.child.on("close", onClose);
+    let detached = false;
+    parked.detachParkedListeners = () => {
+      if (detached) return;
+      detached = true;
+      worker.child.stderr?.off("data", onStderr);
+      worker.child.off("error", onError);
+      worker.child.off("close", onClose);
+    };
+    return parked;
+  }
+
+  private buildReloadHandoffBundle(
+    opts: ParkForReloadOptions,
+    parkedWorkers: ParkedWorker[],
+    bufferedNotifications: ParkedBufferedNotification[],
+  ): ParkedReloadHandoff {
+    const nowFn = this.now;
+    const { key, agentDir, botId, sessionFile, lockPath, lockHolderInstanceId, lockDeps } = opts;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    let fallbackPromise: Promise<void> | undefined;
+
+    const cancelFallback = () => {
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = undefined;
+      }
+    };
+
+    const entry: ParkedReloadHandoff = {
+      version: RELOAD_HANDOFF_SCHEMA_VERSION,
+      id: randomUUID(),
+      key,
+      agentDir,
+      botId,
+      sessionFile,
+      parkedAt: nowFn(),
+      ...(lockPath ? { lockPath } : {}),
+      ...(lockHolderInstanceId ? { lockHolderInstanceId } : {}),
+      workers: parkedWorkers,
+      bufferedNotifications,
+      cancelFallback,
+      runFallbackNow: () => {
+        if (fallbackPromise) return fallbackPromise;
+        cancelFallback();
+        fallbackPromise = (async () => {
+          const freshLocks = new BotLockManager({
+            ...(lockDeps ?? {}),
+            ...(lockHolderInstanceId ? { instanceId: lockHolderInstanceId } : {}),
+            now: nowFn,
+          });
+          const otherLiveHolder = lockPath ? freshLocks.heldByOther(lockPath).held : false;
+          const freshStore = new BotStore(agentDir, nowFn);
+          const detached = new WorkerSupervisor({
+            store: freshStore,
+            botId,
+            notifier: { notify() {} },
+            deliver: () => false,
+            now: nowFn,
+            reloadHandoff: entry,
+            suppressRegistryWrites: otherLiveHolder,
+          });
+          try {
+            await detached.stopAll();
+          } finally {
+            if (lockPath) {
+              freshLocks.release(lockPath);
+            }
+          }
+        })();
+        return fallbackPromise;
+      },
+      cleanupSyncOnProcessExit: () => {
+        cancelFallback();
+        for (const parked of parkedWorkers) {
+          parked.detachParkedListeners();
+          parked.stdoutReader?.detach();
+          if (parked.child.exitCode === null && parked.child.signalCode === null) {
+            try {
+              parked.child.kill("SIGTERM");
+            } catch {
+              // Ignore.
+            }
+          }
+        }
+        if (lockPath) {
+          try {
+            const freshLocks = new BotLockManager({
+              ...(lockDeps ?? {}),
+              ...(lockHolderInstanceId ? { instanceId: lockHolderInstanceId } : {}),
+              now: nowFn,
+            });
+            freshLocks.release(lockPath);
+          } catch {
+            // Ignore.
+          }
+        }
+      },
+    };
+
+    fallbackTimer = registerReloadHandoff(entry, opts.ttlMs);
+    return entry;
+  }
+
+  /**
+   * Suspends and parks all live non-stopping worker child processes on
+   * `globalThis[RELOAD_HANDOFF_SYMBOL]` so a freshly loaded extension closure can reclaim them on
+   * `session_start` without aborting or marking them `interrupted`.
+   * Returns `false` when no live workers or buffered notifications exist (caller proceeds with normal
+   * teardown and lock release).
+   */
+  async parkForReload(opts: ParkForReloadOptions): Promise<boolean> {
+    const parkable: LiveWorker[] = [];
+    const alreadyStopping: LiveWorker[] = [];
+    for (const worker of this.live.values()) {
+      if (worker.settled) continue;
+      if (worker.stopping) alreadyStopping.push(worker);
+      else parkable.push(worker);
+    }
+
+    const bufferedNotifications: ParkedBufferedNotification[] = [...this.deferredNotifications];
+    for (const [workerId, att] of this.userAttachments.entries()) {
+      const rec = this.records.get(workerId);
+      if (rec) {
+        bufferedNotifications.push(...this.collectAttachmentHandbackNotifications(rec, att));
+      }
+    }
+
+    if (parkable.length === 0 && bufferedNotifications.length === 0) {
+      return false;
+    }
+
+    // Close old supervisor, clear timers, and close open WorkerConsoleOverlay instances without killing workers.
+    this.detachSupervisorTimersAndOverlays();
+
+    // Synchronously switch every parkable worker onto buffer-only listeners BEFORE awaiting in-flight stops.
+    const parkedWorkers = parkable.map((worker) => this.detachWorkerToParked(worker));
+    this.buildReloadHandoffBundle(opts, parkedWorkers, bufferedNotifications);
+
+    if (alreadyStopping.length > 0) {
+      await Promise.all(alreadyStopping.map((w) => w.stopPromise ?? Promise.resolve()));
+    }
+    return true;
+  }
+
+  async stopAll(): Promise<void> {
+    this.detachSupervisorTimersAndOverlays();
     const running = [...this.live.values()];
     await Promise.all(running.map((w) => this.terminateWorker(w, { markInterruptedIfActive: true, preserveErrorStatus: true })));
   }

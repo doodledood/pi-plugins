@@ -4,11 +4,21 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { STATUS_KEY } from "./index.ts";
+import { activate, STATUS_KEY, type BotsOverrides } from "./index.ts";
 import { BotLockManager } from "./locks.ts";
 import { createBotHarness, textOf, waitUntil } from "./pi-harness.ts";
 import { BotStore, getSingleBotPaths, writeJsonAtomic } from "./store.ts";
-import { attachLfLineReader, readWorkerRecords, unlinkOfflineWorkerRecord, WorkerSupervisor } from "./workers.ts";
+import {
+  attachLfLineReader,
+  createReloadHandoffKey,
+  getReloadHandoffRegistry,
+  readWorkerRecords,
+  RELOAD_HANDOFF_SYMBOL,
+  runReloadExitCleanupSync,
+  unlinkOfflineWorkerRecord,
+  WorkerSupervisor,
+} from "./workers.ts";
+import type { BotsPanel } from "./ui.ts";
 
 /** Writes a standalone fake Pi RPC binary speaking Pi's LF-delimited JSONL protocol. */
 function writeFakeRpcBin(dir: string): string {
@@ -16,7 +26,7 @@ function writeFakeRpcBin(dir: string): string {
   writeFileSync(
     script,
     `#!/usr/bin/env node
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 const sessionIdx = args.indexOf("--session");
@@ -32,6 +42,7 @@ if (process.env.FAKE_RPC_WRITE_PID === "1" && sessionFile) {
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 let waitingDialog = null;
 let workingTimer = null;
+let pendingSplitTail = null;
 
 function appendMsg(role, text) {
   if (!sessionFile) return;
@@ -43,6 +54,51 @@ function appendMsg(role, text) {
     message: { role, content: [{ type: "text", text }], timestamp: Date.now() },
   };
   appendFileSync(sessionFile, JSON.stringify(entry) + "\\n", "utf8");
+}
+
+// Deterministic control-file hook so reload tests can inject worker events precisely
+// during the parked gap between session_shutdown and session_start without timing races.
+if (sessionFile && process.env.FAKE_RPC_CTRL === "1") {
+  const ctrlPath = sessionFile + ".ctrl";
+  const ackPath = sessionFile + ".ctrl.ack";
+  const ctrlTimer = setInterval(() => {
+    if (!existsSync(ctrlPath)) return;
+    const raw = readFileSync(ctrlPath, "utf8").trim();
+    try { unlinkSync(ctrlPath); } catch {}
+    if (!raw) return;
+    if (raw.startsWith("DONE:")) {
+      const reply = raw.slice("DONE:".length);
+      if (workingTimer) { clearTimeout(workingTimer); workingTimer = null; }
+      appendMsg("assistant", reply);
+      send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop" } });
+      send({ type: "agent_settled" });
+      writeFileSync(ackPath, raw + "\\n", "utf8");
+    } else if (raw.startsWith("ASK_SELECT:")) {
+      const id = raw.slice("ASK_SELECT:".length) || "dlg-gap";
+      waitingDialog = { id, method: "select" };
+      send({ type: "extension_ui_request", id, method: "select", title: "Gap deploy target", options: ["staging", "prod"] });
+      writeFileSync(ackPath, raw + "\\n", "utf8");
+    } else if (raw === "SPLIT_UTF8_PART1") {
+      const frame = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "SPLIT_OK 🚀 DONE" }], stopReason: "stop" } }) + "\\n";
+      const bytes = Buffer.from(frame, "utf8");
+      const emojiIdx = bytes.indexOf(Buffer.from("🚀", "utf8"));
+      process.stdout.write(bytes.subarray(0, emojiIdx + 2));
+      pendingSplitTail = bytes.subarray(emojiIdx + 2);
+      writeFileSync(ackPath, raw + "\\n", "utf8");
+    } else if (raw === "SPLIT_UTF8_PART2") {
+      if (pendingSplitTail) {
+        process.stdout.write(pendingSplitTail);
+        pendingSplitTail = null;
+      }
+      send({ type: "agent_settled" });
+      writeFileSync(ackPath, raw + "\\n", "utf8");
+    } else if (raw === "CRASH_NOW") {
+      process.stderr.write("gap fatal worker crash\\n");
+      writeFileSync(ackPath, raw + "\\n", "utf8");
+      process.exit(1);
+    }
+  }, 10);
+  ctrlTimer.unref?.();
 }
 
 let buf = "";
@@ -147,10 +203,11 @@ test("bot_session full lifecycle: start, needs_input -> respond (select & confir
         };
       }
       if (last.includes("needs_input") && last.includes("dlg-1")) {
+        const wid = capturedWorkerId || supervisor?.listRecords()[0]?.workerId || "";
         return {
           kind: "tool",
           name: "bot_session",
-          args: { action: "respond", workerId: capturedWorkerId, requestId: "dlg-1", value: "staging" },
+          args: { action: "respond", workerId: wid, requestId: "dlg-1", value: "staging" },
         };
       }
       return { kind: "text", text: "noted" };
@@ -819,13 +876,15 @@ test("bot_session delete & WorkerSupervisor.deleteWorker unlink idle/stopped/err
       [waitingW.workerId],
     );
 
-    // INV-G2 structural lock: workers.ts must NEVER import or call fs file-deletion primitives.
-    const workersSource = readFileSync(join(import.meta.dirname, "workers.ts"), "utf8");
-    assert.doesNotMatch(
-      workersSource,
-      /\b(?:unlinkSync|rmSync|rmdirSync)\b|from\s+["']node:fs(?:\/promises)?["'][^;\n]*\b(?:unlink|rm|rmdir)\b|\b(?:fs|fsPromises)\.(?:unlink|rm|rmdir)\b|\b(?:unlink|rm|rmdir)\s*\(/,
-      "workers.ts must never import or invoke filesystem deletion primitives (INV-G2)",
-    );
+    // INV-G2 structural lock: workers.ts and worker-reload.ts must NEVER import or call fs file-deletion primitives.
+    for (const fileName of ["workers.ts", "worker-reload.ts"]) {
+      const src = readFileSync(join(import.meta.dirname, fileName), "utf8");
+      assert.doesNotMatch(
+        src,
+        /\b(?:unlinkSync|rmSync|rmdirSync)\b|from\s+["']node:fs(?:\/promises)?["'][^;\n]*\b(?:unlink|rm|rmdir)\b|\b(?:fs|fsPromises)\.(?:unlink|rm|rmdir)\b|\b(?:unlink|rm|rmdir)\s*\(/,
+        `${fileName} must never import or invoke filesystem deletion primitives (INV-G2)`,
+      );
+    }
   } finally {
     await h.dispose().catch(() => {});
     rmSync(root, { recursive: true, force: true });
@@ -1380,6 +1439,730 @@ test("fresh-look repairs: stopAll() rolls back unsettled async startup delivery 
     );
   } finally {
     await supSetup.stopAll().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Invariant (docs/adr/20261208-hand-off-live-bot-workers-across-reload.md): parked child processes
+// keep their OS PID and buffer stdout frames losslessly until the successor supervisor claims them.
+test("reload handoff (real Pi AgentSession.reload): live workers keep identical PIDs, preserve pending dialogs, buffer mid-reload event for new closure, render accurately in /bots, and handle subsequent send/done", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-reload-handoff-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Reload continuity", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+
+  // Seed one historical already-notified interrupted worker to verify it does not re-notify on reload.
+  mkdirSync(bp.workersDir, { recursive: true });
+  const histFile = join(bp.workersDir, "w-histint.jsonl");
+  writeFileSync(histFile, `{"type":"session","version":3,"id":"w-histint"}\n`, "utf8");
+  const isoNow = new Date().toISOString();
+  writeJsonAtomic(bp.workersRegistry, {
+    schemaVersion: 1,
+    workers: [
+      {
+        schemaVersion: 1,
+        workerId: "w-histint",
+        label: "old-crash",
+        cwd: workspace,
+        sessionFile: histFile,
+        status: "interrupted",
+        interruptedFrom: "working",
+        interruptedNotified: true,
+        createdAt: isoNow,
+        updatedAt: isoNow,
+        lastActivityAt: isoNow,
+      },
+    ],
+  });
+
+  let currentSup: WorkerSupervisor | undefined;
+  let capturedBotsWorkersView = "";
+
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      triggerTickMs: 60_000,
+      workerSpawnConfig: { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1", FAKE_RPC_CTRL: "1" } },
+      onWorkers: (s) => {
+        if (s) currentSup = s;
+      },
+    },
+    ui: {
+      onCustom: async (factory) => {
+        const fakeTui = { terminal: { rows: 32, columns: 100 }, requestRender() {} };
+        const fakeTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+        await new Promise<void>((resolvePanel) => {
+          const panel = factory(fakeTui, fakeTheme, {}, () => resolvePanel()) as BotsPanel;
+          panel.handleInput("w");
+          capturedBotsWorkersView = panel.render(100).join("\n");
+          panel.handleInput("\x1b");
+          panel.handleInput("\x1b");
+        });
+      },
+    },
+  });
+
+  try {
+    assert.ok(currentSup);
+    const supBefore = currentSup!;
+    const wGap = await supBefore.startWorker({ label: "gap-completer", prompt: "STAY_QUIET" });
+    const wStillWorking = await supBefore.startWorker({ label: "still-running", prompt: "STAY_QUIET" });
+    const wWaiting = await supBefore.startWorker({ label: "waiting-dlg", prompt: "ASK_SELECT" });
+    const wIdle = await supBefore.startWorker({ label: "warm-idle", prompt: "quick" });
+
+    await waitUntil(
+      () =>
+        supBefore.getRecord(wGap.workerId)?.status === "working" &&
+        supBefore.getRecord(wStillWorking.workerId)?.status === "working" &&
+        supBefore.getRecord(wWaiting.workerId)?.status === "waiting_input" &&
+        supBefore.getRecord(wIdle.workerId)?.status === "idle",
+      5000,
+    );
+    await h.session().waitForIdle();
+
+    const pidGap = readPidsForSession(wGap.sessionFile)[0]!;
+    const pidWorking = readPidsForSession(wStillWorking.sessionFile)[0]!;
+    const pidWaiting = readPidsForSession(wWaiting.sessionFile)[0]!;
+    const pidIdle = readPidsForSession(wIdle.sessionFile)[0]!;
+    const jsonlBefore = readFileSync(wStillWorking.sessionFile, "utf8");
+    const handoffKey = createReloadHandoffKey(agentDir, "orch", bp.session);
+
+    const callsBeforeReload = h.calls.length;
+    const noticesBeforeReload = h.notices.length;
+
+    let pidAliveDuringGap = false;
+    let handoffRegisteredDuringGap = false;
+    let lockRefusedDuringGap = false;
+    await h.session().reload({
+      beforeSessionStart: async () => {
+        pidAliveDuringGap =
+          isPidAlive(pidGap) && isPidAlive(pidWorking) && isPidAlive(pidWaiting) && isPidAlive(pidIdle);
+        const globalMap = (globalThis as Record<symbol, unknown>)[RELOAD_HANDOFF_SYMBOL] as Map<string, unknown> | undefined;
+        handoffRegisteredDuringGap = Boolean(globalMap instanceof Map && globalMap.has(handoffKey));
+        const competitor = new BotLockManager({ instanceId: "competing-tab" });
+        lockRefusedDuringGap = !competitor.acquire(bp.lock).ok;
+        assert.equal(pidAliveDuringGap, true, "child processes MUST stay alive during /reload gap");
+        writeFileSync(`${wGap.sessionFile}.ctrl`, "DONE:GAP_FINISHED_OK\n", "utf8");
+        await waitUntil(() => existsSync(`${wGap.sessionFile}.ctrl.ack`), 3000);
+        await new Promise((r) => setTimeout(r, 40));
+      },
+    });
+
+    assert.equal(handoffRegisteredDuringGap, true, "handoff bundle parked on Symbol.for('pi-bots:reload-handoff') under normalized key");
+    assert.equal(lockRefusedDuringGap, true, "bot .lock MUST stay held during /reload gap so another tab cannot steal it");
+    assert.equal(getReloadHandoffRegistry().has(handoffKey), false, "handoff removed atomically on reclaim");
+    assert.ok(currentSup && currentSup !== supBefore, "reloaded extension instantiates fresh WorkerSupervisor");
+
+    // All 4 live workers preserved identical OS PIDs without respawning!
+    assert.deepEqual(readPidsForSession(wGap.sessionFile), [pidGap]);
+    assert.deepEqual(readPidsForSession(wStillWorking.sessionFile), [pidWorking]);
+    assert.deepEqual(readPidsForSession(wWaiting.sessionFile), [pidWaiting]);
+    assert.deepEqual(readPidsForSession(wIdle.sessionFile), [pidIdle]);
+    assert.equal(isPidAlive(pidGap), true);
+    assert.equal(isPidAlive(pidWorking), true);
+    assert.equal(isPidAlive(pidWaiting), true);
+    assert.equal(isPidAlive(pidIdle), true);
+
+    // Zero interrupted notifications; states accurately reflect pre-reload + buffered gap transition.
+    assert.equal(
+      h.notices.slice(noticesBeforeReload).filter((n) => /interrupted/i.test(n.text)).length,
+      0,
+      "successful /reload handoff must emit zero interrupted notifications",
+    );
+    assert.equal(currentSup!.getRecord(wGap.workerId)?.status, "idle");
+    assert.equal(currentSup!.getRecord(wGap.workerId)?.lastAssistantText, "GAP_FINISHED_OK");
+    assert.equal(currentSup!.getRecord(wStillWorking.workerId)?.status, "working");
+    assert.equal(currentSup!.getRecord(wWaiting.workerId)?.status, "waiting_input");
+    assert.equal(currentSup!.getRecord(wWaiting.workerId)?.pendingDialog?.requestId, "dlg-1");
+    assert.equal(currentSup!.getRecord(wIdle.workerId)?.status, "idle");
+    assert.equal(currentSup!.getRecord("w-histint")?.status, "interrupted");
+    assert.match(h.statuses.get(STATUS_KEY) ?? "", /2 active \(1in|1 input\)/, "footer badge shows accurate live counts right after reclaim");
+
+    // Buffered gap event flushes to the NEW extension closure!
+    await waitUntil(
+      () =>
+        h.calls
+          .slice(callsBeforeReload)
+          .some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("GAP_FINISHED_OK")),
+      4000,
+    );
+    await h.session().waitForIdle();
+
+    // Operator opens /bots post-reload -> Workers tab accurately renders live working, waiting_input,
+    // idle, and historical interrupted workers with zero false interruption copy on live workers!
+    await h.prompt("/bots");
+    assert.match(capturedBotsWorkersView, /still-running/);
+    assert.match(capturedBotsWorkersView, /waiting-dlg/);
+    assert.match(capturedBotsWorkersView, /gap-completer/);
+    assert.match(capturedBotsWorkersView, /old-crash/);
+    assert.match(capturedBotsWorkersView, /2 active/);
+    assert.match(capturedBotsWorkersView, /1 interrupted/);
+    assert.doesNotMatch(capturedBotsWorkersView, /still-running.*interrupted|waiting-dlg.*interrupted/);
+
+    // Pending dialog from before reload remains answerable post-reload on the exact same PID!
+    await currentSup!.respondToDialog(wWaiting.workerId, "dlg-1", { value: "prod" });
+    await waitUntil(() => currentSup!.getRecord(wWaiting.workerId)?.status === "idle", 4000);
+    assert.match(currentSup!.getRecord(wWaiting.workerId)?.lastAssistantText ?? "", /"value":"prod"/);
+    assert.deepEqual(readPidsForSession(wWaiting.sessionFile), [pidWaiting]);
+
+    // Subsequent send/done flows cleanly through the NEW extension closure using the SAME child PID!
+    const callsBeforeSend = h.calls.length;
+    await currentSup!.sendToWorker(wGap.workerId, "POST_RELOAD_TURN");
+    await waitUntil(
+      () =>
+        currentSup!.getRecord(wGap.workerId)?.status === "idle" &&
+        currentSup!.getRecord(wGap.workerId)?.lastAssistantText === "ECHO:POST_RELOAD_TURN",
+      4000,
+    );
+    await waitUntil(
+      () =>
+        h.calls
+          .slice(callsBeforeSend)
+          .some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("ECHO:POST_RELOAD_TURN")),
+      4000,
+    );
+    assert.deepEqual(readPidsForSession(wGap.sessionFile), [pidGap]);
+    assert.equal(readFileSync(wStillWorking.sessionFile, "utf8"), jsonlBefore, "working worker .jsonl preserved verbatim");
+  } finally {
+    await h.dispose().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** Minimal deterministic extension-lifecycle harness for two-closure reload/shutdown/fallback isolation tests. */
+function createReloadTestClosure(opts: {
+  agentDir: string;
+  sessionFile: string;
+  cwd: string;
+  overrides?: Omit<BotsOverrides, "agentDir" | "notifier" | "onNotify">;
+}) {
+  const handlers = new Map<string, Array<(event: any, ctx: any) => Promise<void> | void>>();
+  let invalidated = false;
+  const staleCalls: string[] = [];
+  const delivered: string[] = [];
+  const notices: Array<{ level: string; text: string }> = [];
+  const desktopAlerts: Array<{ title: string; body: string }> = [];
+  const statuses: Array<string | undefined> = [];
+  let supervisor: WorkerSupervisor | undefined;
+
+  const pi = {
+    on(event: string, fn: (event: any, ctx: any) => Promise<void> | void) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerTool() {},
+    registerCommand() {},
+    sendUserMessage(text: string) {
+      if (invalidated) {
+        staleCalls.push(`sendUserMessage:${text.slice(0, 60)}`);
+        throw new Error("Stale invalidated pi.sendUserMessage called after reload!");
+      }
+      delivered.push(text);
+    },
+    setModel: async () => true,
+    setThinkingLevel() {},
+    getAllTools: () => [],
+    events: { on() {}, emit() {} },
+  };
+
+  const ctx = {
+    hasUI: true,
+    cwd: opts.cwd,
+    sessionManager: {
+      getSessionFile: () => opts.sessionFile,
+      getCwd: () => opts.cwd,
+    },
+    modelRegistry: { find: () => undefined },
+    ui: {
+      notify(text: string, level = "info") {
+        if (invalidated) {
+          staleCalls.push(`ui.notify:${level}:${text.slice(0, 60)}`);
+          throw new Error("Stale invalidated ctx.ui.notify called after reload!");
+        }
+        notices.push({ level, text });
+      },
+      setStatus(_key: string, text: string | undefined) {
+        if (invalidated) {
+          staleCalls.push(`ui.setStatus:${String(text)}`);
+          return;
+        }
+        statuses.push(text);
+      },
+    },
+  };
+
+  const notifier = {
+    notify(title: string, body: string) {
+      if (invalidated) {
+        staleCalls.push(`notifier:${title}:${body.slice(0, 60)}`);
+        throw new Error("Stale invalidated notifier.notify called after reload!");
+      }
+      desktopAlerts.push({ title, body });
+    },
+  };
+
+  activate(pi as any, {
+    isWorker: false,
+    triggerTickMs: 60_000,
+    inboxPollMs: 60_000,
+    ...opts.overrides,
+    agentDir: opts.agentDir,
+    notifier,
+    onNotify: (level, text) => {
+      if (invalidated) {
+        staleCalls.push(`onNotify:${level}:${text.slice(0, 60)}`);
+      }
+    },
+    onWorkers: (s) => {
+      if (s) supervisor = s;
+    },
+  });
+
+  const emit = async (eventName: string, eventPayload: any) => {
+    for (const fn of handlers.get(eventName) ?? []) {
+      await fn(eventPayload, ctx);
+    }
+  };
+
+  return {
+    get supervisor() {
+      return supervisor;
+    },
+    delivered,
+    notices,
+    desktopAlerts,
+    statuses,
+    staleCalls,
+    async start(reason: "startup" | "reload" = "startup") {
+      await emit("session_start", { type: "session_start", reason });
+    },
+    async shutdown(reason?: string) {
+      await emit("session_shutdown", reason === undefined ? { type: "session_shutdown" } : { type: "session_shutdown", reason });
+      invalidated = true;
+    },
+  };
+}
+
+test("reload handoff two-closure isolation: buffers needs_input, crash/problem, split UTF-8 chunk, and rapid double reload with zero stale old-closure calls", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-reload-isolation-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Isolation checks", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+  const spawnCfg = { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1", FAKE_RPC_CTRL: "1" } };
+
+  const c1 = createReloadTestClosure({ agentDir, sessionFile: bp.session, cwd: workspace, overrides: { workerSpawnConfig: spawnCfg } });
+  const c2 = createReloadTestClosure({ agentDir, sessionFile: bp.session, cwd: workspace, overrides: { workerSpawnConfig: spawnCfg } });
+  const c3 = createReloadTestClosure({ agentDir, sessionFile: bp.session, cwd: workspace, overrides: { workerSpawnConfig: spawnCfg } });
+
+  try {
+    await c1.start("startup");
+    assert.ok(c1.supervisor);
+    const wDlg = await c1.supervisor!.startWorker({ label: "gap-dlg", prompt: "STAY_QUIET" });
+    const wCrash = await c1.supervisor!.startWorker({ label: "gap-crash", prompt: "STAY_QUIET" });
+    const wSplit = await c1.supervisor!.startWorker({ label: "gap-split", prompt: "STAY_QUIET" });
+    const wDouble = await c1.supervisor!.startWorker({ label: "gap-double", prompt: "STAY_QUIET" });
+
+    await waitUntil(
+      () =>
+        c1.supervisor!.getRecord(wDlg.workerId)?.status === "working" &&
+        c1.supervisor!.getRecord(wCrash.workerId)?.status === "working" &&
+        c1.supervisor!.getRecord(wSplit.workerId)?.status === "working" &&
+        c1.supervisor!.getRecord(wDouble.workerId)?.status === "working",
+      5000,
+    );
+    const pidDlg = readPidsForSession(wDlg.sessionFile)[0]!;
+    const pidSplit = readPidsForSession(wSplit.sessionFile)[0]!;
+    const pidDouble = readPidsForSession(wDouble.sessionFile)[0]!;
+
+    // Emit FIRST half of a multi-byte UTF-8 JSONL frame BEFORE reload!
+    writeFileSync(`${wSplit.sessionFile}.ctrl`, "SPLIT_UTF8_PART1\n", "utf8");
+    await waitUntil(() => existsSync(`${wSplit.sessionFile}.ctrl.ack`), 3000);
+    rmSync(`${wSplit.sessionFile}.ctrl.ack`, { force: true });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Reload #1: shut down c1 with reason="reload" (invalidates c1 completely!).
+    await c1.shutdown("reload");
+
+    // Emit needs_input, unexpected crash, UTF-8 second half, and DONE during the parked gap!
+    writeFileSync(`${wDlg.sessionFile}.ctrl`, "ASK_SELECT:dlg-gap\n", "utf8");
+    writeFileSync(`${wCrash.sessionFile}.ctrl`, "CRASH_NOW\n", "utf8");
+    writeFileSync(`${wSplit.sessionFile}.ctrl`, "SPLIT_UTF8_PART2\n", "utf8");
+    writeFileSync(`${wDouble.sessionFile}.ctrl`, "DONE:DOUBLE_RELOAD_SURVIVED\n", "utf8");
+    await waitUntil(
+      () =>
+        existsSync(`${wDlg.sessionFile}.ctrl.ack`) &&
+        existsSync(`${wCrash.sessionFile}.ctrl.ack`) &&
+        existsSync(`${wSplit.sessionFile}.ctrl.ack`) &&
+        existsSync(`${wDouble.sessionFile}.ctrl.ack`),
+      4000,
+    );
+    await new Promise((r) => setTimeout(r, 50));
+
+    // ZERO stale callbacks invoked on invalidated c1!
+    assert.deepEqual(c1.staleCalls, [], "invalidated closure #1 must NEVER be called during reload gap");
+
+    // Rapid double reload: c2 reclaims AND IMMEDIATELY reloads into c3 BEFORE setTimeout(0) flushes!
+    await c2.start("reload");
+    assert.ok(c2.supervisor);
+    assert.equal(c2.supervisor!.getRecord(wDlg.workerId)?.status, "waiting_input");
+    assert.equal(c2.supervisor!.getRecord(wCrash.workerId)?.status, "error");
+    assert.equal(c2.supervisor!.getRecord(wSplit.workerId)?.lastAssistantText, "SPLIT_OK 🚀 DONE");
+    assert.equal(c2.supervisor!.getRecord(wDouble.workerId)?.lastAssistantText, "DOUBLE_RELOAD_SURVIVED");
+
+    await c2.shutdown("reload");
+    await c3.start("reload");
+    assert.ok(c3.supervisor);
+
+    // Wait for deferred deliveries to flush into c3!
+    await waitUntil(() => c3.delivered.length >= 4, 3000);
+    assert.deepEqual(c1.staleCalls, [], "closure #1 stayed completely untouched");
+    assert.deepEqual(c2.staleCalls, [], "closure #2 stayed completely untouched after rapid double reload");
+    assert.equal(c2.delivered.length, 0, "rapid double reload carried buffered events forward without delivering to c2");
+
+    // Verify all 4 events arrived cleanly in c3!
+    assert.ok(c3.delivered.some((m) => m.includes("needs_input") && m.includes("dlg-gap")), "gap needs_input delivered to new closure");
+    assert.ok(c3.delivered.some((m) => m.includes("problem") && m.includes("gap fatal worker crash")), "gap crash problem delivered to new closure");
+    assert.ok(c3.delivered.some((m) => m.includes("SPLIT_OK 🚀 DONE")), "split multi-byte UTF-8 JSONL reassembled losslessly across reload");
+    assert.ok(c3.delivered.some((m) => m.includes("DOUBLE_RELOAD_SURVIVED")), "rapid double reload flushed buffered DONE to final closure");
+    assert.ok(c3.desktopAlerts.some((a) => a.title.includes("needs input")), "gap needs_input desktop alert delivered to new closure");
+    assert.ok(c3.desktopAlerts.some((a) => a.title.includes("problem")), "gap crash desktop alert delivered to new closure");
+
+    // Live surviving workers still have identical PIDs and accept commands through c3!
+    assert.deepEqual(readPidsForSession(wDlg.sessionFile), [pidDlg]);
+    assert.deepEqual(readPidsForSession(wSplit.sessionFile), [pidSplit]);
+    assert.deepEqual(readPidsForSession(wDouble.sessionFile), [pidDouble]);
+    await c3.supervisor!.respondToDialog(wDlg.workerId, "dlg-gap", { value: "staging" });
+    await waitUntil(() => c3.delivered.some((m) => m.includes("ANSWERED:") && m.includes("staging")), 4000);
+    assert.deepEqual(readPidsForSession(wDlg.sessionFile), [pidDlg]);
+  } finally {
+    await c3.shutdown("quit").catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reload handoff safety fallback timer: unreclaimed bundle runs stopAll() after TTL, kills children, marks active workers interrupted, releases lock, and preserves .jsonl", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-reload-fallback-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "orch", name: "Orch", role: "Fallback check", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "orch");
+  const spawnCfg = { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1" } };
+  const handoffKey = createReloadHandoffKey(agentDir, "orch", bp.session);
+
+  const c1 = createReloadTestClosure({
+    agentDir,
+    sessionFile: bp.session,
+    cwd: workspace,
+    overrides: { workerSpawnConfig: spawnCfg, workerReloadHandoffTtlMs: 150 },
+  });
+
+  try {
+    await c1.start("startup");
+    const wWork = await c1.supervisor!.startWorker({ label: "fb-work", prompt: "STAY_QUIET" });
+    const wWait = await c1.supervisor!.startWorker({ label: "fb-wait", prompt: "ASK_SELECT" });
+    const wIdle = await c1.supervisor!.startWorker({ label: "fb-idle", prompt: "quick" });
+    await waitUntil(
+      () =>
+        c1.supervisor!.getRecord(wWork.workerId)?.status === "working" &&
+        c1.supervisor!.getRecord(wWait.workerId)?.status === "waiting_input" &&
+        c1.supervisor!.getRecord(wIdle.workerId)?.status === "idle",
+      5000,
+    );
+    const pidWork = readPidsForSession(wWork.sessionFile)[0]!;
+    const pidWait = readPidsForSession(wWait.sessionFile)[0]!;
+    const pidIdle = readPidsForSession(wIdle.sessionFile)[0]!;
+    const workBytes = readFileSync(wWork.sessionFile, "utf8");
+    const waitBytes = readFileSync(wWait.sessionFile, "utf8");
+    const idleBytes = readFileSync(wIdle.sessionFile, "utf8");
+
+    // Park via reload and deliberately DO NOT reclaim (simulates disabled extension or failed reload).
+    await c1.shutdown("reload");
+
+    // Immediately after reload shutdown (before 150ms TTL), workers and lock stay parked!
+    assert.equal(isPidAlive(pidWork), true, "working child initially stays alive while parked");
+    assert.equal(isPidAlive(pidWait), true, "waiting child initially stays alive while parked");
+    assert.equal(isPidAlive(pidIdle), true, "idle child initially stays alive while parked");
+    assert.equal(getReloadHandoffRegistry().has(handoffKey), true, "handoff parked in global registry");
+    assert.equal(existsSync(bp.lock), true, "lock retained while parked");
+
+    // Wait for safety fallback timer to expire and clean up everything!
+    await waitUntil(
+      () =>
+        !isPidAlive(pidWork) &&
+        !isPidAlive(pidWait) &&
+        !isPidAlive(pidIdle) &&
+        !existsSync(bp.lock) &&
+        !getReloadHandoffRegistry().has(handoffKey),
+      4000,
+    );
+
+    // Zero stale calls on old closure c1!
+    assert.deepEqual(c1.staleCalls, [], "fallback must never invoke invalidated old closure callbacks");
+
+    // Persisted workers.json accurately marks active workers interrupted and idle worker stopped!
+    const disk = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: Array<Record<string, unknown>> };
+    const byId = new Map(disk.workers.map((w) => [String(w.workerId), w]));
+    assert.equal(byId.get(wWork.workerId)?.status, "interrupted");
+    assert.equal(byId.get(wWork.workerId)?.interruptedFrom, "working");
+    assert.equal("interruptedNotified" in (byId.get(wWork.workerId) ?? {}), false);
+    assert.equal(byId.get(wWait.workerId)?.status, "interrupted");
+    assert.equal(byId.get(wWait.workerId)?.interruptedFrom, "waiting_input");
+    assert.equal("pendingDialog" in (byId.get(wWait.workerId) ?? {}), false);
+    assert.equal(byId.get(wIdle.workerId)?.status, "stopped");
+
+    // All .jsonl files strictly preserved!
+    assert.equal(readFileSync(wWork.sessionFile, "utf8"), workBytes);
+    assert.equal(readFileSync(wWait.sessionFile, "utf8"), waitBytes);
+    assert.equal(readFileSync(wIdle.sessionFile, "utf8"), idleBytes);
+
+    // Next fresh session open cleanly acquires the freed lock and surfaces the 2 interrupted workers once!
+    const cNext = createReloadTestClosure({ agentDir, sessionFile: bp.session, cwd: workspace, overrides: { workerSpawnConfig: spawnCfg } });
+    try {
+      await cNext.start("startup");
+      await waitUntil(() => cNext.delivered.length === 1, 2000);
+      assert.match(cNext.delivered[0]!, new RegExp(wWork.workerId));
+      assert.match(cNext.delivered[0]!, new RegExp(wWait.workerId));
+      assert.doesNotMatch(cNext.delivered[0]!, new RegExp(wIdle.workerId));
+    } finally {
+      await cNext.shutdown("quit").catch(() => {});
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reload handoff boundaries: real shutdown (quit/undefined) kills & interrupts, deferred self-delete on reload stops & finalizes, zero-worker reload parks nothing, and repeated reloads leak zero listeners", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-reload-bounds-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "quitbot", name: "QuitBot", role: "Real shutdown checks", cwd: workspace });
+  store.createBot({ id: "delbot", name: "DelBot", role: "Self delete on reload", cwd: workspace });
+  store.createBot({ id: "emptybot", name: "EmptyBot", role: "Zero live workers", cwd: workspace });
+  const spawnCfg = { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1" } };
+
+  const exitListenersBefore = process.listenerCount("exit");
+
+  try {
+    // 1. Real shutdown and session switches (quit/new/resume/fork/undefined) kill workers immediately and mark working -> interrupted.
+    for (const reason of ["quit", "new", "resume", "fork", undefined] as const) {
+      const bp = getSingleBotPaths(agentDir, "quitbot");
+      const key = createReloadHandoffKey(agentDir, "quitbot", bp.session);
+      const c = createReloadTestClosure({ agentDir, sessionFile: bp.session, cwd: workspace, overrides: { workerSpawnConfig: spawnCfg } });
+      await c.start("startup");
+      const w = await c.supervisor!.startWorker({ label: `real-${String(reason)}`, prompt: "STAY_QUIET" });
+      await waitUntil(() => c.supervisor!.getRecord(w.workerId)?.status === "working", 4000);
+      const pid = readPidsForSession(w.sessionFile)[0]!;
+      const bytes = readFileSync(w.sessionFile, "utf8");
+
+      await c.shutdown(reason);
+      assert.equal(isPidAlive(pid), false, `reason=${String(reason)} must terminate worker immediately`);
+      assert.equal(getReloadHandoffRegistry().has(key), false, `reason=${String(reason)} must never park handoff`);
+      assert.equal(existsSync(bp.lock), false, `reason=${String(reason)} must release .lock immediately`);
+      const disk = JSON.parse(readFileSync(bp.workersRegistry, "utf8")) as { workers: Array<Record<string, unknown>> };
+      assert.equal(disk.workers.find((r) => r.workerId === w.workerId)?.status, "interrupted");
+      assert.equal(readFileSync(w.sessionFile, "utf8"), bytes, ".jsonl preserved on real shutdown");
+    }
+
+    // 2. Deferred self-delete followed by session_shutdown(reason="reload") MUST stop workers & finalize delete (never park!).
+    const delBp = getSingleBotPaths(agentDir, "delbot");
+    const delKey = createReloadHandoffKey(agentDir, "delbot", delBp.session);
+    let delSup: WorkerSupervisor | undefined;
+    let askedDelete = false;
+    const hDel = await createBotHarness({
+      agentDir,
+      workspace,
+      sessionFile: delBp.session,
+      overrides: {
+        triggerTickMs: 60_000,
+        workerSpawnConfig: spawnCfg,
+        onWorkers: (s) => {
+          if (s) delSup = s;
+        },
+      },
+      replies: () => {
+        if (!askedDelete) {
+          askedDelete = true;
+          return { kind: "tool", name: "bot_manage", args: { action: "delete", id: "delbot" } };
+        }
+        return { kind: "text", text: "self-deleted" };
+      },
+    });
+    try {
+      assert.ok(delSup);
+      const wDel = await delSup!.startWorker({ label: "doomed-worker", prompt: "STAY_QUIET" });
+      await waitUntil(() => delSup!.getRecord(wDel.workerId)?.status === "working", 4000);
+      const delPid = readPidsForSession(wDel.sessionFile)[0]!;
+      assert.equal(isPidAlive(delPid), true);
+
+      await hDel.prompt("Delete yourself now");
+      assert.equal(isPidAlive(delPid), false, "deferred self-delete stops live worker immediately");
+
+      // Reload after deferred self-delete finalizes delete cleanly (keeping session.jsonl) and parks NOTHING!
+      await hDel.session().reload();
+      assert.equal(getReloadHandoffRegistry().has(delKey), false, "deleted bot must NEVER park a reload handoff");
+      assert.equal(existsSync(delBp.config), false, "bot.json removed on reload after deferred self-delete");
+      assert.equal(existsSync(delBp.lock), false, ".lock removed on reload after deferred self-delete");
+      assert.equal(existsSync(delBp.session), true, "session.jsonl preserved on reload after deferred self-delete");
+    } finally {
+      await hDel.dispose().catch(() => {});
+    }
+
+    // 3. Zero-live-worker reload parks nothing and releases .lock immediately.
+    const emptyBp = getSingleBotPaths(agentDir, "emptybot");
+    const emptyKey = createReloadHandoffKey(agentDir, "emptybot", emptyBp.session);
+    const cEmpty = createReloadTestClosure({ agentDir, sessionFile: emptyBp.session, cwd: workspace, overrides: { workerSpawnConfig: spawnCfg } });
+    await cEmpty.start("startup");
+    const wQuick = await cEmpty.supervisor!.startWorker({ label: "stopped-only", prompt: "hi" });
+    await waitUntil(() => cEmpty.supervisor!.getRecord(wQuick.workerId)?.status === "idle", 4000);
+    await cEmpty.supervisor!.stopWorker(wQuick.workerId);
+    await cEmpty.shutdown("reload");
+    assert.equal(getReloadHandoffRegistry().has(emptyKey), false, "zero live workers must not park an empty handoff bundle");
+    assert.equal(existsSync(emptyBp.lock), false, "zero-live-worker reload releases .lock immediately");
+
+    // 4. 5 consecutive real reloads keep one PID alive, leave 0 registry entries, and leak 0 process exit listeners!
+    const hLoop = await createBotHarness({
+      agentDir,
+      workspace,
+      sessionFile: emptyBp.session,
+      overrides: {
+        triggerTickMs: 60_000,
+        workerSpawnConfig: spawnCfg,
+        onWorkers: (s) => {
+          if (s) delSup = s;
+        },
+      },
+    });
+    try {
+      const wLoop = await delSup!.startWorker({ label: "five-reloads", prompt: "STAY_QUIET" });
+      await waitUntil(() => delSup!.getRecord(wLoop.workerId)?.status === "working", 4000);
+      const loopPid = readPidsForSession(wLoop.sessionFile)[0]!;
+      for (let i = 0; i < 5; i++) {
+        await hLoop.session().reload();
+        assert.equal(isPidAlive(loopPid), true, `worker PID alive after reload #${i + 1}`);
+        assert.equal(delSup!.getRecord(wLoop.workerId)?.status, "working", `worker stays working after reload #${i + 1}`);
+        assert.equal(getReloadHandoffRegistry().has(emptyKey), false, `registry cleared after reload #${i + 1}`);
+      }
+      assert.deepEqual(readPidsForSession(wLoop.sessionFile), [loopPid]);
+      assert.equal(process.listenerCount("exit"), exitListenersBefore, "zero leaked process exit listeners after 5 reloads");
+    } finally {
+      await hLoop.dispose().catch(() => {});
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reload handoff defensive paths: incompatible handoff schema version falls back safely and runReloadExitCleanupSync terminates parked children and frees lock", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d4-reload-defensive-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const fakeBin = writeFakeRpcBin(root);
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "skew", name: "Skew", role: "Version skew check", cwd: workspace });
+  store.createBot({ id: "exithook", name: "ExitHook", role: "Process exit backstop", cwd: workspace });
+  const spawnCfg = { piBin: fakeBin, extraEnv: { FAKE_RPC_WRITE_PID: "1" } };
+  const exitListenersBefore = process.listenerCount("exit");
+
+  try {
+    // 1. Version skew: parked handoff carrying incompatible version runs fallback safely (kills child,
+    //    marks active worker interrupted, releases lock, empties registry) and fresh session starts cleanly!
+    const skewBp = getSingleBotPaths(agentDir, "skew");
+    const skewKey = createReloadHandoffKey(agentDir, "skew", skewBp.session);
+    const cSkew1 = createReloadTestClosure({
+      agentDir,
+      sessionFile: skewBp.session,
+      cwd: workspace,
+      overrides: { workerSpawnConfig: spawnCfg, workerReloadHandoffTtlMs: 30_000 },
+    });
+    await cSkew1.start("startup");
+    const wSkew = await cSkew1.supervisor!.startWorker({ label: "skew-worker", prompt: "STAY_QUIET" });
+    await waitUntil(
+      () =>
+        cSkew1.supervisor!.getRecord(wSkew.workerId)?.status === "working" &&
+        readFileSync(wSkew.sessionFile, "utf8").includes("STAY_QUIET"),
+      4000,
+    );
+    const skewPid = readPidsForSession(wSkew.sessionFile)[0]!;
+    const skewBytes = readFileSync(wSkew.sessionFile, "utf8");
+    await cSkew1.shutdown("reload");
+
+    const parkedSkew = getReloadHandoffRegistry().get(skewKey);
+    assert.ok(parkedSkew, "handoff parked before version skew simulation");
+    (parkedSkew as { version: number }).version = 999;
+
+    const cSkew2 = createReloadTestClosure({
+      agentDir,
+      sessionFile: skewBp.session,
+      cwd: workspace,
+      overrides: { workerSpawnConfig: spawnCfg },
+    });
+    try {
+      await cSkew2.start("reload");
+      assert.equal(isPidAlive(skewPid), false, "incompatible version fallback must terminate parked child");
+      assert.equal(getReloadHandoffRegistry().has(skewKey), false, "incompatible entry removed from registry");
+      assert.equal(cSkew2.supervisor!.getRecord(wSkew.workerId)?.status, "interrupted");
+      assert.equal(readFileSync(wSkew.sessionFile, "utf8"), skewBytes, ".jsonl preserved on version-skew fallback");
+      assert.deepEqual(cSkew1.staleCalls, [], "old closure never invoked during version-skew fallback");
+    } finally {
+      await cSkew2.shutdown("quit").catch(() => {});
+    }
+
+    // 2. Abrupt host process exit backstop: runReloadExitCleanupSync terminates parked child, releases lock,
+    //    clears registry, and detaches process.on("exit") listener cleanly.
+    const exitBp = getSingleBotPaths(agentDir, "exithook");
+    const exitKey = createReloadHandoffKey(agentDir, "exithook", exitBp.session);
+    const cExit = createReloadTestClosure({
+      agentDir,
+      sessionFile: exitBp.session,
+      cwd: workspace,
+      overrides: { workerSpawnConfig: spawnCfg, workerReloadHandoffTtlMs: 30_000 },
+    });
+    await cExit.start("startup");
+    const wExit = await cExit.supervisor!.startWorker({ label: "exit-backstop", prompt: "STAY_QUIET" });
+    await waitUntil(() => cExit.supervisor!.getRecord(wExit.workerId)?.status === "working", 4000);
+    const exitPid = readPidsForSession(wExit.sessionFile)[0]!;
+    await cExit.shutdown("reload");
+
+    assert.equal(getReloadHandoffRegistry().has(exitKey), true);
+    assert.equal(existsSync(exitBp.lock), true);
+    assert.equal(isPidAlive(exitPid), true);
+
+    runReloadExitCleanupSync();
+
+    await waitUntil(() => !isPidAlive(exitPid), 3000);
+    assert.equal(existsSync(exitBp.lock), false, "exit backstop must release retained bot .lock");
+    assert.equal(getReloadHandoffRegistry().size, 0, "exit backstop must clear global handoff registry");
+    assert.equal(process.listenerCount("exit"), exitListenersBefore, "exit backstop must detach process exit listener");
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

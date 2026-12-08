@@ -10,6 +10,7 @@ export const DEFAULT_TRIGGER_TIMEOUT_MS = 60_000;
 export const DEFAULT_WORKER_QUIET_MS = 10 * 60 * 1000;
 export const DEFAULT_WORKER_IDLE_STOP_MS = 30 * 60 * 1000;
 export const DEFAULT_WORKER_STALE_UNLINK_MS = 3 * 24 * 60 * 60 * 1000;
+export const DEFAULT_WORKER_RELOAD_HANDOFF_TTL_MS = 15_000;
 
 export const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type BotThinkingLevel = (typeof VALID_THINKING_LEVELS)[number];
@@ -188,7 +189,7 @@ export interface WorkerRecord {
   lastAssistantText?: string;
   lastError?: string;
   pendingDialog?: PendingWorkerDialog;
-  /** Active status prior to reload/shutdown/crash interruption (present only while status === "interrupted"). */
+  /** Active status prior to shutdown/crash interruption (present only while status === "interrupted"). */
   interruptedFrom?: WorkerInterruptedFrom;
   /** True once the post-restart notice for this interruption has been delivered (absent until delivered; cleared on leave). */
   interruptedNotified?: boolean;

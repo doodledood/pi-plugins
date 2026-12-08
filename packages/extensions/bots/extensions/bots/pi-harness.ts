@@ -248,7 +248,7 @@ export async function createBotHarness(opts: BotHarnessOptions = {}): Promise<Bo
     await credentials.modify(TEST_PROVIDER, async () => ({ type: "api_key", key: "test-key" }));
     const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: null });
     const registry = new ModelRegistry(modelRuntime);
-    registry.registerProvider(TEST_PROVIDER, {
+    const providerConfig = {
       api: TEST_API,
       baseUrl: TEST_MODEL.baseUrl,
       models: [
@@ -256,7 +256,8 @@ export async function createBotHarness(opts: BotHarnessOptions = {}): Promise<Bo
         { id: ALT_MODEL.id, name: ALT_MODEL.name, reasoning: true, input: ["text"], cost: ALT_MODEL.cost, contextWindow: 1_000_000, maxTokens: 1_000 },
       ],
       streamSimple,
-    } as any);
+    };
+    registry.registerProvider(TEST_PROVIDER, providerConfig as any);
 
     const settingsManager = SettingsManager.inMemory({
       compaction: { enabled: false },
@@ -275,6 +276,12 @@ export async function createBotHarness(opts: BotHarnessOptions = {}): Promise<Bo
         noThemes: true,
         noContextFiles: true,
         extensionFactories: [
+          {
+            name: "scripted-bots-provider",
+            factory: (pi) => {
+              pi.registerProvider(TEST_PROVIDER, providerConfig as any);
+            },
+          },
           {
             name: "pi-bots",
             factory: (pi) =>
