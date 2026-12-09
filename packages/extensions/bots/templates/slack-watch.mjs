@@ -14,8 +14,11 @@ const fresh = (rel) => {
 const {
   compareSlackTs,
   isBotAuthoredText,
+  isRobotPrefixed,
+  loadSlackConfig,
   parseChannelMessages,
   parseThreadMessages,
+  resolveBotsRoot,
   unwrapSlackMcpPayload,
 } = await fresh("./slack-core.mjs");
 
@@ -118,6 +121,10 @@ export async function run(ctx) {
     writeJsonAtomic(watchesFile, active);
   }
 
+  const ownerUserId = loadSlackConfig(resolveBotsRoot(ctx)).ownerUserId || "";
+  const isOwnBotReply = (m) =>
+    ownerUserId ? m?.senderId === ownerUserId && isBotAuthoredText(m?.text) : isRobotPrefixed(m?.text);
+
   const prevCursors =
     ctx.state && typeof ctx.state.cursors === "object" && ctx.state.cursors !== null
       ? ctx.state.cursors
@@ -165,9 +172,9 @@ export async function run(ctx) {
     if (newest && compareSlackTs(newest, prev) > 0) {
       nextCursors[id] = newest;
       const newMsgs = parsed.filter((m) => m.ts && compareSlackTs(m.ts, prev) > 0);
-      const nonBotNew = newMsgs.filter((m) => !isBotAuthoredText(m.text));
+      const nonBotNew = newMsgs.filter((m) => !isOwnBotReply(m));
 
-      // If we parsed structured messages and every new one is our own 🤖 reply, advance cursor quietly.
+      // If we parsed structured messages and every new one is our own 🤖/MCP reply, advance cursor quietly.
       if (newMsgs.length > 0 && nonBotNew.length === 0) {
         continue;
       }
