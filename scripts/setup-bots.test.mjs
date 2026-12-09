@@ -7,7 +7,10 @@ import { fileURLToPath } from "node:url";
 import { run as runMemoryPrune } from "../packages/extensions/bots/templates/memory-prune.mjs";
 import {
   buildMorningBriefPrompt,
+  collectSlackCandidates,
+  filterUnanswered,
   loadMorningBriefConfig,
+  parsePermalink,
   run as runMorningBrief,
   shouldFireMorningBrief,
 } from "../packages/extensions/bots/templates/morning-brief.mjs";
@@ -1100,21 +1103,118 @@ test("morning-brief: timezone/workdays/catch-up, once-per-day dedup, invalid con
     assert.equal(emitted.length, 2, "next tick after failed emit must retry and succeed");
     assert.equal(state.lastSentDate, "2026-12-09");
 
-    // 2. Slack-configured run (with selfDmChannelId) routes to self-DM + includes slack-inbox.jsonl
+    // 2. Slack-configured run (with selfDmChannelId) routes to self-DM + includes slack-inbox.jsonl + bot-PR filter
     writeFileSync(
       join(dir, "_shared", "slack-inbox.config.json"),
       JSON.stringify({
         ownerName: "Alex",
+        ownerUserId: "UOWNER1",
         selfDmChannelId: "D111",
+        noiseBotNames: ["Deploy Bot"],
         morningBrief: { timeZone: "UTC", startHour: 9, catchupEndHour: 15 },
       }),
     );
     const cfg = loadMorningBriefConfig(dir);
     assert.equal(cfg.includeSlackLog, true);
+    assert.equal(cfg.ownerUserId, "UOWNER1");
     const slackPrompt = buildMorningBriefPrompt(new Date("2026-12-08T09:00:00Z"), cfg);
     assert.match(slackPrompt, /slack_send_message\(channel_id="D111"/);
     assert.match(slackPrompt, /slack-inbox\.jsonl/);
+    assert.match(slackPrompt, /slack_read_thread/);
+    assert.match(slackPrompt, /UOWNER1/);
+    assert.match(slackPrompt, /Skip bot-authored PRs/);
     assert.match(slackPrompt, /ONLY\*\* one short line/);
+
+    // 3. Deterministic Slack pre-verification: collectSlackCandidates + filterUnanswered + run() integration
+    assert.deepEqual(parsePermalink("https://example.slack.com/archives/C123/p1700000001000200?thread_ts=1700000000.000100"), {
+      channelId: "C123",
+      ts: "1700000001.000200",
+      threadTs: "1700000000.000100",
+    });
+
+    const nowMs = Date.parse("2026-12-10T09:05:00Z");
+    const logLines = [
+      // Too old (>18h) -> skipped
+      JSON.stringify({ kind: "event", loggedAt: "2026-12-09T10:00:00.000Z", convKey: "COLD:1", senderName: "Old", permalink: "https://example.slack.com/archives/COLD/p1700000000000001" }),
+      JSON.stringify({ kind: "triage", loggedAt: "2026-12-09T10:01:00.000Z", convKey: "COLD:1", channelName: "#old", priority: "now", reason: "old" }),
+      // Thread Alex already answered -> dropped by filterUnanswered
+      JSON.stringify({ kind: "event", loggedAt: "2026-12-10T07:00:00.000Z", convKey: "C100:1700000000.000100", senderName: "Alice", permalink: "https://example.slack.com/archives/C100/p1700000001000200?thread_ts=1700000000.000100" }),
+      JSON.stringify({ kind: "triage", loggedAt: "2026-12-10T07:01:00.000Z", convKey: "C100:1700000000.000100", channelName: "#eng", priority: "now", reason: "Asked about release", targetBot: "chief-of-staff" }),
+      // Root DM Alex answered later in channel -> dropped by filterUnanswered via slack_read_channel
+      JSON.stringify({ kind: "event", loggedAt: "2026-12-10T07:10:00.000Z", convKey: "D200:root", senderName: "Bob", permalink: "https://example.slack.com/archives/D200/p1700000002000000" }),
+      JSON.stringify({ kind: "triage", loggedAt: "2026-12-10T07:11:00.000Z", convKey: "D200:root", channelName: "Bob", priority: "now", reason: "Quick sync?", targetBot: "chief-of-staff" }),
+      // Unanswered thread routed to specialist bot -> kept with routed tag
+      JSON.stringify({ kind: "event", loggedAt: "2026-12-10T07:20:00.000Z", convKey: "C300:1700000003.000000", senderName: "Cara", permalink: "https://example.slack.com/archives/C300/p1700000003000100?thread_ts=1700000003.000000" }),
+      JSON.stringify({ kind: "triage", loggedAt: "2026-12-10T07:21:00.000Z", convKey: "C300:1700000003.000000", channelName: "#billing", priority: "now", reason: "Needs sign-off", targetBot: "backend-ops" }),
+      // Bot-authored triage item -> skipped by collectSlackCandidates
+      JSON.stringify({ kind: "event", loggedAt: "2026-12-10T07:25:00.000Z", convKey: "C400:root", senderName: "Deploy Bot", isBot: false, permalink: "https://example.slack.com/archives/C400/p1700000004000000" }),
+      JSON.stringify({ kind: "triage", loggedAt: "2026-12-10T07:26:00.000Z", convKey: "C400:root", channelName: "#deploys", priority: "now", reason: "Deploy failed" }),
+      // Saved-for-Later reminder logged as event (logged_noise:usernoted:saved) -> kept without MCP check
+      JSON.stringify({ kind: "event", loggedAt: "2026-12-10T07:30:00.000Z", convKey: "C500:root", channelId: "C500", channelName: "#design", senderName: "Saved", ts: "1700000005.000000", permalink: "https://example.slack.com/archives/C500/p1700000005000000", text: "Review RFC tomorrow", stage2Status: "logged_noise:usernoted:saved" }),
+      // Thread where Slack MCP read fails -> kept with [answered-check failed]
+      JSON.stringify({ kind: "event", loggedAt: "2026-12-10T07:40:00.000Z", convKey: "C600:1700000006.000000", senderName: "Dana", permalink: "https://example.slack.com/archives/C600/p1700000006000100?thread_ts=1700000006.000000" }),
+      JSON.stringify({ kind: "triage", loggedAt: "2026-12-10T07:41:00.000Z", convKey: "C600:1700000006.000000", channelName: "#ops", priority: "now", reason: "Check quota" }),
+    ];
+
+    const collected = collectSlackCandidates(logLines, nowMs, { noiseBotNames: ["deploy bot"] });
+    assert.deepEqual(
+      collected.map((c) => c.channelId),
+      ["C100", "D200", "C300", "C500", "C600"],
+      "collectSlackCandidates keeps recent human now items + saved reminders and skips stale/bot entries",
+    );
+
+    const mcpCalls = [];
+    const mockMcp = {
+      async call(tool, args) {
+        mcpCalls.push({ tool, args });
+        if (tool === "slack_read_thread" && args.channel_id === "C100") {
+          return "=== THREAD PARENT MESSAGE ===\nFrom: Alice (UALICE1)\nMessage TS: 1700000000.000100\n--- Reply 1 of 1 ---\nFrom: Alex (UOWNER1)\nMessage TS: 1700000001.000300\nDone!";
+        }
+        if (tool === "slack_read_thread" && args.channel_id === "D200") {
+          return "=== THREAD PARENT MESSAGE ===\nFrom: Bob (UBOB1)\nMessage TS: 1700000002.000000\nQuick sync?";
+        }
+        if (tool === "slack_read_channel" && args.channel_id === "D200") {
+          return "=== Message from Alex (UOWNER1) at 2026-12-10 07:15 ===\nMessage TS: 1700000002.500000\nSure!";
+        }
+        if (tool === "slack_read_thread" && args.channel_id === "C300") {
+          return "=== THREAD PARENT MESSAGE ===\nFrom: Cara (UCARA1)\nMessage TS: 1700000003.000000\nNeeds sign-off from <@UOWNER1>";
+        }
+        if (tool === "slack_read_thread" && args.channel_id === "C600") {
+          throw new Error("slack rate limited");
+        }
+        return "";
+      },
+    };
+
+    const filtered = await filterUnanswered({ mcp: mockMcp }, collected, "UOWNER1");
+    assert.deepEqual(
+      filtered.map((c) => ({ id: c.channelId, saved: c.saved, unverified: Boolean(c.unverified) })),
+      [
+        { id: "C300", saved: false, unverified: false },
+        { id: "C500", saved: true, unverified: false },
+        { id: "C600", saved: false, unverified: true },
+      ],
+    );
+    assert.ok(mcpCalls.every((c) => c.args.response_format === "detailed"), "pre-verification requests detailed Slack format");
+
+    // End-to-end run() with slack-inbox.jsonl emits pre-verified Slack list directly in the prompt
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    writeFileSync(join(dir, "_shared", "state", "slack-inbox.jsonl"), `${logLines.join("\n")}\n`);
+    await runAt("2026-12-10T09:05:00Z", { mcp: mockMcp });
+    assert.equal(emitted.length, 3);
+    const verifiedPrompt = emitted[2];
+    assert.match(verifiedPrompt, /Overnight Slack — pre-verified, use ONLY this list/);
+    assert.doesNotMatch(verifiedPrompt, /Alice in #eng/);
+    assert.doesNotMatch(verifiedPrompt, /Bob in Bob/);
+    assert.match(verifiedPrompt, /Cara in #billing — Needs sign-off.*\(routed to `backend-ops`\)/);
+    assert.match(verifiedPrompt, /Review RFC tomorrow.*\[saved reminder\]/);
+    assert.match(verifiedPrompt, /Dana in #ops — Check quota.*\[answered-check failed\]/);
+
+    // Empty pre-verified list renders explicit all-clear line
+    writeFileSync(join(dir, "_shared", "state", "slack-inbox.jsonl"), "");
+    await runAt("2026-12-11T09:05:00Z", { mcp: mockMcp });
+    assert.equal(emitted.length, 4);
+    assert.match(emitted[3], /\(none — all clear on Slack\)/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
