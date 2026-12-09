@@ -937,6 +937,26 @@ test("slack-watch: requests detailed format, advances cursor reliably, and skips
     await runSlackWatch(ctx);
     assert.equal(emitted.length, 1);
     assert.equal(state.cursors["release-chan"], "1796744700.000001");
+
+    // Teammate reply sent via Slack MCP (*Sent using* footer) MUST NOT be skipped as own bot reply
+    mkdirSync(join(dir, "_shared"), { recursive: true });
+    writeFileSync(join(dir, "_shared", "slack-inbox.config.json"), JSON.stringify({ ownerUserId: "U111" }));
+    ctx.botsRoot = dir;
+    payload = {
+      messages: `Channel: #release-ops (C555)\n\n=== Message from Teammate (U202) at 2026-12-08 17:46:00 UTC ===\nMessage TS: 1796744760.000001\n> Found 8 bugs in staging\n> *Sent using* <@U0AFS5L2ETF|Slack MCP>`,
+    };
+    await runSlackWatch(ctx);
+    assert.equal(emitted.length, 2);
+    assert.match(emitted[1], /Found 8 bugs in staging/);
+    assert.equal(state.cursors["release-chan"], "1796744760.000001");
+
+    // Owner's own Slack MCP reply IS still skipped
+    payload = {
+      messages: `Channel: #release-ops (C555)\n\n=== Message from Owner (U111) at 2026-12-08 17:47:00 UTC ===\nMessage TS: 1796744820.000001\n> :robot_face: Fixing now\n> *Sent using* <@U0AFS5L2ETF|Slack MCP>`,
+    };
+    await runSlackWatch(ctx);
+    assert.equal(emitted.length, 2);
+    assert.equal(state.cursors["release-chan"], "1796744820.000001");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
