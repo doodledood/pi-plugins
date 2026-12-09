@@ -2,6 +2,9 @@
 // Fires once per configured workday at/after `startHour` until `catchupEndHour` (same-morning
 // catch-up if the Pi tab or laptop was closed), using the configured IANA timezone (defaulting
 // to the host timezone) and workdays (defaulting to Mon–Fri `[1, 2, 3, 4, 5]`).
+// When Slack MCP and `ownerUserId` are configured, pre-verifies overnight `slack-inbox.jsonl`
+// candidates via `slack_read_thread` / `slack_read_channel` so already-answered threads are
+// dropped deterministically before waking the LLM.
 // Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured in
 // `_shared/slack-inbox.config.json`, or directly in the Pi bot tab when Slack is not used.
 
@@ -14,8 +17,10 @@ const DEFAULT_BOTS_ROOT = join(DEFAULT_AGENT_DIR, "bots");
 const DEFAULT_WORKDAYS = [1, 2, 3, 4, 5]; // Mon–Fri (0=Sun .. 6=Sat)
 const DEFAULT_START_HOUR = 9;
 const DEFAULT_CATCHUP_END_HOUR = 15;
+const DEFAULT_LOOKBACK_MS = 18 * 60 * 60 * 1000;
 const WEEKDAY_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 const PLACEHOLDER_OWNER_NAMES = new Set(["", "your name"]);
+const PLACEHOLDER_OWNER_IDS = new Set(["", "U_YOUR_SLACK_USER_ID"]);
 const PLACEHOLDER_CHANNELS = new Set(["", "D_YOUR_SELF_DM_CHANNEL_ID"]);
 
 export function resolveBotsRoot(ctx) {
@@ -87,8 +92,14 @@ export function loadMorningBriefConfig(botsRoot = DEFAULT_BOTS_ROOT) {
 
   const rawOwner = String(user.ownerName || "").trim();
   const ownerName = PLACEHOLDER_OWNER_NAMES.has(rawOwner.toLowerCase()) ? "the owner" : rawOwner;
+  const rawOwnerId = String(user.ownerUserId || "").trim();
+  const ownerUserId = PLACEHOLDER_OWNER_IDS.has(rawOwnerId) ? "" : rawOwnerId;
   const rawSelfDm = String(user.selfDmChannelId || "").trim();
   const selfDmChannelId = PLACEHOLDER_CHANNELS.has(rawSelfDm) ? "" : rawSelfDm;
+  const defaultBotId = String(user.defaultBotId || "chief-of-staff").trim() || "chief-of-staff";
+  const noiseBotNames = Array.isArray(user.noiseBotNames)
+    ? user.noiseBotNames.map((item) => String(item || "").trim().toLowerCase()).filter(Boolean)
+    : [];
   const slackLogPath = join(botsRoot, "_shared", "state", "slack-inbox.jsonl");
   const includeGitHubPrs = mb.includeGitHubPrs !== false;
   const extraChecks = Array.isArray(mb.extraChecks)
@@ -101,7 +112,10 @@ export function loadMorningBriefConfig(botsRoot = DEFAULT_BOTS_ROOT) {
     startHour,
     catchupEndHour,
     ownerName,
+    ownerUserId,
     selfDmChannelId,
+    defaultBotId,
+    noiseBotNames,
     slackLogPath,
     includeGitHubPrs,
     includeSlackLog: Boolean(selfDmChannelId) || existsSync(slackLogPath),
@@ -152,14 +166,163 @@ export function shouldFireMorningBrief(now, lastSentDate, options = {}) {
   return { shouldFire: true, today: dateKey };
 }
 
+export function parsePermalink(link) {
+  const m = /archives\/([A-Z0-9]+)\/p(\d{10})(\d{6})/i.exec(String(link || ""));
+  if (!m) return undefined;
+  const ts = `${m[2]}.${m[3]}`;
+  const t = /thread_ts=(\d+\.\d+)/.exec(String(link || ""));
+  return { channelId: m[1].toUpperCase(), ts, threadTs: t ? t[1] : ts };
+}
+
+function isBotSender(ev, noiseBotNames = []) {
+  if (!ev) return false;
+  if (ev.isBot) return true;
+  const sender = String(ev.senderName || "").trim();
+  if (!sender) return false;
+  if (/\bbot\b/i.test(sender)) return true;
+  const lower = sender.toLowerCase();
+  return noiseBotNames.some((name) => name && lower.includes(name));
+}
+
+function extractSlackRef(ev, fallbackPermalink = "") {
+  const permalink = ev?.permalink || fallbackPermalink || "";
+  const parsed = parsePermalink(permalink);
+  if (parsed) return { ...parsed, permalink };
+  const channelId = String(ev?.channelId || "").trim().toUpperCase();
+  const ts = String(ev?.ts || "").trim();
+  if (channelId && !channelId.startsWith("USERNOTED:") && ts) {
+    const threadTs = String(ev?.threadTs || "").trim() || ts;
+    return { channelId, ts, threadTs, permalink };
+  }
+  return undefined;
+}
+
+/** Collects recent `now` triage and Saved-for-Later Slack items from `slack-inbox.jsonl`, deduplicated per thread. */
+export function collectSlackCandidates(lines, nowMs, options = {}) {
+  const lookbackMs = Number(options.lookbackMs) > 0 ? Number(options.lookbackMs) : DEFAULT_LOOKBACK_MS;
+  const noiseBotNames = Array.isArray(options.noiseBotNames)
+    ? options.noiseBotNames.map((n) => String(n || "").trim().toLowerCase()).filter(Boolean)
+    : [];
+  const since = new Date(nowMs - lookbackMs).toISOString();
+  const lastEvent = new Map();
+  const out = new Map();
+
+  for (const line of lines) {
+    let r;
+    try {
+      r = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!r || typeof r !== "object" || (r.loggedAt || "") < since) continue;
+
+    if (r.kind === "event") {
+      if (r.convKey) lastEvent.set(r.convKey, r);
+      if (r.stage2Status === "logged_noise:usernoted:saved") {
+        const ref = extractSlackRef(r);
+        if (!ref) continue;
+        const key = `${ref.channelId}:${ref.threadTs}`;
+        out.set(key, {
+          ...ref,
+          channelName: r.channelName || ref.channelId,
+          sender: r.senderName || "",
+          reason: String(r.text || "Saved-for-later reminder").trim().slice(0, 200),
+          targetBot: "",
+          saved: true,
+        });
+      }
+      continue;
+    }
+
+    const saved = r.saved === true || String(r.stage2Status || "").includes("usernoted:saved");
+    if (r.kind !== "triage" || (r.priority !== "now" && !saved)) continue;
+    const ev = lastEvent.get(r.convKey);
+    if (!saved && isBotSender(ev, noiseBotNames)) continue;
+    const ref = extractSlackRef(ev, r.permalink);
+    if (!ref) continue;
+    const key = `${ref.channelId}:${ref.threadTs}`;
+    out.set(key, {
+      ...ref,
+      channelName: r.channelName || ev?.channelName || ref.channelId,
+      sender: ev?.senderName || "",
+      reason: String(r.reason || "").trim(),
+      targetBot: String(r.targetBot || "").trim(),
+      saved,
+    });
+  }
+
+  return [...out.values()];
+}
+
+function mcpText(res) {
+  if (typeof res === "string") return res;
+  const c = res?.content;
+  if (Array.isArray(c)) return c.map((x) => x?.text || "").join("\n");
+  return JSON.stringify(res ?? "");
+}
+
+function extractAuthorIds(text) {
+  const s = String(text || "");
+  const ids = [];
+  for (const m of s.matchAll(/^(?:From: .*|=== Message from .+?)\s*\(([UW][A-Z0-9]+)\)(?:\s+at .*===)?\s*$/gm)) {
+    ids.push(m[1]);
+  }
+  return ids;
+}
+
+/** Drops Slack candidates the owner already answered (latest thread reply or later DM post by `ownerId`). */
+export async function filterUnanswered(ctx, candidates, ownerId) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+  if (!ownerId || typeof ctx?.mcp?.call !== "function") return candidates;
+
+  const kept = [];
+  for (const c of candidates) {
+    if (c.saved) {
+      kept.push(c);
+      continue;
+    }
+    try {
+      const thread = mcpText(
+        await ctx.mcp.call(
+          "slack_read_thread",
+          { channel_id: c.channelId, message_ts: c.threadTs, response_format: "detailed" },
+          "slack",
+        ),
+      );
+      if (extractAuthorIds(thread).at(-1) === ownerId) continue;
+
+      if (c.channelId.startsWith("D") && c.threadTs === c.ts) {
+        const hist = mcpText(
+          await ctx.mcp.call(
+            "slack_read_channel",
+            { channel_id: c.channelId, oldest: c.ts, limit: 20, response_format: "detailed" },
+            "slack",
+          ),
+        );
+        const histAuthors = extractAuthorIds(hist);
+        const ownerPostedLater =
+          histAuthors.length > 0 ? histAuthors.includes(ownerId) : hist.includes(`(${ownerId})`);
+        if (ownerPostedLater) continue;
+      }
+      kept.push(c);
+    } catch {
+      kept.push({ ...c, unverified: true });
+    }
+  }
+  return kept;
+}
+
 export function buildMorningBriefPrompt(now, options = {}) {
   const timeZone = options.timeZone || defaultHostTimeZone();
   validateTimeZone(timeZone);
   const ownerName = options.ownerName || "the owner";
+  const ownerUserId = options.ownerUserId || "";
+  const defaultBotId = options.defaultBotId || "chief-of-staff";
   const selfDmChannelId = options.selfDmChannelId || "";
   const slackLogPath = options.slackLogPath || join(DEFAULT_BOTS_ROOT, "_shared", "state", "slack-inbox.jsonl");
   const includeGitHubPrs = options.includeGitHubPrs !== false;
   const includeSlackLog = options.includeSlackLog ?? Boolean(selfDmChannelId);
+  const slackCandidates = Array.isArray(options.slackCandidates) ? options.slackCandidates : null;
   const extraChecks = Array.isArray(options.extraChecks) ? options.extraChecks.filter(Boolean) : [];
 
   const dateLabel = now.toLocaleDateString("en-US", {
@@ -172,12 +335,30 @@ export function buildMorningBriefPrompt(now, options = {}) {
   const checks = [];
   if (includeGitHubPrs) {
     checks.push(
-      "**GitHub PRs (`gh search prs --state=open --author=@me` and `--review-requested=@me`):** ONLY your PRs that are approved and ready to merge, have failing CI or new unaddressed review comments, or PRs requesting your review. Skip quiet drafts or PRs waiting on someone else unless stale > 2 days.",
+      `**GitHub PRs (\`gh search prs --state=open --author=@me\` and \`--review-requested=@me\`):** ONLY your PRs that are approved and ready to merge, have failing CI or new unaddressed review comments, or PRs where a *person* explicitly asked ${ownerName} to review. Skip bot-authored PRs that merely request review through CODEOWNERS/teams (no count, no list), quiet drafts, and PRs waiting on someone else unless stale > 2 days.`,
     );
   }
-  if (includeSlackLog) {
+  if (slackCandidates) {
+    const itemLines = slackCandidates.length
+      ? slackCandidates.map((c) => {
+          const routedTag = c.targetBot && c.targetBot !== defaultBotId ? ` (routed to \`${c.targetBot}\`)` : "";
+          const savedTag = c.saved ? " [saved reminder]" : "";
+          const unverifiedTag = c.unverified ? " [answered-check failed]" : "";
+          const linkPart = c.permalink ? ` ${c.permalink}` : "";
+          return `   - ${c.sender || "?"} in ${c.channelName} — ${c.reason || "needs attention"}${linkPart}${routedTag}${savedTag}${unverifiedTag}`;
+        })
+      : ["   - (none — all clear on Slack)"];
     checks.push(
-      `**Overnight Slack (\`${slackLogPath}\`):** Check the last ~18h ONLY for unanswered human DMs / @mentions, Saved-for-Later reminders (\`logged_noise:usernoted:saved\`), or alert failures. Skip routine successes, banter, and anything ${ownerName} already answered.`,
+      [
+        `**Overnight Slack — pre-verified, use ONLY this list** (the trigger already dropped every thread ${ownerName} answered by reading each thread and DM; do NOT re-read the log or add other Slack items):`,
+        ...itemLines,
+        `   Include an item only if it still needs ${ownerName} directly (a question, decision, or review addressed to them). If an item was routed to a specialist bot, list it only when it needs ${ownerName}'s own input.`,
+      ].join("\n"),
+    );
+  } else if (includeSlackLog) {
+    const ownerTag = ownerUserId ? ` (\`${ownerUserId}\`)` : "";
+    checks.push(
+      `**Overnight Slack (\`${slackLogPath}\`):** Check the last ~18h ONLY for unanswered human DMs / @mentions, Saved-for-Later reminders (\`logged_noise:usernoted:saved\`), or alert failures. Before listing any item, read its thread with \`slack_read_thread\` (thread replies included) and drop it if ${ownerName}${ownerTag} wrote the latest reply. Skip routine successes, banter, and anything ${ownerName} already answered.`,
     );
   }
   checks.push(
@@ -228,7 +409,14 @@ export async function run(ctx) {
     return;
   }
 
-  const prompt = buildMorningBriefPrompt(now, cfg);
+  let slackCandidates;
+  if (cfg.includeSlackLog && cfg.ownerUserId && typeof ctx.mcp?.call === "function" && existsSync(cfg.slackLogPath)) {
+    const lines = readFileSync(cfg.slackLogPath, "utf8").split("\n").filter(Boolean);
+    const candidates = collectSlackCandidates(lines, now.getTime(), { noiseBotNames: cfg.noiseBotNames });
+    slackCandidates = await filterUnanswered(ctx, candidates, cfg.ownerUserId);
+  }
+
+  const prompt = buildMorningBriefPrompt(now, { ...cfg, slackCandidates });
   ctx.emit(prompt);
   await ctx.saveState({
     lastSentDate: check.today,

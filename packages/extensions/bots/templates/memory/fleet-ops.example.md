@@ -60,6 +60,7 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
   - `startHour` / `catchupEndHour`: morning fire window (defaults to `9`–`15`, firing at most once per calendar day)
   - `includeGitHubPrs`: set `false` on machines without `gh` CLI (defaults to `true`)
   - `extraChecks`: optional strings appended to the brief's checklist (for example, your issue tracker)
+- When `ownerUserId` and Slack MCP are available, `morning-brief.mjs` deterministically pre-verifies overnight `slack-inbox.jsonl` candidates via `slack_read_thread` / `slack_read_channel` and drops already-answered threads/DMs before waking the LLM (retaining saved reminders and marking failed lookups `[answered-check failed]`).
 - Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured, or directly in the Pi bot tab when Slack is not configured.
 
 ## Designing triggers & monitors (token efficiency)
