@@ -10,7 +10,7 @@ Keep the local bot fleet (`~/.pi/agent/bots/`) and this public repository (`pack
 
 ## Modes
 
-- **No argument or `both` (default):** Reconcile in both directions — merge portable improvements into the repo, keep the 8 shared `.mjs` scripts unified, and back-sync the merged scripts to `~/.pi/agent/bots/_shared/`.
+- **No argument or `both` (default):** Reconcile in both directions — merge portable improvements into the repo, keep the 10 shared `.mjs` scripts unified, and back-sync the merged scripts to `~/.pi/agent/bots/_shared/`.
 - **`to-repo`:** Promote portable improvements from `~/.pi/agent/bots/` into `packages/extensions/bots/templates/` and `DEFAULT_SHARED_INSTRUCTIONS` without modifying `~/.pi/agent/bots/`.
 - **`to-local`:** Pull improvements from `packages/extensions/bots/templates/` into `~/.pi/agent/bots/_shared/` without editing the repo.
 - **`dry-run`:** Inspect diffs in both directions and report the exact proposed changes without writing any files.
@@ -25,9 +25,9 @@ Keep the local bot fleet (`~/.pi/agent/bots/`) and this public repository (`pack
 ## Three-tier file classification
 
 1. **Unified shared `.mjs` scripts (byte-for-byte two-way merge):**
-   `memory-prune.mjs`, `pr-watch.mjs`, `slack-watch.mjs`, `slack-core.mjs`, `pi-service-tier.mjs`, `slack-takeover.mjs`, `slack-inbox.mjs`, `slack-self-dm.mjs`.
+   `memory-prune.mjs`, `pr-watch.mjs`, `safe-merge-retarget.mjs`, `watch-health.mjs`, `slack-watch.mjs`, `slack-core.mjs`, `pi-service-tier.mjs`, `slack-takeover.mjs`, `slack-inbox.mjs`, `slack-self-dm.mjs`.
    - Always diff both directions before editing — never blindly copy one side over the other.
-   - Keep caller-specific choices (such as `replyPolicyMode`, `triage.serviceTier`, `morningBrief`) in config rather than forking scripts so both sides stay byte-for-byte identical.
+   - Keep caller-specific choices (such as `replyPolicyMode`, `triage.serviceTier`, `morningBrief`) in config — and keep `watch-health.mjs` auto-discovering `<kind>-watches.json` and `_shared/state/*-state.json` generically — rather than forking scripts so both sides stay byte-for-byte identical.
    - Preserve repo-side testability and hygiene (`resolveBotsRoot`, `ctx.now`, `ctx.manual`, `--no-extensions`, `?t=` hot-reload propagation, fail-loud config validation).
 
 2. **Manual sanitized lesson promotion (never copied verbatim to repo; never overwritten locally):**
@@ -36,14 +36,14 @@ Keep the local bot fleet (`~/.pi/agent/bots/`) and this public repository (`pack
    - Promote strictly channel-agnostic habits (zero Slack/GitHub/workplace coupling) into `DEFAULT_SHARED_INSTRUCTIONS` in `packages/extensions/bots/extensions/bots/prompt.ts` + `prompt.test.ts`. Because `packages/extensions/bots/templates/` lives inside `packages/extensions/bots/`, any repo-side edit under `packages/**` bumps `packages/extensions/bots/package.json` and root `package.json` together and regenerates `package-lock.json` (`npm install --package-lock-only --ignore-scripts`; remove `node_modules/` before committing).
 
 3. **Strictly local-only files (never promoted to repo; never overwritten locally):**
-   - `~/.pi/agent/bots/_shared/rules.json`, `_shared/triggers.json`, `_shared/slack-muted.json`, real `memory/people.md`, `memory/people/*.md`, and `memory/glossary.md` content, domain specialist bots, workplace-specific triggers/watchers, and all live `state/`, `inbox/`, `session.jsonl`, and `.lock` files.
+   - `~/.pi/agent/bots/_shared/rules.json`, `_shared/triggers.json`, `_shared/slack-muted.json`, real `memory/people.md`, `memory/people/*.md`, and `memory/glossary.md` content, domain specialist bots, workplace-specific or custom deploy/soak/remote-session watcher scripts, and all live `state/`, `inbox/`, `session.jsonl`, and `.lock` files.
    - Only update local `_shared/slack-inbox.config.json` for explicitly required schema/config keys (such as `replyPolicyMode`), preserving every other local key verbatim.
 
 ## Workflow
 
 1. **Inspect drift first:**
    ```bash
-   for f in memory-prune.mjs pr-watch.mjs slack-watch.mjs slack-core.mjs pi-service-tier.mjs slack-takeover.mjs slack-inbox.mjs slack-self-dm.mjs; do
+   for f in memory-prune.mjs pr-watch.mjs safe-merge-retarget.mjs watch-health.mjs slack-watch.mjs slack-core.mjs pi-service-tier.mjs slack-takeover.mjs slack-inbox.mjs slack-self-dm.mjs; do
      echo "=== $f ==="
      diff -u "packages/extensions/bots/templates/$f" "$HOME/.pi/agent/bots/_shared/$f" || true
    done
@@ -60,10 +60,10 @@ Keep the local bot fleet (`~/.pi/agent/bots/`) and this public repository (`pack
    - Ensure every file under `packages/extensions/bots/templates/` is listed in `packages/extensions/bots/templates/README.md`.
 
 4. **Back-sync safely to local (`both` or `to-local`):**
-   - Before overwriting any file in `~/.pi/agent/bots/_shared/`, run `diff -u` on each of the 8 scripts and classify every hunk as **repo-only** (intended improvement), **local-only**, or **conflict**.
+   - Before overwriting any file in `~/.pi/agent/bots/_shared/`, run `diff -u` on each of the 10 scripts and classify every hunk as **repo-only** (intended improvement), **local-only**, or **conflict**.
    - **Abort before copying** if any local-only or conflicting edit is not yet merged into `packages/extensions/bots/templates/`; reconcile it into `packages/extensions/bots/templates/` (or pause for the user) and re-diff until every remaining diff is strictly repo-only.
-   - Back up every destination file to a timestamped folder under `/tmp/pi-bots-backsync-backup-<ts>/`, then copy the 8 unified `.mjs` scripts from `packages/extensions/bots/templates/` into `~/.pi/agent/bots/_shared/`.
-   - Verify byte-for-byte parity (`cmp`) on all 8 scripts and run local offline unit tests in `~/.pi/agent/bots/_shared/`.
+   - Back up every destination file to a timestamped folder under `/tmp/pi-bots-backsync-backup-<ts>/`, then copy the 10 unified `.mjs` scripts from `packages/extensions/bots/templates/` into `~/.pi/agent/bots/_shared/`.
+   - Verify byte-for-byte parity (`cmp`) on all 10 scripts and run local offline unit tests in `~/.pi/agent/bots/_shared/`.
 
 5. **Verify:**
    - Run `scripts/verify drive setup-templates` (plus `scripts/verify drive bots` and `scripts/verify drive project-checks` whenever `packages/` changed).

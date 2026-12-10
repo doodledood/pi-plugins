@@ -3,12 +3,14 @@
 // catch-up if the Pi tab or laptop was closed), using the configured IANA timezone (defaulting
 // to the host timezone) and workdays (defaulting to Mon–Fri `[1, 2, 3, 4, 5]`).
 // When Slack MCP and `ownerUserId` are configured, pre-verifies overnight `slack-inbox.jsonl`
-// candidates via `slack_read_thread` / `slack_read_channel` so already-answered threads are
-// dropped deterministically before waking the LLM.
+// candidates via `slack_read_thread`, `slack_read_channel`, and a targeted cross-room
+// `slack_search_public_and_private` check so already-answered threads are dropped deterministically
+// before waking the LLM. Also reads each bot's local `MEMORY.md` `## Active` section (zero extra
+// Slack calls, bounded under the `<4 KB` hot memory contract) for `*Overnight progress*`.
 // Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured in
 // `_shared/slack-inbox.config.json`, or directly in the Pi bot tab when Slack is not used.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -18,10 +20,14 @@ const DEFAULT_WORKDAYS = [1, 2, 3, 4, 5]; // Mon–Fri (0=Sun .. 6=Sat)
 const DEFAULT_START_HOUR = 9;
 const DEFAULT_CATCHUP_END_HOUR = 15;
 const DEFAULT_LOOKBACK_MS = 18 * 60 * 60 * 1000;
+const DEFAULT_MAX_ACTIVE_BYTES_PER_BOT = 1200;
+const DEFAULT_MAX_ACTIVE_TOTAL_BYTES = 3600;
 const WEEKDAY_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 const PLACEHOLDER_OWNER_NAMES = new Set(["", "your name"]);
 const PLACEHOLDER_OWNER_IDS = new Set(["", "U_YOUR_SLACK_USER_ID"]);
 const PLACEHOLDER_CHANNELS = new Set(["", "D_YOUR_SELF_DM_CHANNEL_ID"]);
+const FORMATTED_TS_RE =
+  /(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:\s*(Z|[+-]\d{2}:?\d{2}|(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?|[A-Z]{2,5}))?/g;
 
 export function resolveBotsRoot(ctx) {
   if (typeof ctx?.botsRoot === "string" && ctx.botsRoot.trim()) return ctx.botsRoot;
@@ -226,6 +232,7 @@ export function collectSlackCandidates(lines, nowMs, options = {}) {
           ...ref,
           channelName: r.channelName || ref.channelId,
           sender: r.senderName || "",
+          senderId: String(r.senderId || "").trim(),
           reason: String(r.text || "Saved-for-later reminder").trim().slice(0, 200),
           targetBot: "",
           saved: true,
@@ -245,6 +252,7 @@ export function collectSlackCandidates(lines, nowMs, options = {}) {
       ...ref,
       channelName: r.channelName || ev?.channelName || ref.channelId,
       sender: ev?.senderName || "",
+      senderId: String(ev?.senderId || "").trim(),
       reason: String(r.reason || "").trim(),
       targetBot: String(r.targetBot || "").trim(),
       saved,
@@ -254,10 +262,29 @@ export function collectSlackCandidates(lines, nowMs, options = {}) {
   return [...out.values()];
 }
 
+function unwrapMcpPayloadString(text) {
+  const s = String(text ?? "");
+  const trimmed = s.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed?.results === "string") return parsed.results;
+      if (typeof parsed?.messages === "string") return parsed.messages;
+      if (typeof parsed?.text === "string") return parsed.text;
+    } catch {}
+  }
+  return s;
+}
+
 function mcpText(res) {
-  if (typeof res === "string") return res;
-  const c = res?.content;
-  if (Array.isArray(c)) return c.map((x) => x?.text || "").join("\n");
+  if (typeof res === "string") return unwrapMcpPayloadString(res);
+  if (res && typeof res === "object") {
+    if (typeof res.results === "string") return res.results;
+    if (typeof res.messages === "string") return res.messages;
+    if (typeof res.text === "string") return res.text;
+    const c = res.content;
+    if (Array.isArray(c)) return unwrapMcpPayloadString(c.map((x) => x?.text || "").join("\n"));
+  }
   return JSON.stringify(res ?? "");
 }
 
@@ -270,10 +297,130 @@ function extractAuthorIds(text) {
   return ids;
 }
 
-/** Drops Slack candidates the owner already answered (latest thread reply or later DM post by `ownerId`). */
-export async function filterUnanswered(ctx, candidates, ownerId) {
+function zonedDateTimeParts(date, timeZone) {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = Object.fromEntries(dtf.formatToParts(date).map((p) => [p.type, p.value]));
+  return {
+    year: Number(parts.year),
+    month: Number(parts.month),
+    day: Number(parts.day),
+    hour: Number(parts.hour) % 24,
+    minute: Number(parts.minute),
+    second: Number(parts.second),
+  };
+}
+
+function wallClockToEpochSec(year, month, day, hour, minute, second, timeZone) {
+  const utcGuess = Date.UTC(year, month - 1, day, hour, minute, second);
+  let epochMs = utcGuess;
+  for (let i = 0; i < 2; i++) {
+    const z = zonedDateTimeParts(new Date(epochMs), timeZone);
+    const zonedAsUtc = Date.UTC(z.year, z.month - 1, z.day, z.hour, z.minute, z.second);
+    epochMs = utcGuess - (zonedAsUtc - epochMs);
+  }
+  return epochMs / 1000;
+}
+
+function parseFormattedTimestampsSec(text, timeZone) {
+  const out = [];
+  for (const m of String(text || "").matchAll(FORMATTED_TS_RE)) {
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    const tzToken = m[7] || "";
+
+    let sec = Number.NaN;
+    if (tzToken === "Z" || tzToken === "UTC" || tzToken === "GMT") {
+      sec = Date.UTC(year, month - 1, day, hour, minute, second) / 1000;
+    } else if (/^[+-]\d{2}:?\d{2}$/.test(tzToken)) {
+      const normTz = tzToken.includes(":") ? tzToken : `${tzToken.slice(0, 3)}:${tzToken.slice(3)}`;
+      sec = Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}${normTz}`) / 1000;
+    } else {
+      const utcOffset = /^(?:UTC|GMT)([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(tzToken);
+      if (utcOffset) {
+        const sign = utcOffset[1] === "-" ? -1 : 1;
+        const offsetMins = sign * (Number(utcOffset[2]) * 60 + Number(utcOffset[3] || 0));
+        sec = (Date.UTC(year, month - 1, day, hour, minute, second) - offsetMins * 60_000) / 1000;
+      } else {
+        sec = wallClockToEpochSec(year, month, day, hour, minute, second, timeZone);
+      }
+    }
+    if (Number.isFinite(sec) && sec > 0) out.push(sec);
+  }
+  return out;
+}
+
+/**
+ * Extracts message Unix epoch seconds from either `detailed` or `concise` Slack search output,
+ * resolving local wall-clock timestamps against `timeZone` (with zero hardcoded timezone offsets).
+ */
+export function extractSearchHitTimestampsSec(raw, options = {}) {
+  const timeZone = options.timeZone || defaultHostTimeZone();
+  validateTimeZone(timeZone);
+  const ownerId = String(options.ownerId || "").trim();
+  const text = mcpText(raw);
+  if (!text) return [];
+
+  const blocks = text.split(/^### Result \d+ of \d+\s*$/m);
+  if (blocks.length > 1) {
+    const out = [];
+    for (const block of blocks.slice(1)) {
+      const fromLine = /^From:\s*(.+)$/im.exec(block)?.[1] || "";
+      const blockAuthorId = fromLine.match(/\((?:ID:\s*)?([UW][A-Z0-9]+)\)/)?.[1] || "";
+      if (ownerId && blockAuthorId && blockAuthorId !== ownerId) continue;
+
+      const tsMatch = /^Message[_ ]ts:\s*(\d+(?:\.\d+)?)/im.exec(block);
+      if (tsMatch) {
+        const sec = Number(tsMatch[1]);
+        if (Number.isFinite(sec) && sec > 0) out.push(sec);
+        continue;
+      }
+      const permMatch = /archives\/[A-Z0-9]+\/p(\d{10})(\d{6})/i.exec(block);
+      if (permMatch) {
+        const sec = Number(`${permMatch[1]}.${permMatch[2]}`);
+        if (Number.isFinite(sec) && sec > 0) out.push(sec);
+        continue;
+      }
+      const timeLine = /^Time:\s*(.+)$/im.exec(block)?.[1] || "";
+      if (timeLine) out.push(...parseFormattedTimestampsSec(timeLine, timeZone));
+    }
+    return out;
+  }
+
+  const explicitTs = [...text.matchAll(/^Message[_ ]ts:\s*(\d+(?:\.\d+)?)/gim)]
+    .map((m) => Number(m[1]))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (explicitTs.length > 0) return explicitTs;
+
+  const permTs = [...text.matchAll(/archives\/[A-Z0-9]+\/p(\d{10})(\d{6})/gi)]
+    .map((m) => Number(`${m[1]}.${m[2]}`))
+    .filter((n) => Number.isFinite(n) && n > 0);
+  if (permTs.length > 0) return permTs;
+
+  return parseFormattedTimestampsSec(text, timeZone);
+}
+
+/**
+ * Drops Slack candidates the owner already answered — in the same thread, later in the same DM,
+ * or elsewhere in a conversation with that sender after `c.ts`.
+ */
+export async function filterUnanswered(ctx, candidates, ownerId, options = {}) {
   if (!Array.isArray(candidates) || candidates.length === 0) return [];
   if (!ownerId || typeof ctx?.mcp?.call !== "function") return candidates;
+  const timeZone = options.timeZone || defaultHostTimeZone();
+  validateTimeZone(timeZone);
 
   const kept = [];
   for (const c of candidates) {
@@ -289,7 +436,8 @@ export async function filterUnanswered(ctx, candidates, ownerId) {
           "slack",
         ),
       );
-      if (extractAuthorIds(thread).at(-1) === ownerId) continue;
+      const threadAuthors = extractAuthorIds(thread);
+      if (threadAuthors.at(-1) === ownerId) continue;
 
       if (c.channelId.startsWith("D") && c.threadTs === c.ts) {
         const hist = mcpText(
@@ -304,12 +452,128 @@ export async function filterUnanswered(ctx, candidates, ownerId) {
           histAuthors.length > 0 ? histAuthors.includes(ownerId) : hist.includes(`(${ownerId})`);
         if (ownerPostedLater) continue;
       }
+
+      // Handled elsewhere? Lightweight cross-room search for any newer message from owner with sender.
+      const senderId = String(c.senderId || threadAuthors.at(-1) || "").trim();
+      const candidateSec = Number(c.ts);
+      if (senderId && senderId !== ownerId && Number.isFinite(candidateSec) && candidateSec > 0) {
+        try {
+          const afterDay = getZonedParts(new Date(Math.floor(candidateSec * 1000) - 86_400_000), timeZone).dateKey;
+          const hits = await ctx.mcp.call(
+            "slack_search_public_and_private",
+            {
+              filters: `from:<@${ownerId}> with:<@${senderId}> after:${afterDay}`,
+              sort: "timestamp",
+              sort_dir: "desc",
+              limit: 5,
+              response_format: "detailed",
+              include_context: false,
+              natural_language_query: "",
+            },
+            "slack",
+          );
+          const hitSecs = extractSearchHitTimestampsSec(hits, { timeZone, ownerId });
+          if (hitSecs.some((t) => t > candidateSec)) continue;
+        } catch {
+          // Cross-room search is best-effort; never drop an unanswered item on search failure.
+        }
+      }
+
       kept.push(c);
     } catch {
       kept.push({ ...c, unverified: true });
     }
   }
   return kept;
+}
+
+function truncateUtf8(text, maxBytes, suffix = "… [truncated]") {
+  const s = String(text ?? "");
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
+
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const limit = maxBytes > suffixBytes ? maxBytes - suffixBytes : maxBytes;
+  let acc = "";
+  let used = 0;
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, "utf8");
+    if (used + b > limit) break;
+    acc += ch;
+    used += b;
+  }
+  if (maxBytes <= suffixBytes) return acc;
+  return `${acc.trimEnd()}${suffix}`;
+}
+
+/**
+ * Reads each bot's local `<bot>/MEMORY.md` `## Active` section (zero external calls),
+ * bounded safely per bot and across the fleet under the `<4 KB` hot memory contract.
+ */
+export function readBotActiveSections(botsRoot = DEFAULT_BOTS_ROOT, options = {}) {
+  const maxBytesPerBot =
+    Number(options.maxBytesPerBot) > 0 ? Math.floor(Number(options.maxBytesPerBot)) : DEFAULT_MAX_ACTIVE_BYTES_PER_BOT;
+  const maxTotalBytes =
+    Number(options.maxTotalBytes) > 0 ? Math.floor(Number(options.maxTotalBytes)) : DEFAULT_MAX_ACTIVE_TOTAL_BYTES;
+  if (!botsRoot || !existsSync(botsRoot)) return "";
+
+  let entries;
+  try {
+    entries = readdirSync(botsRoot).sort();
+  } catch {
+    return "";
+  }
+
+  const blocks = [];
+  let usedBytes = 0;
+
+  for (const id of entries) {
+    if (id.startsWith("_") || id.startsWith(".")) continue;
+    const botDir = join(botsRoot, id);
+    try {
+      if (!statSync(botDir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const memPath = join(botDir, "MEMORY.md");
+    if (!existsSync(memPath)) continue;
+
+    let raw;
+    try {
+      raw = readFileSync(memPath, "utf8");
+    } catch {
+      continue;
+    }
+    const match = /^## Active[ \t]*\r?\n([\s\S]*?)(?=\r?\n## |\r?\n# |$)/m.exec(raw);
+    if (!match) continue;
+
+    const cleaned = match[1].replace(/<!--[\s\S]*?-->/g, "").replace(/\r\n/g, "\n").trim();
+    if (!cleaned) continue;
+
+    const sepBytes = blocks.length > 0 ? 1 : 0;
+    const header = `- \`${id}\`:\n`;
+    const headerBytes = Buffer.byteLength(header, "utf8");
+    const perBotBodyBudget = maxBytesPerBot - headerBytes;
+    const remainingForBody = maxTotalBytes - usedBytes - sepBytes - headerBytes;
+    if (perBotBodyBudget <= 0 || remainingForBody <= 16) break;
+
+    // Indent first, then enforce byte budget (including header) so each serialized bot block
+    // stays strictly <= maxBytesPerBot and the combined output stays <= maxTotalBytes.
+    const indentedRaw = cleaned
+      .split("\n")
+      .map((line) => (line ? `  ${line}` : ""))
+      .join("\n");
+    const effectiveCap = Math.min(perBotBodyBudget, remainingForBody);
+    const body = truncateUtf8(indentedRaw, effectiveCap);
+    const block = `${header}${body}`;
+    const blockBytes = Buffer.byteLength(block, "utf8");
+    if (usedBytes + sepBytes + blockBytes > maxTotalBytes) break;
+
+    blocks.push(block);
+    usedBytes += sepBytes + blockBytes;
+  }
+
+  return blocks.join("\n");
 }
 
 export function buildMorningBriefPrompt(now, options = {}) {
@@ -323,6 +587,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
   const includeGitHubPrs = options.includeGitHubPrs !== false;
   const includeSlackLog = options.includeSlackLog ?? Boolean(selfDmChannelId);
   const slackCandidates = Array.isArray(options.slackCandidates) ? options.slackCandidates : null;
+  const botActive = typeof options.botActive === "string" ? options.botActive.trim() : "";
   const extraChecks = Array.isArray(options.extraChecks) ? options.extraChecks.filter(Boolean) : [];
 
   const dateLabel = now.toLocaleDateString("en-US", {
@@ -350,7 +615,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
       : ["   - (none — all clear on Slack)"];
     checks.push(
       [
-        `**Overnight Slack — pre-verified, use ONLY this list** (the trigger already dropped every thread ${ownerName} answered by reading each thread and DM; do NOT re-read the log or add other Slack items):`,
+        `**Overnight Slack — pre-verified, use ONLY this list** (the trigger already dropped every thread ${ownerName} answered in-thread, in-DM, or elsewhere with that sender; do NOT re-read the log or add other Slack items):`,
         ...itemLines,
         `   Include an item only if it still needs ${ownerName} directly (a question, decision, or review addressed to them). If an item was routed to a specialist bot, list it only when it needs ${ownerName}'s own input.`,
       ].join("\n"),
@@ -359,6 +624,15 @@ export function buildMorningBriefPrompt(now, options = {}) {
     const ownerTag = ownerUserId ? ` (\`${ownerUserId}\`)` : "";
     checks.push(
       `**Overnight Slack (\`${slackLogPath}\`):** Check the last ~18h ONLY for unanswered human DMs / @mentions, Saved-for-Later reminders (\`logged_noise:usernoted:saved\`), or alert failures. Before listing any item, read its thread with \`slack_read_thread\` (thread replies included) and drop it if ${ownerName}${ownerTag} wrote the latest reply. Skip routine successes, banter, and anything ${ownerName} already answered.`,
+    );
+  }
+  if (botActive) {
+    checks.push(
+      [
+        "**Active efforts per bot (from each bot's local `MEMORY.md` `## Active`, zero extra Slack calls):**",
+        botActive,
+        `   Use this for a short *Overnight progress* section: what each effort is doing and the next decision for ${ownerName}, if any. Skip efforts with nothing to say.`,
+      ].join("\n"),
     );
   }
   checks.push(
@@ -377,6 +651,19 @@ export function buildMorningBriefPrompt(now, options = {}) {
         "1. Post the concise brief directly in this Pi chat (no Slack self-DM channel is configured).",
       ];
 
+  const sectionRules = botActive
+    ? [
+        "- Otherwise use at most three short sections:",
+        "  1. `*Needs you now*` — bullet per item with inline link + crisp 1-line recommendation.",
+        "  2. `*Overnight progress*` — max 4 bullets, one per active effort: what moved (with link) and the next decision or wait. Skip efforts with no movement.",
+        "  3. `*Worth knowing*` *(optional, max 2 bullets — omit if empty)*.",
+      ]
+    : [
+        "- Otherwise use at most two short sections:",
+        "  1. `*Needs you now*` — bullet per item with inline link + crisp 1-line recommendation.",
+        "  2. `*Worth knowing*` *(optional, max 3 bullets — omit if empty)*.",
+      ];
+
   return [
     `Compile ${ownerName}'s signal-only morning brief for ${dateLabel}.`,
     "",
@@ -386,9 +673,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
     "### Formatting rules (scannable, zero fluff):",
     `- Open with \`🤖 *Morning brief — ${dateLabel}*\`.`,
     `- If nothing actually needs ${ownerName}, keep it to one line: \`🤖 *Morning brief — ${dateLabel}* — all clear today.\``,
-    "- Otherwise use at most two short sections:",
-    "  1. `*Needs you now*` — bullet per item with inline link + crisp 1-line recommendation.",
-    "  2. `*Worth knowing*` *(optional, max 3 bullets — omit if empty)*.",
+    ...sectionRules,
     ...(selfDmChannelId
       ? ["- End with a short hint only if there are actionable items (for example `_Reply in this thread to act on any of these._`)."]
       : []),
@@ -413,10 +698,11 @@ export async function run(ctx) {
   if (cfg.includeSlackLog && cfg.ownerUserId && typeof ctx.mcp?.call === "function" && existsSync(cfg.slackLogPath)) {
     const lines = readFileSync(cfg.slackLogPath, "utf8").split("\n").filter(Boolean);
     const candidates = collectSlackCandidates(lines, now.getTime(), { noiseBotNames: cfg.noiseBotNames });
-    slackCandidates = await filterUnanswered(ctx, candidates, cfg.ownerUserId);
+    slackCandidates = await filterUnanswered(ctx, candidates, cfg.ownerUserId, { timeZone: cfg.timeZone });
   }
 
-  const prompt = buildMorningBriefPrompt(now, { ...cfg, slackCandidates });
+  const botActive = readBotActiveSections(botsRoot);
+  const prompt = buildMorningBriefPrompt(now, { ...cfg, slackCandidates, botActive });
   ctx.emit(prompt);
   await ctx.saveState({
     lastSentDate: check.today,
