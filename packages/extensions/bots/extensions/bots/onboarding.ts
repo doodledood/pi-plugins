@@ -84,10 +84,10 @@ export function buildGuidedSetupPrompt(options: GuidedSetupPromptOptions): strin
     `- ${fleetState}`,
     `- ${mcpLine}`,
     ...(focus ? [`- User focus: ${focus}`] : []),
-    "- Read the bundled onboarding guide first, then follow its 4 phases in order:",
-    "  1. **Inspect safely first** (non-secret checks only: `~/.pi/agent/bots/`, current workspace `cwd`, `gh`, host OS/timezone, and installed packages — never open raw `auth.json`, `mcp-adapter.json`, or `web-search.json`, and never call MCP servers silently).",
+    "- Read the bundled onboarding guide first, then follow its 4 core phases in order (plus Optional Phase 5 for Slack Workflow Webhook push notifications & audit logs when Slack is enabled):",
+    "  1. **Inspect safely first** (non-secret checks only: `~/.pi/agent/bots/`, current workspace `cwd`, `gh`, host OS/timezone, and installed packages — never open raw `auth.json`, `mcp-adapter.json`, `web-search.json`, or `bot-notify-webhooks.json`, and never call MCP servers silently).",
     "  2. **Interview adaptively** in 1–2 concise rounds (desired depth + recurring attention drains/tools).",
-    "  3. **Propose before writing:** recommend a tailored setup — starter/specialist bots, bundled templates from the templates directory, and any helpful new custom zero-token triggers or crons — and wait for explicit user approval before creating bots, writing files, enabling triggers, or changing rules.",
+    "  3. **Propose before writing:** recommend a tailored setup — starter/specialist bots, bundled templates from the templates directory (including optional Slack Workflow Webhook push notifications when Slack is used), and any helpful new custom zero-token triggers or crons — and wait for explicit user approval before creating bots, writing files, enabling triggers, or changing rules.",
     "  4. **Build only what the user approves**, strip unused sections/placeholders, and verify the live setup.",
   ];
   return lines.join("\n");
