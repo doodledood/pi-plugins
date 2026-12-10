@@ -221,7 +221,7 @@ export async function run(ctx) {
       return `${header}\n\n${body.slice(0, 3500)}`;
     });
     sections.push(
-      `New Slack activity on ${updates.length} watch(es):\n\n${blocks.join("\n\n---\n\n")}\n\nVerify premise, live code/state, and watch scope before acting, replying (using the 🤖 Slack voice rules), or staying quiet — run a deletion pass before launching code, push back on bloat, and escalate only on escalateWhen or a real boundary crossing. If "Stop when" is met, remove this entry from ${watchesFile}.`,
+      `New Slack activity on ${updates.length} watch(es):\n\n${blocks.join("\n\n---\n\n")}\n\nVerify premise, live code/state, and watch scope before acting, replying (plain English for PM/CX/QA — omit code symbols/file paths/PR internals; actionable detail for engineers), or staying quiet — run a deletion pass before launching code, push back on bloat, and escalate only on escalateWhen or a real boundary crossing. If "Stop when" is met, remove this entry from ${watchesFile}.`,
     );
   }
 
