@@ -2894,6 +2894,50 @@ test("biweekly-calibration-retro: configurable schedule/timezone, fail-loud conf
     });
     assert.match(genericPrompt, /how the owner thinks/);
     assert.match(genericPrompt, /cleanly to the owner\./);
+
+    // 7. Real @doodledood/pi-bots layout: scans `<botDir>/session.jsonl` (without needing a `session/` dir),
+    //    skips symlinked `session.jsonl`, filters by mtime, bounds tail reads, and never descends into `session/workers/`.
+    const mainLayoutDir = mkdtempSync(join(tmpdir(), "pi-setup-biweekly-main-jsonl-"));
+    try {
+      mkdirSync(join(mainLayoutDir, "main-bot", "session", "workers"), { recursive: true });
+      mkdirSync(join(mainLayoutDir, "sym-bot"), { recursive: true });
+      mkdirSync(join(mainLayoutDir, "stale-bot"), { recursive: true });
+      mkdirSync(join(mainLayoutDir, "_shared"), { recursive: true });
+
+      const mainSession = join(mainLayoutDir, "main-bot", "session.jsonl");
+      const oldPrefix = msgLine("user", "Prefix before tail " + "x".repeat(4000), "2027-01-08T10:00:00Z");
+      const mainAssistant = msgLine("assistant", "Proposed a huge refactor.", "2027-01-10T10:00:00Z");
+      const mainSteering = msgLine("user", "Keep the diff minimal and verify locally first.", "2027-01-10T10:05:00Z");
+      writeFileSync(mainSession, `${oldPrefix}\n${mainAssistant}\n${mainSteering}\n`);
+      const mainDate = new Date("2027-01-10T10:05:00Z");
+      utimesSync(mainSession, mainDate, mainDate);
+
+      // Worker session inside session/workers/ MUST NOT be scanned as main bot steering!
+      const workerSession = join(mainLayoutDir, "main-bot", "session", "workers", "w-123.jsonl");
+      writeFileSync(workerSession, msgLine("user", "Internal worker prompt should not be scanned", "2027-01-10T10:06:00Z") + "\n");
+      utimesSync(workerSession, mainDate, mainDate);
+
+      // Symlinked session.jsonl MUST be rejected!
+      const secretFile = join(mainLayoutDir, "_shared", "secret.jsonl");
+      writeFileSync(secretFile, msgLine("user", "Symlinked secret turn", "2027-01-10T10:07:00Z") + "\n");
+      symlinkSync(secretFile, join(mainLayoutDir, "sym-bot", "session.jsonl"));
+
+      // Stale session.jsonl older than sinceMs MUST be skipped!
+      const staleSession = join(mainLayoutDir, "stale-bot", "session.jsonl");
+      writeFileSync(staleSession, msgLine("user", "Stale main session turn", "2026-10-01T10:00:00Z") + "\n");
+      const staleDate = new Date("2026-10-01T10:00:00Z");
+      utimesSync(staleSession, staleDate, staleDate);
+
+      const mainScan = extractFleetCalibrationSignal(mainLayoutDir, Date.parse("2027-01-05T00:00:00Z"), {
+        maxSessionTailBytes: 1024,
+      });
+      assert.equal(mainScan.turns.length, 1, "must extract real owner turn from <botDir>/session.jsonl only");
+      assert.equal(mainScan.turns[0].botId, "main-bot");
+      assert.match(mainScan.turns[0].ownerText, /Keep the diff minimal/);
+      assert.match(mainScan.turns[0].prevAssistant, /Proposed a huge refactor/);
+    } finally {
+      rmSync(mainLayoutDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

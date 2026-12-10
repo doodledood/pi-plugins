@@ -115,6 +115,7 @@ export interface BotHarnessOptions {
   overrides?: Omit<BotsOverrides, "agentDir" | "notifier" | "onNotify">;
   ui?: FakeUiHooks;
   extraExtensions?: Array<{ name: string; factory: (pi: ExtensionAPI) => void }>;
+  compactionKeepRecentTokens?: number;
 }
 
 const dummyTheme: Theme = {
@@ -260,7 +261,10 @@ export async function createBotHarness(opts: BotHarnessOptions = {}): Promise<Bo
     registry.registerProvider(TEST_PROVIDER, providerConfig as any);
 
     const settingsManager = SettingsManager.inMemory({
-      compaction: { enabled: false },
+      compaction: {
+        enabled: false,
+        ...(opts.compactionKeepRecentTokens !== undefined ? { keepRecentTokens: opts.compactionKeepRecentTokens } : {}),
+      },
       retry: { enabled: false },
     });
 

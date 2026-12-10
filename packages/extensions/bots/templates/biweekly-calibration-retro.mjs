@@ -1,8 +1,8 @@
 // Portable zero-token-gated biweekly cross-bot calibration retro trigger (bot-local coordinator trigger).
 // Every 14 days (configurable workdays/startHour/timezone in `_shared/slack-inbox.config.json`,
 // defaulting to Mon–Fri `[1, 2, 3, 4, 5]`, 12:00+, host timezone), scans recent real owner steering
-// turns across all bots' top-level `session/*.jsonl` files plus trigger error streaks since
-// `lastRetroAt`, writes a bounded pre-extracted digest (`state/calibration-retro-input.md`), and
+// turns across all bots' main `session.jsonl` (and any top-level `session/*.jsonl`) files plus trigger
+// error streaks since `lastRetroAt`, writes a bounded pre-extracted digest (`state/calibration-retro-input.md`), and
 // wakes the coordinator ONLY when signal meets threshold (`>= minSteeringTurns` or any trigger
 // error/pause) to propose no more than 5 concrete yes/no upgrades (targeting 3–5). Strictly
 // propose-only — never edits instructions, rules, or personal principles automatically.
@@ -325,20 +325,29 @@ export function extractFleetCalibrationSignal(botsRoot, sinceMs, options = {}) {
       }
     }
 
-    // 2. Real owner steering turns from top-level session/*.jsonl files modified since `sinceMs`
-    const sessionDir = join(botDir, "session");
-    if (!existsSync(sessionDir)) continue;
-    let sessDirSt;
-    try {
-      sessDirSt = lstatSync(sessionDir);
-    } catch {
-      continue;
+    // 2. Real owner steering turns from main `<botDir>/session.jsonl` and any top-level `session/*.jsonl`
+    //    files modified since `sinceMs` (never descending into `session/workers/`).
+    const sessionFiles = [];
+    const mainSessionFile = join(botDir, "session.jsonl");
+    if (existsSync(mainSessionFile)) {
+      sessionFiles.push(mainSessionFile);
     }
-    if (sessDirSt.isSymbolicLink() || !sessDirSt.isDirectory()) continue;
+    const sessionDir = join(botDir, "session");
+    if (existsSync(sessionDir)) {
+      let sessDirSt;
+      try {
+        sessDirSt = lstatSync(sessionDir);
+      } catch {
+        sessDirSt = null;
+      }
+      if (sessDirSt && !sessDirSt.isSymbolicLink() && sessDirSt.isDirectory()) {
+        for (const f of readdirSync(sessionDir).sort()) {
+          if (f.endsWith(".jsonl")) sessionFiles.push(join(sessionDir, f));
+        }
+      }
+    }
 
-    for (const f of readdirSync(sessionDir).sort()) {
-      if (!f.endsWith(".jsonl")) continue;
-      const full = join(sessionDir, f);
+    for (const full of sessionFiles) {
       let fst;
       try {
         fst = lstatSync(full);
