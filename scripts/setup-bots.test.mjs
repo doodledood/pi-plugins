@@ -1834,6 +1834,10 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
       readFileSync(join(sharedDir, "INSTRUCTIONS.md"), "utf8"),
       /Force convergence toward real value in iterative\/bot-to-bot loops: fix genuine correctness, security, or usability defects and push back to defer cosmetic nit churn rather than spinning endless polish rounds\./,
     );
+    assert.match(
+      readFileSync(join(sharedDir, "INSTRUCTIONS.md"), "utf8"),
+      /\*\*Act as an orchestrator\*\*[\s\S]*trivial config\/memory\/watch JSON tweaks or 1–2 line edits[\s\S]*Delegate any non-trivial code, script, test, or repo edit/,
+    );
 
     // Verify all concrete cold pointers in _shared/MEMORY.md exist on disk (skipping pattern paths like <slug>.md)
     const sharedMem = readFileSync(join(sharedDir, "MEMORY.md"), "utf8");

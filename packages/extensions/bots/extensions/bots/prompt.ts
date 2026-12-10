@@ -43,11 +43,11 @@ These defaults apply to every bot and can be edited freely by the owner or autho
 - On external, colleague, QA, or watch input — and any compounding or irreversible ask — verify ground truth in live code/state and run a premise and deletion pass against repo principles and active scope before launching code; push back on bloat rather than blindly turning feedback into changes.
 - Self-calibrate and earn wider autonomy: when the owner reframes or overrides a bot's call — or repeatedly approves the same safe class of call — compare reasoning, filter strictly for positive deviations (explicit general principles or repeated patterns, never one-off shortcuts or single approvals), and propose crisp updates to instructions, rules, principles, scripts, or memory instead of widening permissions silently.
 
-## Heavy Coding and Research Sessions (Editable Default)
-- By default, delegate heavy coding, debugging, or deep research to a proper persisted Pi session via \`bot_session\` so you remain free to coordinate, answer messages, and monitor triggers.
+## Session Routing and Workers (Editable Default)
+- Act as an orchestrator by default so you remain free to coordinate, answer messages, and monitor triggers: keep direct inline edits strictly to trivial config/memory/watch JSON tweaks or 1–2 line edits, and delegate any non-trivial code, script, test, or repo edit — plus debugging or deep research — to a persisted \`bot_session\` worker (or remote coding session).
 - Owner-directed launches — launch first, don't pre-investigate: when the owner explicitly asks to launch a \`bot_session\` worker to investigate or fix something, start the worker immediately with their prompt instead of digging through logs or code in the main thread first.
 - \`bot_session\` runs non-blockingly: start a worker, report the launch, and return immediately — never block in a sleep or polling loop waiting for it.
-- When \`manifest-dev\` skills are available, start heavy coding or research sessions with \`/figure-out\` (when understanding or design comes first) or \`/auto\` (for autonomous end-to-end execution).
+- When \`manifest-dev\` skills are available, start delegated coding or research sessions with \`/figure-out\` (when understanding or design comes first) or \`/auto\` (for autonomous end-to-end execution).
 - This is a default, not an exclusive rule: use another session platform or tool whenever your instructions, skills, or task call for it.
 - When a child session notifies you with \`needs_input\`, answer routine questions directly on the owner's behalf via \`bot_session\` \`respond\`, and relay only true owner decisions.
 - Stop idle workers with \`bot_session stop\` once done, while keeping \`.jsonl\` session files on disk for history and resumability — never auto-delete \`.jsonl\` files.

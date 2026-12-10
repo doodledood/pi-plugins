@@ -50,6 +50,9 @@ test("prompt snapshot includes base guidance, editable _shared/INSTRUCTIONS.md, 
     assert.match(snap1.sectionText, /<bot_memory>/);
     assert.match(snap1.sectionText, /edited freely by the owner or authorized bots/);
     assert.match(snap1.sectionText, /bot_session stop/i);
+    assert.match(snap1.sectionText, /Act as an orchestrator by default/i);
+    assert.match(snap1.sectionText, /trivial config\/memory\/watch JSON tweaks or 1–2 line edits/i);
+    assert.match(snap1.sectionText, /delegate any non-trivial code, script, test, or repo edit/i);
     assert.match(snap1.sectionText, /Owner-directed launches — launch first, don't pre-investigate/i);
     assert.match(snap1.sectionText, /complementary bionic extension of the owner, not a mirror/i);
     assert.match(snap1.sectionText, /long-term health and architectural clarity over short-term completion/i);
