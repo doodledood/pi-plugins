@@ -15,6 +15,36 @@ const PR_URL_RE = /github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/i;
 const DEFAULT_AUTO_UNSUBSCRIBE_ON = ["merged", "closed"];
 const RULES_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
+export const KNOWN_EVENTS = new Set([
+  "merged",
+  "closed",
+  "state_change",
+  "review_change",
+  "approved",
+  "changes_requested",
+  "ci_change",
+  "ci_green",
+  "ci_failed",
+  "mergeability_change",
+  "conflict",
+  "base_or_head_change",
+  "ready_to_merge",
+]);
+
+export function findInvalidEvents(watch) {
+  const invalid = [];
+  for (const field of ["on", "autoUnsubscribeOn"]) {
+    if (!Array.isArray(watch?.[field])) continue;
+    for (const ev of watch[field]) {
+      const name = String(ev ?? "");
+      if (!KNOWN_EVENTS.has(name)) {
+        invalid.push(`${field}:"${name}"`);
+      }
+    }
+  }
+  return invalid;
+}
+
 export async function defaultFetchRequiredChecks(repo, base, signal) {
   try {
     const { stdout } = await execFileAsync("gh", ["api", `repos/${repo}/rules/branches/${encodeURIComponent(base)}`], {
@@ -171,6 +201,7 @@ export function buildSnapshot(pr, requiredChecks = []) {
     checksPass: checks.pass,
     checksPending: checks.pending,
     checksFail: checks.fail,
+    checksReady,
     readyToMerge,
     ...(req.hasRequired
       ? {
@@ -189,6 +220,7 @@ export function detectEvents(prev, curr) {
     if (curr.state === "MERGED") events.add("merged");
     if (curr.state === "CLOSED") events.add("closed");
     if (curr.readyToMerge) events.add("ready_to_merge");
+    if (curr.checksReady) events.add("ci_green");
     if (curr.reviewDecision === "APPROVED") events.add("approved");
     if (curr.reviewDecision === "CHANGES_REQUESTED") events.add("changes_requested");
     if (curr.mergeable === "CONFLICTING") events.add("conflict");
@@ -350,14 +382,31 @@ export async function run(ctx, deps = {}) {
     ctx.state && typeof ctx.state.snapshots === "object" && ctx.state.snapshots !== null
       ? ctx.state.snapshots
       : {};
+  const prevInvalidWarned =
+    ctx.state && typeof ctx.state.invalidWarned === "object" && ctx.state.invalidWarned !== null
+      ? ctx.state.invalidWarned
+      : {};
   const rulesCache =
     ctx.state && typeof ctx.state.rulesCache === "object" && ctx.state.rulesCache !== null
       ? { ...ctx.state.rulesCache }
       : {};
   const nextSnapshots = {};
+  const nextInvalidWarned = {};
   const updates = [];
+  const configWarnings = [];
 
   for (const { watch, target } of active) {
+    const invalidEvents = findInvalidEvents(watch);
+    if (invalidEvents.length > 0) {
+      const sig = invalidEvents.join(",");
+      nextInvalidWarned[target.id] = sig;
+      if (prevInvalidWarned[target.id] !== sig) {
+        configWarnings.push(
+          `- PR "${target.id}" (${target.url}): unknown event name(s) ${invalidEvents.join(", ")}. Valid events: ${[...KNOWN_EVENTS].join(", ")}.`,
+        );
+      }
+    }
+
     const pr = await fetchPr(target.repo, target.number, ctx.signal);
     let requiredChecks = Array.isArray(watch.requiredChecks) ? watch.requiredChecks : null;
     if (requiredChecks === null && pr.baseRefName) {
@@ -386,15 +435,18 @@ export async function run(ctx, deps = {}) {
 
     if (!prev) {
       // Cold start: wake immediately if already terminal (merged/closed), explicitly opted into
-      // emitIfAlreadyApproved/emitIfAlreadyReady, or watching `ready_to_merge` on an already-ready PR.
+      // emitIfAlreadyApproved/emitIfAlreadyReady/emitIfAlreadyGreen, or watching `ready_to_merge`/`ci_green` on an already-ready PR.
       const wantReadyOnCold =
         watch.emitIfAlreadyReady === true || Boolean(onFilter && onFilter.has("ready_to_merge"));
+      const wantGreenOnCold =
+        watch.emitIfAlreadyGreen === true || Boolean(onFilter && onFilter.has("ci_green"));
       const coldTriggerEvents = events.filter(
         (e) =>
           e === "merged" ||
           e === "closed" ||
           (watch.emitIfAlreadyApproved === true && e === "approved") ||
-          (wantReadyOnCold && e === "ready_to_merge"),
+          (wantReadyOnCold && e === "ready_to_merge") ||
+          (wantGreenOnCold && e === "ci_green"),
       );
       if (coldTriggerEvents.length > 0) {
         shouldNotify = true;
@@ -417,7 +469,9 @@ export async function run(ctx, deps = {}) {
         curr.state === "CLOSED" ||
         (watch.emitIfAlreadyApproved === true && events.includes("approved")) ||
         ((watch.emitIfAlreadyReady === true || Boolean(onFilter && onFilter.has("ready_to_merge"))) &&
-          events.includes("ready_to_merge")));
+          events.includes("ready_to_merge")) ||
+        ((watch.emitIfAlreadyGreen === true || Boolean(onFilter && onFilter.has("ci_green"))) &&
+          events.includes("ci_green")));
 
     if (shouldAutoUnsub) {
       idsToRemove.add(target.id);
@@ -441,11 +495,18 @@ export async function run(ctx, deps = {}) {
 
   await ctx.saveState({
     snapshots: nextSnapshots,
+    invalidWarned: nextInvalidWarned,
     rulesCache,
     checkedAt: new Date(nowMs).toISOString(),
   });
 
   const sections = [];
+
+  if (configWarnings.length > 0) {
+    sections.push(
+      `Invalid event name(s) in ${watchesFile} (fix so these watches do not silently miss transitions):\n${configWarnings.join("\n")}`,
+    );
+  }
 
   if (updates.length > 0) {
     const blocks = updates.map(({ watch, target, pr, curr, matchedEvents, unsubscribed }) => {
