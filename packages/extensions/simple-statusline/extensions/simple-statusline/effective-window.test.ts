@@ -5,13 +5,15 @@ import {
   resolveEffectiveContextWindow,
 } from "./effective-window.ts";
 
-test("computes effective operating window when overrideReserve > explicit baseReserve", () => {
-  // 1,048,576 - (781,344 - 32,768) = 300,000 (compacts at 267,232 = 300,000 - 32,768).
+test("computes effective context window (compaction threshold) when overrideReserve > explicit baseReserve", () => {
+  // 1,048,576 - 748,576 = 300,000 (actual compaction threshold, not 332,768).
   const settings = {
     compaction: {
       reserveTokens: 32_768,
       modelOverrides: {
-        "provider-a/capped-300k": { reserveTokens: 781_344 },
+        "provider-a/capped-300k": { reserveTokens: 748_576 },
+        "provider-a/opus-300k": { reserveTokens: 700_000 },
+        "provider-a/capped-267k": { reserveTokens: 781_344 },
       },
     },
   };
@@ -19,15 +21,25 @@ test("computes effective operating window when overrideReserve > explicit baseRe
     resolveEffectiveContextWindow(1_048_576, { provider: "provider-a", id: "capped-300k" }, settings),
     300_000,
   );
+  assert.equal(
+    resolveEffectiveContextWindow(1_000_000, { provider: "provider-a", id: "opus-300k" }, settings),
+    300_000,
+  );
+  assert.equal(
+    resolveEffectiveContextWindow(1_048_576, { provider: "provider-a", id: "capped-267k" }, settings),
+    267_232,
+  );
 });
 
 test("uses Pi's built-in 16,384 default base reserve when compaction.reserveTokens is omitted", () => {
   assert.equal(DEFAULT_COMPACTION_RESERVE_TOKENS, 16_384);
-  // 1,000,000 - (716,384 - 16,384) = 300,000.
+  // 1,000,000 - 700,000 = 300,000; overrides <= 16,384 leave physicalWindow unchanged.
   const settings = {
     compaction: {
       modelOverrides: {
-        "provider-a/capped-300k": { reserveTokens: 716_384 },
+        "provider-a/capped-300k": { reserveTokens: 700_000 },
+        "provider-a/equal-default": { reserveTokens: 16_384 },
+        "provider-a/below-default": { reserveTokens: 10_000 },
       },
     },
   };
@@ -35,20 +47,34 @@ test("uses Pi's built-in 16,384 default base reserve when compaction.reserveToke
     resolveEffectiveContextWindow(1_000_000, { provider: "provider-a", id: "capped-300k" }, settings),
     300_000,
   );
+  assert.equal(
+    resolveEffectiveContextWindow(1_000_000, { provider: "provider-a", id: "equal-default" }, settings),
+    1_000_000,
+  );
+  assert.equal(
+    resolveEffectiveContextWindow(1_000_000, { provider: "provider-a", id: "below-default" }, settings),
+    1_000_000,
+  );
 });
 
 test("respects explicit baseReserve of 0 without falling back to the 16,384 default", () => {
+  // 10,000 is below Pi's 16,384 default but above explicit baseReserve 0, so it applies.
   const settings = {
     compaction: {
       reserveTokens: 0,
       modelOverrides: {
-        "provider-a/capped-300k": { reserveTokens: 700_000 },
+        "provider-a/small-cap": { reserveTokens: 10_000 },
+        "provider-a/zero-override": { reserveTokens: 0 },
       },
     },
   };
   assert.equal(
-    resolveEffectiveContextWindow(1_000_000, { provider: "provider-a", id: "capped-300k" }, settings),
-    300_000,
+    resolveEffectiveContextWindow(1_000_000, { provider: "provider-a", id: "small-cap" }, settings),
+    990_000,
+  );
+  assert.equal(
+    resolveEffectiveContextWindow(1_000_000, { provider: "provider-a", id: "zero-override" }, settings),
+    1_000_000,
   );
 });
 
@@ -57,7 +83,7 @@ test("matches exact case-sensitive provider/modelId keys including slashes insid
     compaction: {
       reserveTokens: 16_384,
       modelOverrides: {
-        "openrouter/vendor/model-300k": { reserveTokens: 716_384 },
+        "openrouter/vendor/model-300k": { reserveTokens: 700_000 },
       },
     },
   };
@@ -80,7 +106,7 @@ test("returns physicalWindow unchanged when model has no override, override <= b
         "provider-a/equal": { reserveTokens: 32_768 },
         "provider-a/smaller": { reserveTokens: 8_192 },
         "provider-a/keep-recent-only": { keepRecentTokens: 10_000 },
-        "provider-a/capped": { reserveTokens: 781_344 },
+        "provider-a/capped": { reserveTokens: 748_576 },
       },
     },
   };
@@ -101,12 +127,12 @@ test("returns physicalWindow unchanged when model has no override, override <= b
 test("handles boundary overrideReserve = physicalWindow - 1 and rejects overrideReserve >= physicalWindow", () => {
   const base = 32_768;
   const win = 1_000_000;
-  // Just below physicalWindow -> valid positive effective window (base + 1 = 32,769).
+  // Just below physicalWindow -> valid positive compaction threshold (1 token).
   assert.equal(
     resolveEffectiveContextWindow(win, { provider: "p", id: "edge" }, {
       compaction: { reserveTokens: base, modelOverrides: { "p/edge": { reserveTokens: win - 1 } } },
     }),
-    base + 1,
+    1,
   );
   // Equal to or above physicalWindow -> degenerate (compaction threshold <= 0), falls back to physicalWindow.
   for (const overrideReserve of [win, win + 1, win + base, 5_000_000]) {

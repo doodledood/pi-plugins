@@ -676,14 +676,14 @@ test("the footer renders normally when no extension sets a status", () => {
   assert.equal(row, "", "no second row when there is nothing to put in it");
 });
 
-// ── effective operating window from compaction.modelOverrides ────────────────
+// ── effective context window from compaction.modelOverrides ──────────────────
 
-test("footer shows effective operating window and recomputes meter/warning/error tones for compaction.modelOverrides reserve caps", () => {
+test("footer shows effective context window (compaction threshold) and recomputes meter/warning/error tones for compaction.modelOverrides", () => {
   const settings = {
     compaction: {
       reserveTokens: 32_768,
       modelOverrides: {
-        "acme/capped-300k": { reserveTokens: 781_344 },
+        "acme/capped-300k": { reserveTokens: 748_576 },
       },
     },
   };
@@ -728,7 +728,7 @@ test("footer shows effective operating window and recomputes meter/warning/error
     settings: {
       compaction: {
         modelOverrides: {
-          "router/capped-300k": { reserveTokens: 716_384 },
+          "router/capped-300k": { reserveTokens: 700_000 },
         },
       },
     },
@@ -743,7 +743,7 @@ test("footer leaves physical window unchanged when model has no override, overri
     compaction: {
       reserveTokens: 32_768,
       modelOverrides: {
-        "acme/capped-300k": { reserveTokens: 781_344 },
+        "acme/capped-300k": { reserveTokens: 748_576 },
         "acme/equal-reserve": { reserveTokens: 32_768 },
         "acme/smaller-reserve": { reserveTokens: 8_192 },
       },
@@ -786,11 +786,11 @@ test("footer degrades safely on malformed or degenerate compaction settings with
     },
     {
       name: "non-numeric overrideReserve",
-      settings: { compaction: { reserveTokens: 32_768, modelOverrides: { "acme/capped-300k": { reserveTokens: "781344" } } } },
+      settings: { compaction: { reserveTokens: 32_768, modelOverrides: { "acme/capped-300k": { reserveTokens: "748576" } } } },
     },
     {
       name: "invalid base reserveTokens",
-      settings: { compaction: { reserveTokens: -1, modelOverrides: { "acme/capped-300k": { reserveTokens: 781_344 } } } },
+      settings: { compaction: { reserveTokens: -1, modelOverrides: { "acme/capped-300k": { reserveTokens: 748_576 } } } },
     },
     {
       name: "getSettings throws",
@@ -815,7 +815,7 @@ test("footer flips immediately between 1.0m and 300k when ctx.model switches bac
     compaction: {
       reserveTokens: 32_768,
       modelOverrides: {
-        "acme/capped-300k": { reserveTokens: 781_344 },
+        "acme/capped-300k": { reserveTokens: 748_576 },
       },
     },
   };

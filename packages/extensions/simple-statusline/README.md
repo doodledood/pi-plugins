@@ -25,11 +25,11 @@ token count without a meter.
 
 When auto-compaction is enabled and `compaction.modelOverrides["<provider>/<id>"].reserveTokens`
 sets a reserve larger than the base `compaction.reserveTokens` (or Pi's built-in
-`16384` default when unset), the footer displays the model's **effective operating
-window** (`contextWindow - (overrideReserve - baseReserve)`) and recomputes the
-meter and pressure thresholds against it. This keeps compaction pressure visible
-for models—including virtual models—that run on a large physical context window
-with a smaller operating envelope enforced by `compaction.modelOverrides`.
+`16384` default when unset), the footer displays the model's **effective context
+window** (`contextWindow - overrideReserve`, Pi's actual compaction threshold)
+and recomputes the meter and pressure thresholds against it. This keeps compaction
+pressure visible for models—including virtual models—that run on a large physical context
+window with a lower compaction threshold set in `compaction.modelOverrides`.
 Models without a larger override, sessions with `compaction.enabled: false`, and
 malformed or degenerate overrides (`overrideReserve >= contextWindow`) fall back
 cleanly to the physical `contextWindow`.

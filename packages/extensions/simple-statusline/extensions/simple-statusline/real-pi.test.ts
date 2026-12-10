@@ -13,6 +13,7 @@ import {
   ModelRuntime,
   SessionManager,
   SettingsManager,
+  shouldCompact,
 } from "@earendil-works/pi-coding-agent";
 
 import { analyzeSessionTree } from "./cost-report.ts";
@@ -283,7 +284,7 @@ test("Pi's usage entries are billed: footer, /cost and active branch equal Pi's 
   }
 });
 
-// ── real-Pi effective operating window (virtual model + settings layering) ──
+// ── real-Pi effective context window (virtual model + settings layering) ───
 
 const CUSTOM_PROVIDER = "test-large";
 const PHYSICAL_1M_ID = "large-1m";
@@ -370,7 +371,7 @@ async function startVirtualWindowSession(home: PiHome, options?: { projectTruste
   });
   const { ui, context } = recordingUi();
   await session.bindExtensions({ uiContext: context as never });
-  return { session, ui, physical, virtual };
+  return { session, settingsManager, ui, physical, virtual };
 }
 
 test("virtual model capped via compaction.modelOverrides shows 300k effective window in real Pi and flips on model switch", { timeout: 20_000 }, async () => {
@@ -385,15 +386,21 @@ test("virtual model capped via compaction.modelOverrides shows 300k effective wi
             compaction: {
               reserveTokens: 32_768,
               modelOverrides: {
-                [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 781_344 },
+                [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 748_576 },
               },
             },
           },
         },
       },
       async (home) => {
-        const { session, ui, physical, virtual } = await startVirtualWindowSession(home);
+        const { session, settingsManager, ui, physical, virtual } = await startVirtualWindowSession(home);
         await session.prompt("hello");
+
+        // Pi's actual compaction trigger for this virtual model is exactly 300,000 tokens
+        // (1,048,576 - 748,576 = 300,000), matching the footer's 300k denominator.
+        const compactionSettings = settingsManager.getCompactionSettings(virtual as never);
+        assert.equal(shouldCompact(300_000, PHYSICAL_1M_WINDOW, compactionSettings), false);
+        assert.equal(shouldCompact(300_001, PHYSICAL_1M_WINDOW, compactionSettings), true);
 
         // Pi's own getContextUsage() reports the routed physical 1.048M window.
         const usage = session.getContextUsage();
@@ -444,7 +451,7 @@ test("settings layering in real Pi: missing settings file degrades safely, trust
     });
 
     // 2. Trusted project .pi/settings.json overrides global modelOverrides (global 300k -> project 500k).
-    // 1,048,576 - (581,344 - 32,768) = 500,000; 150k / 500k = 30% (dim, no compact hint).
+    // 1,048,576 - 548,576 = 500,000; 150k / 500k = 30% (dim, no compact hint).
     await withPiHome(
       {
         modelsJson: custom1mModelsJson(provider.url),
@@ -453,7 +460,7 @@ test("settings layering in real Pi: missing settings file degrades safely, trust
             compaction: {
               reserveTokens: 32_768,
               modelOverrides: {
-                [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 781_344 },
+                [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 748_576 },
               },
             },
           },
@@ -461,7 +468,7 @@ test("settings layering in real Pi: missing settings file degrades safely, trust
         projectSettings: {
           compaction: {
             modelOverrides: {
-              [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 581_344 },
+              [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 548_576 },
             },
           },
         },
@@ -485,7 +492,7 @@ test("settings layering in real Pi: missing settings file degrades safely, trust
             compaction: {
               reserveTokens: 32_768,
               modelOverrides: {
-                [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 781_344 },
+                [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 748_576 },
               },
             },
           },
@@ -493,7 +500,7 @@ test("settings layering in real Pi: missing settings file degrades safely, trust
         projectSettings: {
           compaction: {
             modelOverrides: {
-              [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 581_344 },
+              [`${CUSTOM_PROVIDER}/${VIRTUAL_300K_ID}`]: { reserveTokens: 548_576 },
             },
           },
         },

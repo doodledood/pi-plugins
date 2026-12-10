@@ -260,7 +260,7 @@ function modelIdentityKey(model: ExtensionContext["model"]): string {
  * Context usage and the session cache rate both walk the whole session, and pi draws the footer on
  * every frame. They can change only when the session's leaf entry moves — any appended entry moves
  * it, and so does tree navigation — or the model changes, so they (and Pi's merged settings snapshot
- * for effective operating-window resolution) are computed once per such change.
+ * for effective context-window resolution) are computed once per such change.
  */
 function sessionSignals(ctx: ExtensionContext, runtime: RuntimeState): SessionSignals {
   const session = ctx.sessionManager;
