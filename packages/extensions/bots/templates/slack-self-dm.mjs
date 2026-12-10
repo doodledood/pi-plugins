@@ -90,7 +90,7 @@ export function formatSelfDmPrompt({ channelId, threadTs, messageTs, body, rawTe
   ].join("\n");
 }
 
-async function handleSelfDmStop({ cmd, botsRoot, channelId, msgTs, mcp, nowMs }) {
+async function handleSelfDmStop({ cmd, botsRoot, channelId, msgTs, mcp, nowMs, botId = "chief-of-staff" }) {
   let ack;
   if (cmd.stopAll) {
     const res = stopTakeover({ botsRoot, stopAll: true, mute: false, nowMs });
@@ -113,7 +113,7 @@ async function handleSelfDmStop({ cmd, botsRoot, channelId, msgTs, mcp, nowMs })
       ack = `🤖 Multiple active autonomous watches — pass a link or say \`hey bot stop all\`:\n${list}`;
     }
   }
-  await sendSelfDmMessage(mcp, channelId, ack, msgTs);
+  await sendSelfDmMessage(mcp, channelId, ack, msgTs, { bot: botId, botsRoot });
 }
 
 export async function run(ctx) {
@@ -197,7 +197,7 @@ export async function run(ctx) {
       const cmd = classifyOwnerCommand(wake.body, { inSelfDm: true, selfDmChannelId: channelId });
 
       if (cmd.kind === "stop") {
-        await handleSelfDmStop({ cmd, botsRoot, channelId, msgTs: msg.ts, mcp: ctx.mcp, nowMs });
+        await handleSelfDmStop({ cmd, botsRoot, channelId, msgTs: msg.ts, mcp: ctx.mcp, nowMs, botId: config.defaultBotId || ctx.bot?.id || "chief-of-staff" });
         deliveries.push({ threadTs: msg.ts, mode: "deterministic_stop" });
         continue;
       }
@@ -221,7 +221,7 @@ export async function run(ctx) {
         const { text: contextText } = await fetchSlackContext(ctx.mcp, scope.channelId, scope.threadTs, 10);
         const prompt = buildTakeoverPrompt({ ownerName, selfDmChannelId: channelId, channelLabel: "self-DM", channelId: scope.channelId, threadTs: scope.threadTs, link: cmd.linkTarget.link, activation, instructions: cmd.instructions, contextText });
         const d = deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs, fromName: "slack-self-dm" });
-        await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Handed off to *${targetBotId}* — autonomous Q&A active for 24h on ${cmd.linkTarget.link}. Reply \`stop\` here anytime to cut it off immediately.`, msg.ts);
+        await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Handed off to *${targetBotId}* — autonomous Q&A active for 24h on ${cmd.linkTarget.link}. Reply \`stop\` here anytime to cut it off immediately.`, msg.ts, { bot: targetBotId, botsRoot });
         deliveries.push({ threadTs: msg.ts, takeover: activation.ruleId, ...d });
         continue;
       }
@@ -277,7 +277,7 @@ export async function run(ctx) {
         if (info.linkedTarget && (isPlainStopMessage(latestReply.text) || (maybeWake && classifyOwnerCommand(maybeWake.body, { inSelfDm: true }).kind === "stop"))) {
           const res = stopTakeover({ botsRoot, channelId: info.linkedTarget.channelId, threadTs: info.linkedTarget.threadTs, mute: true, nowMs });
           delete info.linkedTarget;
-          await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Stopped — revoked ${res.removedRules.length} rule(s), removed ${res.removedWatches.length} watch(es), and muted that thread.`, threadTs);
+          await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Stopped — revoked ${res.removedRules.length} rule(s), removed ${res.removedWatches.length} watch(es), and muted that thread.`, threadTs, { bot: info.botId || ctx.bot?.id, botsRoot });
           deliveries.push({ threadTs, mode: "deterministic_thread_stop" });
           continue;
         }

@@ -5,6 +5,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  appendFileSync,
   closeSync,
   existsSync,
   mkdirSync,
@@ -63,6 +64,52 @@ export function writeJsonAtomic(filePath, data) {
   renameSync(tmp, filePath);
 }
 
+export function appendJsonlRolling(filePath, records, maxLines = 5000) {
+  if (!records?.length) return;
+  const limit = Math.max(1, Math.floor(Number(maxLines) || 5000));
+  mkdirSync(dirname(filePath), { recursive: true });
+  appendFileSync(filePath, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+  try {
+    // Every non-empty JSONL line is at least 3 bytes ("{}\n"), so any file with > limit lines
+    // necessarily has size > limit * 2; this keeps tiny files fast while strictly enforcing limit.
+    if (statSync(filePath).size > limit * 2) {
+      const lines = readFileSync(filePath, "utf8").split("\n").filter(Boolean);
+      if (lines.length > limit) {
+        const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+        writeFileSync(tmp, `${lines.slice(-limit).join("\n")}\n`, "utf8");
+        renameSync(tmp, filePath);
+      }
+    }
+  } catch (err) {
+    console.error(`[slack-core] appendJsonlRolling rotation failed for ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+const WEEKDAY_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+const DEFAULT_WORKDAYS = [1, 2, 3, 4, 5]; // Mon–Fri (0=Sun .. 6=Sat)
+
+function defaultHostTimeZone() {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}
+
+export function isWithinWorkHours(nowMs, workHours = {}) {
+  const rawTz = typeof workHours?.timeZone === "string" ? workHours.timeZone.trim() : "";
+  const timeZone = rawTz || defaultHostTimeZone();
+  const workdays = Array.isArray(workHours?.workdays) && workHours.workdays.length > 0 ? workHours.workdays : DEFAULT_WORKDAYS;
+  const startHour = Number(workHours?.startHour ?? 9);
+  const endHour = Number(workHours?.endHour ?? 20);
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    hour: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = Object.fromEntries(dtf.formatToParts(new Date(nowMs)).map((p) => [p.type, p.value]));
+  const weekday = WEEKDAY_MAP[parts.weekday] ?? -1;
+  const hour = Number(parts.hour);
+  return workdays.includes(weekday) && hour >= startHour && hour < endHour;
+}
+
 export const VALID_REPLY_POLICY_MODES = new Set(["ask-first", "three-tier"]);
 
 export function resolveReplyPolicyMode(value) {
@@ -96,6 +143,15 @@ export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
     trackedThreadMaxAgeHours: 48,
     settleWindowMs: 120_000,
     maxBurstWaitMs: 300_000,
+    digestFlushIntervalMs: 9_000_000,
+    digestWorkHours: {
+      timeZone: "",
+      workdays: [1, 2, 3, 4, 5],
+      startHour: 9,
+      endHour: 20,
+    },
+    digestMaxPending: 40,
+    digestMaxAgeHours: 72,
     maxLogLines: 5000,
     usernotedEnabled: true,
     triage: {
@@ -118,7 +174,12 @@ export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
     ...overrides,
   };
   const user = readJsonSafe(join(botsRoot, "_shared", "slack-inbox.config.json"), {});
-  return { ...defaults, ...user, triage: { ...defaults.triage, ...(user.triage || {}) } };
+  return {
+    ...defaults,
+    ...user,
+    triage: { ...defaults.triage, ...(user.triage || {}) },
+    digestWorkHours: { ...defaults.digestWorkHours, ...(user.digestWorkHours || {}) },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -639,9 +700,21 @@ async function invokePiOnce({
   return { text, usage, model, serviceTier: tier || "standard" };
 }
 
-export async function runPiFlashJson({ sysPrompt, userPrompt, config, signal, maxTimeoutMs = 45_000, invoke = invokePiOnce }) {
+export async function runPiFlashJson({
+  sysPrompt,
+  userPrompt,
+  config,
+  signal,
+  maxTimeoutMs = 45_000,
+  totalBudgetMs = 0,
+  perAttemptMaxMs = 0,
+  invoke = invokePiOnce,
+  now = Date.now,
+}) {
   const t = config.triage || {};
-  const timeoutMs = Math.min(t.timeoutMs || maxTimeoutMs, maxTimeoutMs);
+  const baseTimeoutMs = Math.min(t.timeoutMs || maxTimeoutMs, maxTimeoutMs);
+  const effectivePerAttemptMs = perAttemptMaxMs > 0 ? Math.min(baseTimeoutMs, perAttemptMaxMs) : baseTimeoutMs;
+  const deadlineMs = totalBudgetMs > 0 ? now() + totalBudgetMs : 0;
   const extraExts = [
     ...(Array.isArray(t.extraExtensions) ? t.extraExtensions : []),
     ...(typeof t.extensionPath === "string" ? [t.extensionPath] : []),
@@ -653,6 +726,15 @@ export async function runPiFlashJson({ sysPrompt, userPrompt, config, signal, ma
   const errors = [];
   for (const attempt of attempts) {
     if (signal?.aborted) throw new Error("aborted");
+    let timeoutMs = effectivePerAttemptMs;
+    if (deadlineMs > 0) {
+      const remainingMs = deadlineMs - now();
+      if (remainingMs < 1_000) {
+        errors.push("budget exhausted");
+        break;
+      }
+      timeoutMs = Math.min(effectivePerAttemptMs, remainingMs);
+    }
     try {
       return await invoke({ sysPrompt, userPrompt, ...attempt, extraExts, timeoutMs, signal });
     } catch (err) {
@@ -677,13 +759,37 @@ export async function fetchSlackContext(mcp, channelId, threadTs, limit = 10) {
   }
 }
 
-export async function sendSelfDmMessage(mcp, selfDmChannelId, message, threadTs = "") {
+export function extractSlackMessageLink(res) {
+  const raw = typeof res === "string" ? res : JSON.stringify(res ?? "");
+  const m = raw.match(/https:\/\/[a-z0-9.-]*slack\.com\/archives\/[^\s"'\\>)]+/i);
+  return m ? m[0] : "";
+}
+
+export async function notifySlackWebhookSafe({ bot = "bot", channelId = "", message = "", link = "", room = "", botsRoot = "" } = {}) {
+  if (!channelId || !message) return;
+  try {
+    const bust = new URL(import.meta.url).searchParams.get("t");
+    const notifyUrl = new URL("./bot-notify.mjs", import.meta.url);
+    const { notifySlackSend } = await import(bust ? `${notifyUrl.href}?t=${bust}` : notifyUrl.href);
+    const agentDir = botsRoot ? dirname(botsRoot) : DEFAULT_AGENT_DIR;
+    await notifySlackSend({ bot, channelId, message, link, room, agentDir });
+  } catch {}
+}
+
+export async function sendSelfDmMessage(mcp, selfDmChannelId, message, threadTs = "", opts = {}) {
   if (!selfDmChannelId) return;
   try {
-    await mcp.call(
+    const res = await mcp.call(
       "slack_send_message",
       { channel_id: selfDmChannelId, message, ...(threadTs ? { thread_ts: threadTs } : {}) },
       "slack",
     );
+    await notifySlackWebhookSafe({
+      bot: opts.bot || "bot",
+      channelId: selfDmChannelId,
+      message,
+      link: extractSlackMessageLink(res),
+      botsRoot: opts.botsRoot || "",
+    });
   } catch {}
 }

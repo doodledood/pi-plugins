@@ -20,6 +20,11 @@ import {
 import { createBotHarness, waitUntil } from "./pi-harness.ts";
 import { BotStore } from "./store.ts";
 import { BotsPanel, type BotsPanelAction, type Paint } from "./ui.ts";
+import registerBotSlackNotify, {
+  detectBotId,
+  extractMessageLink,
+  extractSlackSendArgs,
+} from "../../templates/bot-slack-notify.ts";
 
 const PLAIN_PAINT: Paint = {
   fg: (_color, text) => text,
@@ -37,7 +42,8 @@ test("onboarding paths resolve bundled templates/README.md carrying proposal-bef
   assert.match(guide, /Phase 2/i);
   assert.match(guide, /Phase 3/i);
   assert.match(guide, /Phase 4/i);
-  assert.match(guide, /Never open, read, or print raw `auth\.json`, `mcp-adapter\.json`, or `web-search\.json`/i);
+  assert.match(guide, /Optional Phase 5/i);
+  assert.match(guide, /Never open, read, or print raw `auth\.json`, `mcp-adapter\.json`, `web-search\.json`, or `bot-notify-webhooks\.json`/i);
   assert.doesNotMatch(guide, /readFileSync[^`]*mcp-adapter\.json/i, "runbook must not instruct reading raw mcp-adapter.json via shell");
   assert.match(guide, /never call MCP servers to look up profile, channel, or workspace IDs/i);
   assert.doesNotMatch(guide, /call their connected `slack` MCP server to look up/i, "runbook must not permit Slack MCP lookup for profile/channel IDs");
@@ -49,12 +55,27 @@ test("onboarding paths resolve bundled templates/README.md carrying proposal-bef
   assert.match(guide, /wait for explicit user approval/i);
   assert.match(guide, /NEW custom zero-token triggers/i);
   assert.match(guide, /pr-watch\.mjs/);
+  assert.match(guide, /safe-merge-retarget\.mjs/);
+  assert.match(guide, /watch-health\.mjs/);
   assert.match(guide, /morning-brief\.mjs/);
+  assert.match(guide, /calibration-and-cost-retro\.mjs/);
   assert.match(guide, /memory-prune\.mjs/);
+  assert.match(guide, /bot-notify\.mjs/);
+  assert.match(guide, /bot-slack-notify\.ts/);
+  assert.match(guide, /3-lane.*`now`.*`digest`.*`log`|`now` \/ `digest` \/ `log`/i);
+  assert.match(guide, /preFilterWatchUpdates|small-model pre-filter/i);
+  assert.match(guide, /0\.18\.0\+/);
+  assert.match(guide, /#\<name\>-bot-pings|#<name>-bot-pings/);
+  assert.match(guide, /#\<name\>-bot-log|#<name>-bot-log/);
+  assert.match(guide, /Insert a variable/i);
+  assert.match(guide, /colored pill chip/i);
+  assert.match(guide, /chmod 600 ~\/\.pi\/agent\/bot-notify-webhooks\.json/);
 
   const freshPrompt = buildGuidedSetupPrompt({ existingBotCount: 0 });
   assert.match(freshPrompt, new RegExp(guidePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.match(freshPrompt, /Fresh setup detected \(0 bots configured yet\)/);
+  assert.match(freshPrompt, /bot-notify-webhooks\.json/);
+  assert.match(freshPrompt, /Optional Phase 5/i);
   assert.match(freshPrompt, /wait for explicit user approval/i);
   assert.doesNotMatch(freshPrompt, /User focus:/);
 
@@ -300,6 +321,156 @@ test("/bots empty and populated views render g guided-setup hint within 60/100/1
     await res.postClose?.();
     assert.deepEqual(guidedCalls, [""]);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bot-slack-notify.ts template parses direct and mcp-proxied slack_send_message calls and dispatches to _shared/bot-notify.mjs", async () => {
+  assert.equal(detectBotId("/tmp/agent/bots/chief-of-staff/session.jsonl"), "chief-of-staff");
+  assert.equal(detectBotId("C:\\agent\\bots\\backend-ops\\session\\workers\\w1.jsonl"), "backend-ops");
+  assert.equal(detectBotId("/tmp/regular-session.jsonl"), null);
+
+  assert.deepEqual(extractSlackSendArgs("slack_send_message", { channel_id: "D1", message: "hi" }), {
+    channel_id: "D1",
+    message: "hi",
+  });
+  assert.deepEqual(extractSlackSendArgs("slack_slack_send_message", { channel_id: "D2", message: "prefixed" }), {
+    channel_id: "D2",
+    message: "prefixed",
+  });
+  assert.deepEqual(
+    extractSlackSendArgs("mcp", { tool: "slack_send_message", args: JSON.stringify({ channel_id: "C3", message: "via json" }) }),
+    { channel_id: "C3", message: "via json" },
+  );
+  assert.deepEqual(
+    extractSlackSendArgs("mcp", { tool: "slack_slack_send_message", args: { channel_id: "C4", message: "via obj" } }),
+    { channel_id: "C4", message: "via obj" },
+  );
+  assert.equal(extractSlackSendArgs("mcp", { tool: "slack_send_message", args: "{bad-json" }), null);
+  assert.equal(extractSlackSendArgs("bash", { command: "ls" }), null);
+
+  assert.equal(
+    extractMessageLink([{ type: "text", text: '{"permalink":"https://example.slack.com/archives/D1/p1700000000000001"}' }]),
+    "https://example.slack.com/archives/D1/p1700000000000001",
+  );
+
+  // Runtime tool_result hook dispatches through _shared/bot-notify.mjs and skips errors / missing helper cleanly
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-slack-notify-ext-"));
+  const origAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const origFetch = globalThis.fetch;
+  const webhookCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+    webhookCalls.push({ url: String(url), body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+    return { ok: true, status: 200 } as Response;
+  }) as typeof fetch;
+
+  try {
+    const agentDir = join(root, "agent");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    mkdirSync(join(agentDir, "bots", "_shared"), { recursive: true });
+    writeFileSync(
+      join(agentDir, "bots", "_shared", "bot-notify.mjs"),
+      readFileSync(join(getTemplatesDir(), "bot-notify.mjs"), "utf8"),
+      "utf8",
+    );
+    writeFileSync(
+      join(agentDir, "bot-notify-webhooks.json"),
+      JSON.stringify({
+        pingWebhookUrl: "https://hooks.slack.com/triggers/T_EX/111/aaa",
+        logWebhookUrl: "https://hooks.slack.com/triggers/T_EX/222/bbb",
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(agentDir, "bots", "_shared", "slack-inbox.config.json"),
+      JSON.stringify({ selfDmChannelId: "D111", workspaceUrl: "https://example.slack.com" }),
+      "utf8",
+    );
+
+    const handlers: Array<(event: any, ctx: any) => void> = [];
+    registerBotSlackNotify({
+      on(name: string, fn: (event: any, ctx: any) => void) {
+        if (name === "tool_result") handlers.push(fn);
+      },
+    } as any);
+    assert.equal(handlers.length, 1);
+
+    const fakeCtx = {
+      sessionManager: {
+        getSessionFile: () => join(agentDir, "bots", "chief-of-staff", "session.jsonl"),
+      },
+    };
+
+    // Error result must NOT trigger webhook
+    handlers[0]!(
+      {
+        isError: true,
+        toolName: "slack_send_message",
+        input: { channel_id: "D111", message: "🤖 Failed send" },
+        content: [{ type: "text", text: "error" }],
+      },
+      fakeCtx,
+    );
+
+    // Successful mcp-proxied send to self-DM triggers pingWebhookUrl
+    handlers[0]!(
+      {
+        isError: false,
+        toolName: "mcp",
+        input: { tool: "slack_send_message", args: JSON.stringify({ channel_id: "D111", message: "🤖 Reply ready" }) },
+        content: [{ type: "text", text: "Sent https://example.slack.com/archives/D111/p1700000000000002" }],
+      },
+      fakeCtx,
+    );
+
+    await waitUntil(() => webhookCalls.length === 1, 2000);
+    assert.equal(webhookCalls[0]?.url, "https://hooks.slack.com/triggers/T_EX/111/aaa");
+    assert.deepEqual(webhookCalls[0]?.body, {
+      bot: "chief-of-staff",
+      preview: "Reply ready",
+      link: "https://example.slack.com/archives/D111/p1700000000000002",
+    });
+
+    // Direct slack_send_message to another room triggers logWebhookUrl
+    handlers[0]!(
+      {
+        isError: false,
+        toolName: "slack_send_message",
+        input: { channel_id: "C555", message: "🤖 Posted status" },
+        content: [{ type: "text", text: "Sent https://example.slack.com/archives/C555/p1700000000000003" }],
+      },
+      fakeCtx,
+    );
+    await waitUntil(() => webhookCalls.length === 2, 2000);
+    assert.equal(webhookCalls[1]?.url, "https://hooks.slack.com/triggers/T_EX/222/bbb");
+    assert.deepEqual(webhookCalls[1]?.body, {
+      bot: "chief-of-staff",
+      room: "C555",
+      preview: "Posted status",
+      link: "https://example.slack.com/archives/C555/p1700000000000003",
+    });
+
+    // mcp proxy with object-valued args triggers pingWebhookUrl
+    handlers[0]!(
+      {
+        isError: false,
+        toolName: "mcp",
+        input: { tool: "slack_send_message", args: { channel_id: "D111", message: "🤖 Object args ok" } },
+        content: [{ type: "text", text: "Sent https://example.slack.com/archives/D111/p1700000000000004" }],
+      },
+      fakeCtx,
+    );
+    await waitUntil(() => webhookCalls.length === 3, 2000);
+    assert.equal(webhookCalls[2]?.url, "https://hooks.slack.com/triggers/T_EX/111/aaa");
+    assert.deepEqual(webhookCalls[2]?.body, {
+      bot: "chief-of-staff",
+      preview: "Object args ok",
+      link: "https://example.slack.com/archives/D111/p1700000000000004",
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = origAgentDir;
     rmSync(root, { recursive: true, force: true });
   }
 });

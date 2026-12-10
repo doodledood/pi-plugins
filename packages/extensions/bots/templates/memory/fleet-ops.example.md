@@ -3,7 +3,7 @@
 <!-- Setup agent: copy to ~/.pi/agent/bots/_shared/memory/fleet-ops.md, replace D_YOUR_SELF_DM_CHANNEL_ID
      (or delete Slack/PR sections the user does not use), and remove this comment. -->
 
-Read on demand when adding/removing watches, muting Slack threads, checking Slack logs, configuring the morning brief or biweekly calibration retro, checking fleet watch health, designing triggers, or creating/retiring bots.
+Read on demand when adding/removing watches, muting Slack threads, checking Slack logs, configuring Slack Workflow Webhook push notifications, configuring the morning brief or calibration & cost retro, checking fleet watch health, designing triggers, or creating/retiring bots.
 
 ## Watching Slack threads/channels (`slack-watches.json`)
 
@@ -23,6 +23,7 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
   }
   ```
 - Set `"kind": "channel"` for whole-channel watches; threads are auto-detected from `/p...` or `?thread_ts=...`.
+- `slack-watch` runs a single batched read-only small-model pre-filter (fail-open on error or unconfigured `triage.model`) conditioned on `scope`/`outOfScope`/`escalateWhen`/`until`/`note` to skip bare acks and out-of-scope chatter at 0 reasoning-bot tokens while advancing cursors (logging skips to `recentSkips` and `_shared/state/slack-inbox.jsonl`). Set `"preFilter": false` on a watch entry to always wake on every non-bot message.
 - Put authorization boundaries in `scope`, `outOfScope`, and `escalateWhen` — keep `note` short and informational (never dump raw forwarded threads or unbounded "launch code on every bullet" mandates into `note`). Split distinct workflows (for example, urgent live-regression fixes vs. non-urgent QA ticket intake) into separate watches.
 - Always set `until` and `expiresAt`, and remove the entry immediately once `until` is met (or `bot_trigger remove` for one-off triggers).
 
@@ -54,7 +55,8 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
 
 - **Mute a thread or channel:** Append `{ "id": "slug", "channel_id": "C_EXAMPLE", "thread_ts": "1700000000.000001", "note": "..." }` (or `"link": "..."`, optional `"expiresAt"`) to `~/.pi/agent/bots/_shared/slack-muted.json`, and remove any matching entry from `slack-watches.json`. Both MCP polling and macOS `usernoted` capture respect `slack-muted.json`.
 - **Per-thread opt-in / hard stop:** The owner can opt a thread in via `hey bot handle <link>` / `hey <bot> handle <link>` in `D_YOUR_SELF_DM_CHANNEL_ID` or `hey, bot ...` in-thread (24h bot-scoped `allow` rule + watch). `stop` or `hey bot stop` revokes the rule, removes the watch, and mutes the thread.
-- **Daily activity lookup ("what happened on Slack today?"):** Read `~/.pi/agent/bots/_shared/state/slack-inbox.jsonl` directly.
+- **Daily activity lookup ("what happened on Slack today?"):** Read `~/.pi/agent/bots/_shared/state/slack-inbox.jsonl` directly. `slack-inbox` routes incoming Slack into 3 lanes (`log` silent JSONL, `digest` queued for a read-only 2.5h work-hours self-DM summary with 0 reasoning-bot wakes until replied to, `now` immediate bot wake). Tune `digestFlushIntervalMs`, `digestWorkHours`, `digestMaxPending`, and `digestMaxAgeHours` in `_shared/slack-inbox.config.json`.
+- **Optional Slack Workflow Webhook push notifications & audit log (`bot-notify.mjs` + `bot-slack-notify.ts`):** Slack suppresses mobile/desktop notifications for messages sent via MCP under your own user. Install `_shared/bot-notify.mjs`, `~/.pi/agent/extensions/bot-slack-notify.ts` (hooks every successful `slack_send_message` tool call automatically), and `~/.pi/agent/bot-notify-webhooks.json` (create with `chmod 600`; `pingWebhookUrl` for self-DM pushes, `logWebhookUrl` for autonomous posts in other rooms with `_shared/memory/people.md` room labels). See `/setup_bots` (`templates/README.md`) for the Slack Workflow Builder setup steps.
 
 ## Morning brief (`morning-brief.mjs`)
 
@@ -69,17 +71,19 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
 - Also reads each bot's local `<bot>/MEMORY.md` `## Active` section (zero extra Slack calls, safely bounded per bot and under the `<4 KB` hot memory contract) to populate a crisp `*Overnight progress*` section when active efforts exist.
 - Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured, or directly in the Pi bot tab when Slack is not configured.
 
-## Biweekly calibration retro (`biweekly-calibration-retro.mjs`)
+## Calibration & cost/redundancy retro (`calibration-and-cost-retro.mjs`)
 
-- Install `biweekly-calibration-retro.mjs` as an optional **bot-local** trigger on your coordinator bot (default `chief-of-staff`) rather than in shared `_shared/triggers.json`, polling every 30 minutes (`intervalMs: 1800000`).
-- Configure schedule and thresholds under optional `"calibrationRetro"` in `_shared/slack-inbox.config.json`:
+- Install `calibration-and-cost-retro.mjs` as an optional **bot-local** trigger on your coordinator bot (default `chief-of-staff`) rather than in shared `_shared/triggers.json`, polling every 30 minutes (`intervalMs: 1800000`).
+- Configure schedule, thresholds, and spike tripwires under optional `"calibrationRetro"` in `_shared/slack-inbox.config.json`:
   - `timeZone`: IANA timezone (empty = falls back to `morningBrief.timeZone`, then host local timezone)
   - `workdays`: array of weekday numbers `0` (Sun) through `6` (Sat); defaults to `morningBrief.workdays` or `[1, 2, 3, 4, 5]` (Mon–Fri)
-  - `startHour`: earliest local hour to run (default `12`)
-  - `cadenceDays`: minimum days between retros (default `14`)
-  - `minSteeringTurns`: minimum captured real owner turns required to wake when there are zero trigger issues (default `5`)
-- Pre-extracts recent real owner steering turns (direct turns + authentic Slack self-DM follow-ups, filtering synthetic `[Trigger ...]`, `[Bot message ...]`, `[Worker ...]`, and compaction notices) across all bots' main `session.jsonl` (and any top-level `session/*.jsonl`) files plus trigger error streaks into `<coordinator>/state/calibration-retro-input.md` (bounded to the latest 45 turns).
-- Stays silent at zero tokens below threshold (`turns < minSteeringTurns` and `0` trigger issues). When signal meets threshold, wakes a read-only local `bot_session` worker (`/figure-out --autonomous` when available) to propose no more than 5 concrete yes/no upgrades (strictly propose-only — never edits instructions, rules, or principles automatically).
+  - `startHour`: earliest local hour for the scheduled retro (default `12`; `spikeStartHour` defaults to `10`)
+  - `cadenceDays`: minimum days between retros (default `7`, tunable to `14` once fleet spend stabilizes)
+  - `minSteeringTurns`: minimum captured real owner turns required to wake when spend and trigger errors are below threshold (default `5`)
+  - `dailyAutoSpendCapUsd`: 24h automated non-owner spend cap for the silent 0-token daily spike tripwire (default `35`)
+  - `warmCacheMissRateCap`: 24h warm cache-miss rate (`<5m` gap, `>30K` uncached input across `>= 20` warm turns) cap for the daily spike tripwire (default `0.15`)
+- Pre-extracts real owner steering turns (direct turns + authentic Slack self-DM follow-ups, filtering synthetic turns and spoofed Slack payloads), trigger error streaks, per-bot/per-trigger/model spend, top 10 costliest automated wakes + tools, top 5 costliest worker subprocesses (`session/workers/*.jsonl`), and warm cache-miss rate into `<coordinator>/state/calibration-and-cost-retro-input.md` (strictly bounded, symlink-safe, XML-escaped).
+- Stays silent at zero tokens below signal threshold (`turns < minSteeringTurns`, `0` trigger issues, and `< $5` automated/worker spend). When signal meets threshold, wakes a read-only local `bot_session` worker (`/figure-out --autonomous` when available) to propose no more than 5 concrete yes/no upgrades across cost/redundancy cuts, judgment calibration, autonomy widening, and trigger reliability (strictly propose-only — never edits instructions, rules, or principles automatically). Also runs a silent 0-token daily spike check (once per workday, 24h alert cooldown) for runaway automated spend or warm cache-miss regressions.
 
 ## Checking fleet watch health (`watch-health.mjs`)
 

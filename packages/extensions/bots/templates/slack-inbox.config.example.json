@@ -15,6 +15,15 @@
   "trackedThreadMaxAgeHours": 48,
   "settleWindowMs": 120000,
   "maxBurstWaitMs": 300000,
+  "digestFlushIntervalMs": 9000000,
+  "digestWorkHours": {
+    "timeZone": "",
+    "workdays": [1, 2, 3, 4, 5],
+    "startHour": 9,
+    "endHour": 20
+  },
+  "digestMaxPending": 40,
+  "digestMaxAgeHours": 72,
   "maxLogLines": 5000,
   "usernotedEnabled": true,
   "triage": {
@@ -37,7 +46,10 @@
   "calibrationRetro": {
     "timeZone": "",
     "workdays": [1, 2, 3, 4, 5],
-    "startHour": 12
+    "startHour": 12,
+    "cadenceDays": 7,
+    "dailyAutoSpendCapUsd": 35,
+    "warmCacheMissRateCap": 0.15
   },
   "noiseBotUserIds": [],
   "noiseBotNames": [

@@ -52,6 +52,9 @@ test("prompt snapshot includes base guidance, editable _shared/INSTRUCTIONS.md, 
     assert.match(snap1.sectionText, /bot_session stop/i);
     assert.match(snap1.sectionText, /Owner-directed launches — launch first, don't pre-investigate/i);
     assert.match(snap1.sectionText, /complementary bionic extension of the owner, not a mirror/i);
+    assert.match(snap1.sectionText, /long-term health and architectural clarity over short-term completion/i);
+    assert.match(snap1.sectionText, /moving fast with low ceremony on reversible work/i);
+    assert.match(snap1.sectionText, /meaningful phase\/status transitions/i);
     assert.match(snap1.sectionText, /Self-calibrate and earn wider autonomy/i);
     assert.match(snap1.sectionText, /widening permissions silently/i);
     assert.match(snap1.sectionText, /premise and deletion pass/i);
