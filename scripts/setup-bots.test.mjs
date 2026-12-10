@@ -914,6 +914,58 @@ test("pr-watch: targets, transitions, requiredChecks via run(), concurrent edit 
     assert.equal(emitted.length, emittedBeforeReady + 2);
     assert.match(emitted.at(-1), /ready_to_merge.*auto-unsubscribed/);
     assert.deepEqual(JSON.parse(readFileSync(watchesPath, "utf8")), []);
+
+    // Unknown event names in `on` emit a loud config warning once instead of silently dropping events
+    writeFileSync(
+      watchesPath,
+      JSON.stringify([
+        {
+          id: "pr-90",
+          url: "https://github.com/example-org/example-repo/pull/90",
+          on: ["checks_passed", "checks_failed"],
+        },
+      ]),
+    );
+    state = {};
+    const emittedBeforeInvalid = emitted.length;
+    const pendingPr90 = async () =>
+      makePr({
+        number: 90,
+        statusCheckRollup: [{ __typename: "CheckRun", name: "CI / unit", status: "IN_PROGRESS", conclusion: null }],
+      });
+    await runPrWatch(ctx, { fetchPr: pendingPr90, fetchRequiredChecks, nowMs: nowMs + 420_000 });
+    assert.equal(emitted.length, emittedBeforeInvalid + 1);
+    assert.match(emitted.at(-1), /unknown event name\(s\).*checks_passed.*checks_failed/i);
+    assert.match(emitted.at(-1), /ci_green/);
+    await runPrWatch(ctx, { fetchPr: pendingPr90, fetchRequiredChecks, nowMs: nowMs + 480_000 });
+    assert.equal(emitted.length, emittedBeforeInvalid + 1, "invalid-event warning must not spam every tick");
+
+    // Cold-start on already-green PR with on:["ci_green"] wakes immediately and auto-unsubscribes
+    writeFileSync(
+      watchesPath,
+      JSON.stringify([
+        {
+          id: "pr-91",
+          url: "https://github.com/example-org/example-repo/pull/91",
+          on: ["ci_green"],
+          autoUnsubscribeOn: ["ci_green", "merged", "closed"],
+        },
+      ]),
+    );
+    state = {};
+    await runPrWatch(ctx, {
+      fetchPr: async () =>
+        makePr({
+          number: 91,
+          reviewDecision: "REVIEW_REQUIRED",
+          statusCheckRollup: [{ __typename: "CheckRun", name: "CI / unit", status: "COMPLETED", conclusion: "SUCCESS" }],
+        }),
+      fetchRequiredChecks,
+      nowMs: nowMs + 540_000,
+    });
+    assert.equal(emitted.length, emittedBeforeInvalid + 2);
+    assert.match(emitted.at(-1), /ci_green.*auto-unsubscribed/);
+    assert.deepEqual(JSON.parse(readFileSync(watchesPath, "utf8")), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
