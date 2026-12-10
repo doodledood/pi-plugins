@@ -194,7 +194,7 @@ export async function run(ctx) {
 
       const wake = parseOwnerWakePhrase(msg.text, bots);
       if (!wake) continue;
-      const cmd = classifyOwnerCommand(wake.body, { inSelfDm: true });
+      const cmd = classifyOwnerCommand(wake.body, { inSelfDm: true, selfDmChannelId: channelId });
 
       if (cmd.kind === "stop") {
         await handleSelfDmStop({ cmd, botsRoot, channelId, msgTs: msg.ts, mcp: ctx.mcp, nowMs });

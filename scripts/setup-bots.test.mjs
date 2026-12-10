@@ -1474,3 +1474,51 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
     rmSync(noSlackRoot, { recursive: true, force: true });
   }
 });
+
+test("parseChannelMessages parses blockquoted > Thread lines and classifyOwnerCommand avoids false forwarded/self-DM takeovers", async () => {
+  const { parseChannelMessages } = await import("../packages/extensions/bots/templates/slack-core.mjs");
+  const { classifyOwnerCommand } = await import("../packages/extensions/bots/templates/slack-takeover.mjs");
+
+  const sample = [
+    "=== Message from Owner (U111) at 2026-12-10 08:15:12 IST ===",
+    "Message TS: 1796883312.300599",
+    "> Hey cxllm, check this",
+    "> Thread: 4 replies (latest: 2026-12-10 08:38:10 IST)",
+    "> Reactions: thumbsup (1)",
+  ].join("\n");
+
+  const parsed = parseChannelMessages(sample);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].threadReplyCount, 4);
+  assert.equal(parsed[0].threadLatest, "2026-12-10 08:38:10 IST");
+  assert.equal(parsed[0].text, "Hey cxllm, check this");
+
+  // Forwarded self-DM link must never trigger takeover
+  const selfDmFwd = classifyOwnerCommand(
+    "did you get this reply?\nForwarded message from Owner (https://example.slack.com/archives/D111/p1796883372461469?thread_ts=1796883312.300599&cid=D111): hi",
+    { inSelfDm: true, selfDmChannelId: "D111" },
+  );
+  assert.equal(selfDmFwd.kind, "chat");
+
+  // Discussion with forwarded thread mentioning "autonomous loop" stays chat
+  const discussionFwd = classifyOwnerCommand(
+    "Use critical thinking in an autonomous loop like this.\nForwarded message from Owner (https://example.slack.com/archives/C999/p1796799344227199?thread_ts=1796799344.227199&cid=C999): hi",
+    { inSelfDm: true, selfDmChannelId: "D111" },
+  );
+  assert.equal(discussionFwd.kind, "chat");
+
+  // Explicit takeover imperative on forwarded message still activates takeover
+  const explicitFwd = classifyOwnerCommand(
+    "take over this thread\nForwarded message from Owner (https://example.slack.com/archives/C999/p1796799344227199?thread_ts=1796799344.227199&cid=C999): hi",
+    { inSelfDm: true, selfDmChannelId: "D111" },
+  );
+  assert.equal(explicitFwd.kind, "takeover");
+
+  // Explicit pasted link + takeover verb still activates takeover
+  const explicitUrl = classifyOwnerCommand(
+    "handle https://example.slack.com/archives/C999/p1796799344227199",
+    { inSelfDm: true, selfDmChannelId: "D111" },
+  );
+  assert.equal(explicitUrl.kind, "takeover");
+});
+

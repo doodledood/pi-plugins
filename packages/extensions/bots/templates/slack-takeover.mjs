@@ -26,6 +26,9 @@ export { extractSlackLinkTarget, isBotAuthoredText };
 const DEFAULT_TAKEOVER_TTL_HOURS = 24;
 const TAKEOVER_VERB_RE =
   /\b(handle|take\s*over|takeover|watch|monitor|manage|autonomous(?:ly)?|cover|reply|respond|answer|follow\s*up)\b/i;
+const FORWARDED_TAKEOVER_RE =
+  /\b(?:take\s*over|takeover|(?:handle|watch|monitor|manage|cover|follow\s*up(?:\s+on)?)\s+(?:this|that|it|the\s+(?:thread|dm|channel|chat|conversation)))\b/i;
+const FORWARDED_BLOCK_RE = /\n+Forwarded message from\b[\s\S]*$/i;
 const STOP_ONLY_RE =
   /^(?:stop|unwatch|mute|cancel|stand\s*down|back\s*off|hands\s*off|leave\s*it)(?:\s+(?:this|it|here|now|please|pls|all|everything))?[.!?]*$/i;
 const STOP_PREFIX_RE =
@@ -66,7 +69,7 @@ export function parseOwnerWakePhrase(rawText, bots = []) {
   return m3 ? { matched: true, explicitBotId: null, body: (m3[1] || "").trim() } : null;
 }
 
-export function classifyOwnerCommand(body, { inSelfDm = true } = {}) {
+export function classifyOwnerCommand(body, { inSelfDm = true, selfDmChannelId = "" } = {}) {
   const trimmed = String(body || "").trim();
   const linkTarget = extractSlackLinkTarget(trimmed);
 
@@ -80,7 +83,13 @@ export function classifyOwnerCommand(body, { inSelfDm = true } = {}) {
     }
   }
   if (inSelfDm) {
-    return linkTarget && TAKEOVER_VERB_RE.test(trimmed)
+    if (!linkTarget || (selfDmChannelId && linkTarget.channelId === selfDmChannelId)) {
+      return { kind: "chat", linkTarget, instructions: trimmed };
+    }
+    const ownText = trimmed.replace(FORWARDED_BLOCK_RE, "").trim();
+    const hasOwnLink = Boolean(extractSlackLinkTarget(ownText));
+    const isTakeover = hasOwnLink ? TAKEOVER_VERB_RE.test(ownText) : FORWARDED_TAKEOVER_RE.test(ownText);
+    return isTakeover
       ? { kind: "takeover", linkTarget, instructions: trimmed }
       : { kind: "chat", linkTarget, instructions: trimmed };
   }

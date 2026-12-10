@@ -305,10 +305,11 @@ export function parseChannelMessages(raw) {
     let ts = "", threadReplyCount = 0, threadLatest = "";
     const textLines = [];
     for (const line of body.split("\n")) {
-      if (!ts && line.startsWith("Message TS:")) { ts = line.slice(11).trim(); continue; }
-      const tm = THREAD_LINE_RE.exec(line.trim());
+      const stripped = line.replace(/^>\s?/, "").trim();
+      if (!ts && stripped.startsWith("Message TS:")) { ts = stripped.slice(11).trim(); continue; }
+      const tm = THREAD_LINE_RE.exec(stripped);
       if (tm) { threadReplyCount = Number(tm[1] || 0); threadLatest = (tm[2] || "").trim(); continue; }
-      if (/^Reactions:/.test(line)) continue;
+      if (/^Reactions:/.test(stripped)) continue;
       textLines.push(line);
     }
     if (!ts) continue;
