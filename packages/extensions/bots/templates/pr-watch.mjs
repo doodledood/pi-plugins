@@ -1,6 +1,6 @@
 // Shared zero-token GitHub PR watcher for Pi bots.
 // Reads <bot.dir>/pr-watches.json:
-//   [{ id?, url?, repo?, number?, on?, requiredChecks?, autoUnsubscribeOn?, emitIfAlreadyApproved?, emitIfAlreadyReady?, until?, expiresAt?, note?, notifyOnExpire? }]
+//   [{ id?, url?, repo?, number?, on?, requiredChecks?, autoUnsubscribeOn?, emitIfAlreadyApproved?, emitIfAlreadyReady?, emitIfAlreadyGreen?, until?, expiresAt?, note?, notifyOnExpire? }]
 // Polls GitHub via `gh pr view` at zero LLM tokens, supports subscribing/unsubscribing by editing
 // pr-watches.json, auto-removes expired or auto-unsubscribed watches atomically, and wakes the bot
 // only when tracked PR state transitions match.

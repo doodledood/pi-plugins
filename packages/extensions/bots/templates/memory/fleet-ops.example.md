@@ -43,10 +43,11 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
     "note": "Notify owner once approved, mergeable, and required checks pass"
   }
   ```
-- `on`, `requiredChecks`, `autoUnsubscribeOn`, `emitIfAlreadyApproved`, `emitIfAlreadyReady`, `until`, `expiresAt`, and `note` are optional.
+- `on`, `requiredChecks`, `autoUnsubscribeOn`, `emitIfAlreadyApproved`, `emitIfAlreadyReady`, `emitIfAlreadyGreen`, `until`, `expiresAt`, and `note` are optional.
+- Valid event names for `on` / `autoUnsubscribeOn`: `merged`, `closed`, `state_change`, `review_change`, `approved`, `changes_requested`, `ci_change`, `ci_green`, `ci_failed`, `mergeability_change`, `conflict`, `base_or_head_change`, `ready_to_merge`. Unknown event names emit a one-time config warning instead of silently missing transitions.
 - `pr-watch` automatically discovers each repo's required status checks from GitHub Rulesets (cached 6h per `<repo>:<base>`, with classic branch-protection fallback and optional manual `requiredChecks` override) — so slow optional checks never stall `ci_green` or `ready_to_merge`.
-- `ready_to_merge` fires only when `OPEN` + `APPROVED` + `MERGEABLE` (no conflicts/draft) + required checks green (including on cold start when `on` includes `"ready_to_merge"` or `emitIfAlreadyReady: true`).
-- Default `autoUnsubscribeOn` is `["merged", "closed"]`; add `"ready_to_merge"` or `"approved"` for one-shot watches.
+- `ready_to_merge` fires only when `OPEN` + `APPROVED` + `MERGEABLE` (no conflicts/draft) + required checks green (including on cold start when `on` includes `"ready_to_merge"` or `emitIfAlreadyReady: true`); `ci_green` also fires on cold start when `on` includes `"ci_green"` or `emitIfAlreadyGreen: true`.
+- Default `autoUnsubscribeOn` is `["merged", "closed"]`; add `"ready_to_merge"`, `"ci_green"`, or `"approved"` for one-shot watches.
 - **Safe stacked-PR merging (`safe-merge-retarget.mjs`, never `gh pr edit`):** Run `node ~/.pi/agent/bots/_shared/safe-merge-retarget.mjs <pr-url> --match-head-commit <sha>` (optional `--method squash|merge|rebase`, `--delete-branch`, `--dry-run`) to retarget every open child PR via GitHub REST `PATCH` and verify each moved strictly before merging the parent via REST `PUT` with atomic `sha` pinning.
 
 ## Muting Slack, per-thread takeovers & reading Slack history
