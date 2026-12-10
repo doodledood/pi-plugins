@@ -425,7 +425,7 @@ export async function run(ctx) {
           targetBotId = r.decisions?.[0]?.targetBot || config.defaultBotId || "chief-of-staff";
         }
         const activation = activateTakeover({ botsRoot, targetBotId, channelId: item.channelId, threadTs: targetThreadTs, link: item.permalink, note: cmd.instructions, nowMs });
-        watchedSet.add(targetThreadTs ? `${item.channelId}:${targetThreadTs}` : `${item.channelId}:*`);
+        watchedSet.add(targetThreadTs ? `${item.channelId}:${targetThreadTs}` : `${item.channelId}:root`);
         const { text: contextText } = await fetchSlackContext(ctx.mcp, item.channelId, targetThreadTs, 10);
         const prompt = buildTakeoverPrompt({ ownerName, selfDmChannelId: config.selfDmChannelId, channelLabel: item.channelName, channelId: item.channelId, threadTs: targetThreadTs, link: item.permalink, activation, instructions: cmd.instructions, contextText });
         deliveries.push({ convKey, takeover: activation.ruleId, ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs }) });

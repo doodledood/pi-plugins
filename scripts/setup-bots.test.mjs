@@ -23,8 +23,10 @@ import {
   run as runPrWatch,
 } from "../packages/extensions/bots/templates/pr-watch.mjs";
 import {
+  addTargetEntriesToSet,
   buildHeadlessPiArgs,
   buildTriageAttempts,
+  eventMatchesTargetSet,
   extractAssistantFromPiJsonLines,
   loadSlackConfig,
   resolveBotsRoot,
@@ -1520,5 +1522,45 @@ test("parseChannelMessages parses blockquoted > Thread lines and classifyOwnerCo
     { inSelfDm: true, selfDmChannelId: "D111" },
   );
   assert.equal(explicitUrl.kind, "takeover");
+});
+
+test("channel slack-watch suppresses only top-level messages, never unwatched thread replies", () => {
+  // Channel watch uses channelMatchesThreads: false -> ":root"
+  const watched = new Set();
+  addTargetEntriesToSet([{ channel_id: "C123", kind: "channel" }], watched, Date.now(), {
+    channelMatchesThreads: false,
+  });
+  assert.equal(watched.has("C123:root"), true);
+  assert.equal(watched.has("C123:*"), false);
+
+  // Top-level message is covered by channel watch, but an unwatched thread reply is NOT swallowed
+  assert.equal(eventMatchesTargetSet({ channelId: "C123", ts: "1700000001.000000", threadTs: "" }, watched), true);
+  assert.equal(
+    eventMatchesTargetSet({ channelId: "C123", ts: "1700000002.000000", threadTs: "1700000001.000000" }, watched),
+    false,
+  );
+
+  // Explicit thread watch still covers replies in that thread only
+  addTargetEntriesToSet([{ channel_id: "C123", thread_ts: "1700000001.000000", kind: "thread" }], watched, Date.now(), {
+    channelMatchesThreads: false,
+  });
+  assert.equal(
+    eventMatchesTargetSet({ channelId: "C123", ts: "1700000002.000000", threadTs: "1700000001.000000" }, watched),
+    true,
+  );
+  assert.equal(
+    eventMatchesTargetSet({ channelId: "C123", ts: "1700000003.000000", threadTs: "1700000009.000000" }, watched),
+    false,
+  );
+
+  // Channel mute still suppresses both root messages and thread replies
+  const muted = new Set();
+  addTargetEntriesToSet([{ channel_id: "C123", kind: "channel" }], muted, Date.now(), {
+    channelMatchesThreads: true,
+  });
+  assert.equal(
+    eventMatchesTargetSet({ channelId: "C123", ts: "1700000002.000000", threadTs: "1700000001.000000" }, muted),
+    true,
+  );
 });
 

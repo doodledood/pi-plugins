@@ -330,8 +330,9 @@ export function parseChannelMessages(raw) {
 // Target sets (slack-watches.json & slack-muted.json)
 // ---------------------------------------------------------------------------
 
-export function addTargetEntriesToSet(entries, targetSet, nowMs = Date.now()) {
+export function addTargetEntriesToSet(entries, targetSet, nowMs = Date.now(), { channelMatchesThreads = true } = {}) {
   if (!Array.isArray(entries)) return;
+  const channelSuffix = channelMatchesThreads ? "*" : "root";
   for (const e of entries) {
     if (!e || typeof e !== "object") continue;
     const expMs = typeof e.expiresAt === "string" ? Date.parse(e.expiresAt) : Number.NaN;
@@ -347,13 +348,16 @@ export function addTargetEntriesToSet(entries, targetSet, nowMs = Date.now()) {
       }
     }
     if (!channelId) continue;
-    targetSet.add(e.kind === "channel" || !threadTs ? `${channelId}:*` : `${channelId}:${threadTs}`);
+    targetSet.add(e.kind === "channel" || !threadTs ? `${channelId}:${channelSuffix}` : `${channelId}:${threadTs}`);
   }
 }
 
 export function eventMatchesTargetSet(event, targetSet) {
   if (!targetSet || targetSet.size === 0) return false;
-  return targetSet.has(`${event.channelId}:*`) || targetSet.has(`${event.channelId}:${event.threadTs || event.ts}`);
+  if (targetSet.has(`${event.channelId}:*`)) return true;
+  const isThreadReply = Boolean(event.threadTs && event.threadTs !== event.ts);
+  if (!isThreadReply && targetSet.has(`${event.channelId}:root`)) return true;
+  return targetSet.has(`${event.channelId}:${event.threadTs || event.ts}`);
 }
 
 export function loadActiveSlackWatches(botsRoot = DEFAULT_BOTS_ROOT) {
@@ -362,7 +366,12 @@ export function loadActiveSlackWatches(botsRoot = DEFAULT_BOTS_ROOT) {
   const nowMs = Date.now();
   for (const entry of readdirSync(botsRoot)) {
     if (entry.startsWith("_") || entry.startsWith(".")) continue;
-    addTargetEntriesToSet(readJsonSafe(join(botsRoot, entry, "slack-watches.json"), []), set, nowMs);
+    // slack-watch.mjs kind:"channel" only polls top-level channel messages (slack_read_channel),
+    // never thread replies — so channel watches only cover ":root", preventing slack-inbox from
+    // silently dropping replies in unwatched threads of a watched channel.
+    addTargetEntriesToSet(readJsonSafe(join(botsRoot, entry, "slack-watches.json"), []), set, nowMs, {
+      channelMatchesThreads: false,
+    });
   }
   return set;
 }
