@@ -36,8 +36,12 @@ Proves: the package works standalone (zero dependency on other `pi-plugins` pack
   in non-bot sessions).
 - In-process crons/intervals/one-shots, single-flight shell (`exit`/`changed`) and `.mjs` MCP
   triggers (`usage` single-line validation/CRUD, `outputGuard` spill files, `origin: "script"`
-  policy, live reload, error backoff, bundled `templates/triggers.example.json` schema checks), and
-  two-way bot-to-bot messaging (`inbox/` atomic claims, live & offline catch-up, no hop cutoff).
+  policy, live reload, bounded self-healing exponential backoff `15m → 30m → 60m` cap preserving
+  `pausedForErrors: true`, wake-from-sleep prompt recovery probe, manual `bot_trigger update` and
+  on-disk state reset re-arming, one-shot terminal pause, honest `[backoff: ...]`/`[paused: ...]`
+  status in `bot_trigger list` and `/bots`, bundled `templates/triggers.example.json` schema
+  checks), and two-way bot-to-bot messaging (`inbox/` atomic claims, live & offline catch-up, no
+  hop cutoff).
 - Managed persisted Pi RPC worker sessions (`bot_session`: `start`, `send`, `respond`, `list`,
   `read`, `abort`, `stop`, `resume`, `delete`, `done`/`needs_input`/`problem`/`paused`/`quiet`
   relays, live `/reload` worker handoff via `Symbol.for("pi-bots:reload-handoff")` preserving

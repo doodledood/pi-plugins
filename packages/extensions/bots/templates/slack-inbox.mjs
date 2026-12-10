@@ -31,6 +31,7 @@ const {
   hasBotParticipated,
   isBotAuthoredText,
   isBotOnline,
+  isBotSlackWatchHealthy,
   isRobotPrefixed,
   isWithinWorkHours,
   listFleetBots,
@@ -70,6 +71,7 @@ export {
   extractThreadTsFromPermalink,
   hasBotParticipated,
   isBotOnline,
+  isBotSlackWatchHealthy,
   isRobotPrefixed,
   loadActiveSlackWatches,
   loadMutedTargets,
@@ -731,7 +733,7 @@ export async function run(ctx, deps = {}) {
     // Steady-state hybrid poll
     state.tickCount = Number(state.tickCount || 0) + 1;
     const afterTs = String(Math.max(0, Number(state.lastSearchTs || nowSec) - SEARCH_OVERLAP_SEC));
-    const watchedSet = loadActiveSlackWatches(botsRoot);
+    const watchedSet = loadActiveSlackWatches(botsRoot, { nowMs });
     const mutedSet = loadMutedTargets(botsRoot);
     const bots = listFleetBots(ctx, botsRoot);
     const deliveries = [];

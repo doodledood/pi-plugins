@@ -39,10 +39,13 @@ import {
   appendJsonlRolling,
   buildHeadlessPiArgs,
   buildTriageAttempts,
+  DEFAULT_SLACK_WATCH_STALE_MS,
   eventMatchesTargetSet,
   extractAssistantFromPiJsonLines,
   extractSlackMessageLink,
+  isBotSlackWatchHealthy,
   isWithinWorkHours,
+  loadActiveSlackWatches,
   loadSlackConfig,
   resolveBotsRoot,
   resolveReplyPolicyMode,
@@ -1775,6 +1778,10 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
       const content = readFileSync(f, "utf8");
       assert.equal(PLACEHOLDER_LEFTOVER_RE.test(content), false, `unresolved placeholder remained in ${f}`);
     }
+    assert.match(
+      readFileSync(join(sharedDir, "INSTRUCTIONS.md"), "utf8"),
+      /Force convergence toward real value in iterative\/bot-to-bot loops: fix genuine correctness, security, or usability defects and push back to defer cosmetic nit churn rather than spinning endless polish rounds\./,
+    );
 
     // Verify all concrete cold pointers in _shared/MEMORY.md exist on disk (skipping pattern paths like <slug>.md)
     const sharedMem = readFileSync(join(sharedDir, "MEMORY.md"), "utf8");
@@ -3778,5 +3785,183 @@ test("slack-watch: batched small-model pre-filter skips chatter at 0 wakes, adva
     assert.doesNotMatch(prompt.userPrompt, /"outOfScope":/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("slack-core watch-health safety net: ignores offline, dead-PID, pausedForErrors, stale (>20m), and corrupt-state bots while honoring healthy online watches end-to-end in slack-inbox", async () => {
+  assert.equal(DEFAULT_SLACK_WATCH_STALE_MS, 20 * 60 * 1000);
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-watch-health-net-"));
+  const nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+
+  const mkBot = (id, { online = true, pid = process.pid, watchChannel, threadTs, triggerState } = {}) => {
+    const botDir = join(dir, id);
+    mkdirSync(join(botDir, "state"), { recursive: true });
+    writeFileSync(join(botDir, "bot.json"), JSON.stringify({ id, name: id, role: "Specialist" }));
+    if (online) {
+      writeFileSync(join(botDir, ".lock"), JSON.stringify({ pid, instanceId: `${id}-lock` }));
+    }
+    if (watchChannel) {
+      writeFileSync(
+        join(botDir, "slack-watches.json"),
+        JSON.stringify([{ id: `${id}-w`, kind: "thread", channel_id: watchChannel, thread_ts: threadTs }]),
+      );
+    }
+    if (triggerState !== undefined) {
+      writeFileSync(
+        join(botDir, "state", "trigger-slack-watch.json"),
+        typeof triggerState === "string" ? triggerState : JSON.stringify(triggerState),
+      );
+    }
+  };
+
+  try {
+    // 1. Offline bot (bot.json present, no .lock) -> unhealthy
+    mkBot("offline-bot", { online: false, watchChannel: "C101", threadTs: "1796800001.000001" });
+    // 2. Dead-PID .lock bot -> unhealthy
+    mkBot("dead-pid-bot", { online: true, pid: 999_999_999, watchChannel: "C102", threadTs: "1796800002.000001" });
+    // 3. Online bot with pausedForErrors: true (even with recent lastRunAt!) -> unhealthy
+    mkBot("paused-bot", {
+      online: true,
+      watchChannel: "C103",
+      threadTs: "1796800003.000001",
+      triggerState: { lastRunAt: new Date(nowMs - 30_000).toISOString(), errorStreak: 5, pausedForErrors: true },
+    });
+    // 4. Online bot with stale lastRunAt (>20m old) -> unhealthy
+    mkBot("stale-bot", {
+      online: true,
+      watchChannel: "C104",
+      threadTs: "1796800004.000001",
+      triggerState: { lastRunAt: new Date(nowMs - 21 * 60_000).toISOString(), errorStreak: 0, pausedForErrors: false },
+    });
+    // 5. Online bot with corrupt trigger-slack-watch.json -> unhealthy (fail-safe)
+    mkBot("corrupt-bot", {
+      online: true,
+      watchChannel: "C105",
+      threadTs: "1796800005.000001",
+      triggerState: "{not-valid-json",
+    });
+    // 5b. Online bot with malformed lastRunAt timestamp -> unhealthy (fail-safe)
+    mkBot("bad-ts-bot", {
+      online: true,
+      watchChannel: "C108",
+      threadTs: "1796800008.000001",
+      triggerState: { lastRunAt: "not-a-timestamp", errorStreak: 0, pausedForErrors: false },
+    });
+    // 6. Healthy online bot (fresh lastRunAt 5m ago, pausedForErrors: false) -> healthy
+    mkBot("healthy-bot", {
+      online: true,
+      watchChannel: "C106",
+      threadTs: "1796800006.000001",
+      triggerState: { lastRunAt: new Date(nowMs - 5 * 60_000).toISOString(), errorStreak: 0, pausedForErrors: false },
+    });
+    // 7. Brand-new online bot with no trigger-slack-watch.json yet -> healthy
+    mkBot("fresh-bot", {
+      online: true,
+      watchChannel: "C107",
+      threadTs: "1796800007.000001",
+    });
+
+    assert.equal(isBotSlackWatchHealthy(dir, "offline-bot", nowMs), false);
+    assert.equal(isBotSlackWatchHealthy(dir, "dead-pid-bot", nowMs), false);
+    assert.equal(isBotSlackWatchHealthy(dir, "paused-bot", nowMs), false);
+    assert.equal(isBotSlackWatchHealthy(dir, "stale-bot", nowMs), false);
+    assert.equal(isBotSlackWatchHealthy(dir, "corrupt-bot", nowMs), false);
+    assert.equal(isBotSlackWatchHealthy(dir, "bad-ts-bot", nowMs), false);
+    assert.equal(isBotSlackWatchHealthy(dir, "healthy-bot", nowMs), true);
+    assert.equal(isBotSlackWatchHealthy(dir, "fresh-bot", nowMs), true);
+
+    const active = loadActiveSlackWatches(dir, { nowMs });
+    assert.equal(active.has("C101:1796800001.000001"), false, "offline bot watch must not suppress slack-inbox");
+    assert.equal(active.has("C102:1796800002.000001"), false, "dead-PID bot watch must not suppress slack-inbox");
+    assert.equal(active.has("C103:1796800003.000001"), false, "pausedForErrors bot watch must not suppress slack-inbox");
+    assert.equal(active.has("C104:1796800004.000001"), false, "stale (>20m) bot watch must not suppress slack-inbox");
+    assert.equal(active.has("C105:1796800005.000001"), false, "corrupt trigger state must not suppress slack-inbox");
+    assert.equal(active.has("C108:1796800008.000001"), false, "malformed lastRunAt must not suppress slack-inbox");
+    assert.equal(active.has("C106:1796800006.000001"), true, "healthy online bot watch stays active");
+    assert.equal(active.has("C107:1796800007.000001"), true, "fresh online bot watch stays active");
+
+    // End-to-end slack-inbox run(): delivers message for paused-bot's watched thread instead of dropping as skipped_watched,
+    // while still suppressing healthy-bot's watched thread as skipped_watched!
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    mkBot("chief-of-staff", { online: true });
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "U111",
+        ownerName: "Owner",
+        workspaceUrl: "https://example.slack.com",
+        selfDmChannelId: "D111",
+        defaultBotId: "chief-of-staff",
+        minPollIntervalMs: 0,
+        settleWindowMs: 0,
+        usernotedEnabled: false,
+        triage: { enabled: false },
+      }),
+    );
+    writeFileSync(
+      join(dir, "_shared", "state", "slack-inbox-state.json"),
+      JSON.stringify({
+        initialized: true,
+        tickCount: 1,
+        lastPollAtMs: nowMs - 120_000,
+        lastSearchTs: Math.floor((nowMs - 120_000) / 1000),
+        seenKeys: {},
+        myLastReplyByConv: {},
+        botParticipatedThreads: {},
+        trackedThreads: {},
+        pendingBursts: {},
+      }),
+    );
+
+    const emitted = [];
+    const mentionPayload = `# Search Results for:
+## Messages (2 results)
+### Result 1 of 2
+Channel: #eng-paused (ID: C103)
+From: Alice (ID: U201)
+Time: 2026-12-10 12:00:00 UTC
+Message_ts: 1796904000.000001
+Permalink: [link](https://example.slack.com/archives/C103/p1796904000000001?thread_ts=1796800003.000001)
+Text:
+> Urgent message on paused-bot thread <@U111>
+---
+### Result 2 of 2
+Channel: #eng-healthy (ID: C106)
+From: Bob (ID: U202)
+Time: 2026-12-10 12:00:00 UTC
+Message_ts: 1796904001.000001
+Permalink: [link](https://example.slack.com/archives/C106/p1796904001000001?thread_ts=1796800006.000001)
+Text:
+> Covered by healthy-bot <@U111>
+---`;
+
+    await runInbox({
+      botsRoot: dir,
+      manual: true,
+      now: () => nowMs,
+      bot: { id: "chief-of-staff", name: "Chief of Staff", dir: join(dir, "chief-of-staff") },
+      state: {},
+      saveState: async () => {},
+      emit: (m) => emitted.push(m),
+      mcp: {
+        call: async (tool, args) => {
+          if (tool === "slack_search_public_and_private" && args.keywords) return mentionPayload;
+          return "# Search Results for:\n## Messages (0 results)";
+        },
+      },
+    });
+
+    assert.equal(emitted.length, 1, "slack-inbox must deliver paused-bot thread and suppress healthy-bot thread");
+    assert.match(emitted[0], /Urgent message on paused-bot thread/);
+    assert.doesNotMatch(emitted[0], /Covered by healthy-bot/);
+    const logRows = readFileSync(join(dir, "_shared", "state", "slack-inbox.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    assert.ok(logRows.some((r) => r.channelId === "C103" && r.stage2Status === "queued"));
+    assert.ok(logRows.some((r) => r.channelId === "C106" && r.stage2Status === "skipped_watched"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

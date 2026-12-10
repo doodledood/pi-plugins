@@ -15,6 +15,9 @@ import { isRuleExpired, parsePolicyRule, parseTrigger, readOptionalText, type Bo
 import type { TriggerScheduler } from "./triggers.ts";
 import {
   assertRuleEffect,
+  formatSharedTriggerErrorBadge,
+  formatTriggerErrorBadge,
+  selectSharedTriggerConsumers,
   VALID_RULE_EFFECTS,
   VALID_THINKING_LEVELS,
   ValidationError,
@@ -646,20 +649,48 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
 
         if (scope === "shared") {
           if (params.action === "list") {
+            const nowMs = now();
             const shared = store.readSharedTriggers();
+            const botViews = store.listConfigs().map((b) => ({
+              botId: b.id,
+              effectiveTriggers: store.getEffectiveTriggers(b.id, shared),
+              getTriggerState: (triggerId: string) => store.readTriggerState(b.id, triggerId),
+            }));
+            const items = shared.map((t) => {
+              const consumers = selectSharedTriggerConsumers(botViews, t.id);
+              const errorBadge = t.enabled
+                ? formatSharedTriggerErrorBadge(t, consumers, nowMs, activeBotId)
+                : undefined;
+              const backoffBots = consumers.filter((c) => Boolean(c.state.pausedForErrors)).map((c) => ({
+                botId: c.botId,
+                errorStreak: c.state.errorStreak,
+                ...(c.state.nextRetryAt ? { nextRetryAt: c.state.nextRetryAt } : {}),
+                ...(c.state.lastError ? { lastError: c.state.lastError } : {}),
+              }));
+              return { trigger: t, errorBadge, backoffBots };
+            });
             const text =
-              shared.length === 0
+              items.length === 0
                 ? "No shared triggers configured in _shared/triggers.json."
-                : shared
-                    .map((t) => {
+                : items
+                    .map(({ trigger: t, errorBadge }) => {
                       const sched = formatTriggerSchedule(t);
-                      const status = t.enabled ? "enabled" : "disabled";
+                      const status = !t.enabled ? "disabled" : errorBadge ?? "enabled";
                       const lease = t.fleetLease ? " · fleet-lease" : "";
                       const usagePart = t.usage ? ` — ${t.usage}` : "";
-                      return `- ${t.id} (shared) [${t.kind} · ${sched}${lease} · ${status}]${usagePart}`;
+                      return `- ${t.id} (shared) [${t.kind} · ${sched}${lease}] [${status}]${usagePart}`;
                     })
                     .join("\n");
-            return { content: [{ type: "text", text }], details: { scope: "shared", triggers: shared } };
+            return {
+              content: [{ type: "text", text }],
+              details: {
+                scope: "shared",
+                triggers: items.map(({ trigger, backoffBots }) => ({
+                  ...trigger,
+                  ...(backoffBots.length > 0 ? { backoffBots } : {}),
+                })),
+              },
+            };
           }
 
           if (params.action === "add") {
@@ -706,12 +737,12 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
               shared[idx] = nextTrigger;
               return { triggers: shared, result: nextTrigger };
             });
-            if (params.enabled === true || params.command !== undefined || params.scriptPath !== undefined) {
+            if (merged.enabled) {
               for (const b of store.listConfigs()) {
                 if (b.inheritSharedTriggers === false) continue;
                 if (b.triggers.some((t) => t.id === merged.id)) continue;
                 const st = store.readTriggerState(b.id, merged.id);
-                if (st.pausedForErrors || st.errorStreak > 0) {
+                if (st.pausedForErrors || st.errorStreak > 0 || st.backoffAttempt !== undefined || st.nextRetryAt !== undefined) {
                   store.resetTriggerErrorState(b.id, merged.id);
                 }
               }
@@ -753,6 +784,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
         const cfg = store.requireConfig(targetBotId);
 
         if (params.action === "list") {
+          const nowMs = now();
           const effective = store.getEffectiveTriggers(cfg.id);
           const items = effective.map((entry) => ({
             ...entry.trigger,
@@ -766,16 +798,14 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
               : items
                   .map((t) => {
                     const sched = formatTriggerSchedule(t);
-                    const status = t.runtime.pausedForErrors
-                      ? `paused (${t.runtime.errorStreak} errors: ${t.runtime.lastError ?? ""})`
-                      : t.enabled
-                        ? "enabled"
-                        : "disabled";
+                    const errorBadge = t.enabled ? formatTriggerErrorBadge(t, t.runtime, nowMs) : undefined;
+                    const status = !t.enabled ? "disabled" : errorBadge ?? "enabled";
                     const lease = t.fleetLease ? " · fleet-lease" : "";
                     const originTag =
                       t.source === "shared" ? "(shared)" : t.overridesShared ? "(bot) (override)" : "(bot)";
                     const usagePart = t.usage ? ` — ${t.usage}` : "";
-                    return `- ${t.id} ${originTag} [${t.kind} · ${sched}${lease} · ${status}]${usagePart}`;
+                    const errTail = errorBadge && t.runtime.lastError ? ` (last error: ${t.runtime.lastError})` : "";
+                    return `- ${t.id} ${originTag} [${t.kind} · ${sched}${lease}] [${status}]${usagePart}${errTail}`;
                   })
                   .join("\n");
           return {
@@ -855,8 +885,11 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             latest.triggers[idx] = nextTrigger;
             return { config: latest, result: nextTrigger };
           });
-          if (params.enabled === true || params.command !== undefined || params.scriptPath !== undefined) {
-            store.resetTriggerErrorState(cfg.id, merged.id);
+          if (merged.enabled) {
+            const st = store.readTriggerState(cfg.id, merged.id);
+            if (st.pausedForErrors || st.errorStreak > 0 || st.backoffAttempt !== undefined || st.nextRetryAt !== undefined) {
+              store.resetTriggerErrorState(cfg.id, merged.id);
+            }
           }
           if (activeBotId === cfg.id) {
             handle.getTriggerScheduler()?.reload();

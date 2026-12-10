@@ -421,12 +421,36 @@ export function eventMatchesTargetSet(event, targetSet) {
   return targetSet.has(`${event.channelId}:${event.threadTs || event.ts}`);
 }
 
-export function loadActiveSlackWatches(botsRoot = DEFAULT_BOTS_ROOT) {
+export const DEFAULT_SLACK_WATCH_STALE_MS = 20 * 60 * 1000;
+
+export function isBotSlackWatchHealthy(botsRoot, botId, nowMs = Date.now(), maxStaleMs = DEFAULT_SLACK_WATCH_STALE_MS) {
+  if (!Number.isFinite(maxStaleMs) || maxStaleMs < 0) return false;
+  const botDir = join(botsRoot, botId);
+  // If bot.json exists, the bot must be online (.lock with live PID) for its slack-watch to run.
+  if (existsSync(join(botDir, "bot.json")) && !isBotOnline(join(botDir, ".lock"))) {
+    return false;
+  }
+  const statePath = join(botDir, "state", "trigger-slack-watch.json");
+  if (existsSync(statePath)) {
+    const triggerState = readJsonSafe(statePath, null);
+    if (!triggerState || typeof triggerState !== "object" || Array.isArray(triggerState)) return false;
+    if (triggerState.pausedForErrors) return false;
+    if (triggerState.lastRunAt !== undefined && triggerState.lastRunAt !== null && triggerState.lastRunAt !== "") {
+      const lastRunMs = Date.parse(String(triggerState.lastRunAt));
+      if (!Number.isFinite(lastRunMs) || nowMs - lastRunMs > maxStaleMs) return false;
+    }
+  }
+  return true;
+}
+
+export function loadActiveSlackWatches(botsRoot = DEFAULT_BOTS_ROOT, opts = {}) {
   const set = new Set();
   if (!existsSync(botsRoot)) return set;
-  const nowMs = Date.now();
+  const nowMs = typeof opts.nowMs === "number" ? opts.nowMs : Date.now();
+  const maxStaleMs = typeof opts.maxStaleMs === "number" ? opts.maxStaleMs : DEFAULT_SLACK_WATCH_STALE_MS;
   for (const entry of readdirSync(botsRoot)) {
     if (entry.startsWith("_") || entry.startsWith(".")) continue;
+    if (!isBotSlackWatchHealthy(botsRoot, entry, nowMs, maxStaleMs)) continue;
     // slack-watch.mjs kind:"channel" only polls top-level channel messages (slack_read_channel),
     // never thread replies — so channel watches only cover ":root", preventing slack-inbox from
     // silently dropping replies in unwatched threads of a watched channel.

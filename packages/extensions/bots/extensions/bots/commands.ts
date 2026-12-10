@@ -182,6 +182,7 @@ export function buildPanelSnapshot(handle: BotCommandsHandle): BotsPanelSnapshot
     bots,
     sharedRules,
     sharedTriggers,
+    nowMs,
     ...(activeBotId ? { activeBotId } : {}),
     ...(notices.length > 0 ? { notice: { level: "error" as const, text: notices[0]! } } : {}),
   };
@@ -705,7 +706,7 @@ export async function executePanelAction(
           if (b.inheritSharedTriggers === false) continue;
           if (b.triggers.some((t) => t.id === action.triggerId)) continue;
           const st = store.readTriggerState(b.id, action.triggerId);
-          if (st.pausedForErrors || st.errorStreak > 0) {
+          if (st.pausedForErrors || st.errorStreak > 0 || st.backoffAttempt !== undefined || st.nextRetryAt !== undefined) {
             store.resetTriggerErrorState(b.id, action.triggerId);
           }
         }
@@ -718,6 +719,41 @@ export async function executePanelAction(
         feedback: {
           level: "info" as const,
           text: `Shared trigger "${action.triggerId}" ${action.enabled ? "enabled" : "disabled"}.`,
+        },
+      };
+    }
+
+    case "unpause_shared_trigger": {
+      const shared = store.readSharedTriggers();
+      if (!shared.some((t) => t.id === action.triggerId)) {
+        return {
+          feedback: {
+            level: "error" as const,
+            text: `Shared trigger "${action.triggerId}" not found in _shared/triggers.json.`,
+          },
+        };
+      }
+      let resetCount = 0;
+      for (const b of store.listConfigs()) {
+        if (b.inheritSharedTriggers === false) continue;
+        if (b.triggers.some((t) => t.id === action.triggerId)) continue;
+        const st = store.readTriggerState(b.id, action.triggerId);
+        if (st.pausedForErrors || st.errorStreak > 0 || st.backoffAttempt !== undefined || st.nextRetryAt !== undefined) {
+          store.resetTriggerErrorState(b.id, action.triggerId);
+          resetCount++;
+        }
+      }
+      if (activeBotId) {
+        triggerScheduler?.reload();
+        handle.refreshStatusBadge(ctx);
+      }
+      return {
+        feedback: {
+          level: "info" as const,
+          text:
+            resetCount > 0
+              ? `Unpaused shared trigger "${action.triggerId}" across ${resetCount} ${resetCount === 1 ? "bot" : "bots"}.`
+              : `Shared trigger "${action.triggerId}" has no paused bots.`,
         },
       };
     }

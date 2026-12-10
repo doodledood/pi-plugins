@@ -16,14 +16,17 @@ import type { DesktopNotifier } from "./notify.ts";
 import { MCP_RUNTIME_TOOL_CALL_EVENT } from "./rules.ts";
 import { writeJsonAtomic, type BotStore } from "./store.ts";
 import {
+  DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS,
   DEFAULT_TRIGGER_ERROR_PAUSE_STREAK,
   DEFAULT_TRIGGER_TIMEOUT_MS,
+  formatDurationCompact,
   MAX_TRIGGER_HISTORY,
   ValidationError,
   type BotConfig,
   type BotTrigger,
   type EffectiveTrigger,
   type TriggerRunRecord,
+  type TriggerRuntimeState,
 } from "./types.ts";
 
 // Load a sibling .mjs helper via Node's real module loader (createRequire) so `?t=<mtimeMs>`
@@ -108,6 +111,7 @@ export interface TriggerRunnerDeps {
   now?: () => number;
   tickMs?: number;
   sleepJumpMs?: number;
+  errorBackoffStepsMs?: readonly number[];
 }
 
 const MAX_COMMAND_STDOUT_BYTES = 1024 * 1024;
@@ -178,6 +182,26 @@ function scheduleSignature(trigger: BotTrigger): string {
     case "script":
       return `script|${trigger.cron ?? ""}|${trigger.intervalMs ?? ""}`;
   }
+}
+
+function isRecurringTrigger(trigger: BotTrigger): boolean {
+  return trigger.kind !== "once";
+}
+
+function triggerBaseIntervalMs(trigger: BotTrigger): number {
+  return "intervalMs" in trigger && typeof trigger.intervalMs === "number" ? trigger.intervalMs : 0;
+}
+
+function computeBackoffDelayMs(trigger: BotTrigger, attempt: number, stepsMs: readonly number[]): number {
+  const steps = stepsMs.length > 0 ? stepsMs : DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS;
+  const idx = Math.min(Math.max(0, attempt - 1), steps.length - 1);
+  return Math.max(triggerBaseIntervalMs(trigger), steps[idx]!);
+}
+
+function slotSignature(trigger: BotTrigger, state: TriggerRuntimeState): string {
+  const base = scheduleSignature(trigger);
+  if (!state.pausedForErrors) return `${base}|active`;
+  return `${base}|backoff|${state.backoffAttempt ?? 0}|${state.nextRetryAt ?? ""}`;
 }
 
 export async function invokeMcpToolFromTrigger(
@@ -331,6 +355,8 @@ function runShellCommand(
 interface ScheduledSlot {
   dueAt: number;
   signature: string;
+  mode: "active" | "backoff";
+  stateStat?: string;
 }
 
 export class TriggerScheduler {
@@ -346,6 +372,7 @@ export class TriggerScheduler {
   private readonly now: () => number;
   private readonly tickMs: number;
   private readonly sleepJumpMs: number;
+  private readonly errorBackoffStepsMs: readonly number[];
 
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
@@ -372,6 +399,9 @@ export class TriggerScheduler {
     this.onConfigChanged = deps.onConfigChanged;
     this.tickMs = deps.tickMs ?? 1_000;
     this.sleepJumpMs = deps.sleepJumpMs ?? 60_000;
+    const validCustomSteps = (deps.errorBackoffStepsMs ?? []).filter((ms) => Number.isFinite(ms) && ms > 0);
+    this.errorBackoffStepsMs =
+      validCustomSteps.length > 0 ? validCustomSteps : DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS;
     this.lastTickAt = this.now();
   }
 
@@ -415,11 +445,25 @@ export class TriggerScheduler {
     this.onNotify("warning", message);
   }
 
-  private computeNextSlot(entry: EffectiveTrigger, fromMs: number): number | undefined {
+  private computeNextSlot(
+    entry: EffectiveTrigger,
+    fromMs: number,
+    preloadedState?: TriggerRuntimeState,
+  ): number | undefined {
     const { trigger, source } = entry;
     if (!trigger.enabled) return undefined;
-    const state = this.store.readTriggerState(this.botId, trigger.id);
-    if (state.pausedForErrors) return undefined;
+    const state = preloadedState ?? this.store.readTriggerState(this.botId, trigger.id);
+    if (state.pausedForErrors) {
+      if (!isRecurringTrigger(trigger)) return undefined;
+      if (state.nextRetryAt) {
+        const retryMs = Date.parse(state.nextRetryAt);
+        if (Number.isFinite(retryMs)) {
+          return Math.max(fromMs, retryMs);
+        }
+      }
+      const attempt = Math.max(1, state.backoffAttempt ?? 1);
+      return fromMs + computeBackoffDelayMs(trigger, attempt, this.errorBackoffStepsMs);
+    }
 
     if (trigger.kind === "once") {
       if (trigger.completedAt) return undefined;
@@ -438,6 +482,36 @@ export class TriggerScheduler {
       return fromMs + trigger.intervalMs;
     }
     return undefined;
+  }
+
+  private scheduleSlotForTrigger(
+    entry: EffectiveTrigger,
+    fromMs: number,
+    preloadedState?: TriggerRuntimeState,
+  ): void {
+    const trigger = entry.trigger;
+    if (!trigger.enabled || this.stopped) {
+      this.nextRunAt.delete(trigger.id);
+      return;
+    }
+    const state = preloadedState ?? this.store.readTriggerState(this.botId, trigger.id);
+    try {
+      const dueAt = this.computeNextSlot(entry, fromMs, state);
+      if (dueAt !== undefined) {
+        const isBackoff = Boolean(state.pausedForErrors && isRecurringTrigger(trigger));
+        this.nextRunAt.set(trigger.id, {
+          dueAt,
+          signature: slotSignature(trigger, state),
+          mode: isBackoff ? "backoff" : "active",
+          ...(isBackoff ? { stateStat: fileStatStamp(this.store.triggerStatePath(this.botId, trigger.id)) } : {}),
+        });
+      } else {
+        this.nextRunAt.delete(trigger.id);
+      }
+    } catch (error) {
+      this.reportSyncError(`Invalid schedule for trigger "${trigger.id}": ${(error as Error).message}`);
+      this.nextRunAt.delete(trigger.id);
+    }
   }
 
   private syncFromDisk(
@@ -520,21 +594,19 @@ export class TriggerScheduler {
 
     for (const entry of effective) {
       const trigger = entry.trigger;
-      if (!trigger.enabled || this.store.readTriggerState(this.botId, trigger.id).pausedForErrors) {
+      if (!trigger.enabled) {
         this.nextRunAt.delete(trigger.id);
         continue;
       }
-      const sig = scheduleSignature(trigger);
+      const state = this.store.readTriggerState(this.botId, trigger.id);
+      if (state.pausedForErrors && !isRecurringTrigger(trigger)) {
+        this.nextRunAt.delete(trigger.id);
+        continue;
+      }
+      const sig = slotSignature(trigger, state);
       const existing = this.nextRunAt.get(trigger.id);
       if (forceRescheduleAll || !existing || existing.signature !== sig) {
-        try {
-          const dueAt = this.computeNextSlot(entry, currentNow);
-          if (dueAt !== undefined) this.nextRunAt.set(trigger.id, { dueAt, signature: sig });
-          else this.nextRunAt.delete(trigger.id);
-        } catch (error) {
-          this.reportSyncError(`Invalid schedule for trigger "${trigger.id}": ${(error as Error).message}`);
-          this.nextRunAt.delete(trigger.id);
-        }
+        this.scheduleSlotForTrigger(entry, currentNow, state);
       }
     }
   }
@@ -550,36 +622,88 @@ export class TriggerScheduler {
       if (!synced) return;
       const { cfg, triggers } = synced;
 
-      // Sleep-jump protection: skip missed slots rather than storm-replaying stacked crons.
+      // Sleep-jump protection: skip missed slots for healthy triggers (no storm-replay), while
+      // arming a prompt recovery probe for backing-off recurring triggers so wake-from-sleep
+      // does not wait out a 60m backoff window after a laptop/VPN drop.
       if (jump > Math.max(this.sleepJumpMs, this.tickMs * 10)) {
+        let stateUpdated = false;
         for (const entry of triggers) {
-          try {
-            const dueAt = this.computeNextSlot(entry, currentNow);
-            if (dueAt !== undefined) this.nextRunAt.set(entry.trigger.id, { dueAt, signature: scheduleSignature(entry.trigger) });
-            else this.nextRunAt.delete(entry.trigger.id);
-          } catch {
-            this.nextRunAt.delete(entry.trigger.id);
+          const trigger = entry.trigger;
+          if (!trigger.enabled) {
+            this.nextRunAt.delete(trigger.id);
+            continue;
+          }
+          const st = this.store.readTriggerState(this.botId, trigger.id);
+          if (st.pausedForErrors && isRecurringTrigger(trigger)) {
+            const baseInterval = triggerBaseIntervalMs(trigger);
+            const promptDelayMs = baseInterval > 0 ? Math.min(baseInterval, 5_000) : 5_000;
+            const candidateProbeAt = currentNow + promptDelayMs;
+            const existingRetryMs = st.nextRetryAt ? Date.parse(st.nextRetryAt) : Number.NaN;
+            // Monotonic wake probe: pull in a distant backoff deadline without ever pushing back an
+            // already-armed or overdue prompt probe across repeated sleep-jump ticks.
+            const keepExisting = Number.isFinite(existingRetryMs) && existingRetryMs <= candidateProbeAt;
+            const probeAt = keepExisting ? existingRetryMs : candidateProbeAt;
+            let slotState = st;
+            if (!keepExisting && !this.inFlight.has(trigger.id)) {
+              slotState = {
+                ...st,
+                backoffAttempt: st.backoffAttempt ?? 1,
+                nextRetryAt: new Date(probeAt).toISOString(),
+              };
+              this.store.writeTriggerState(this.botId, trigger.id, slotState);
+              stateUpdated = true;
+            }
+            this.nextRunAt.set(trigger.id, {
+              dueAt: probeAt,
+              signature: slotSignature(trigger, slotState),
+              mode: "backoff",
+              stateStat: fileStatStamp(this.store.triggerStatePath(this.botId, trigger.id)),
+            });
+          } else {
+            this.scheduleSlotForTrigger(entry, currentNow, st);
           }
         }
+        if (stateUpdated) this.onStateChange?.();
         return;
       }
 
       for (const entry of triggers) {
         const trigger = entry.trigger;
         if (!trigger.enabled) continue;
-        const slot = this.nextRunAt.get(trigger.id);
+        let slot = this.nextRunAt.get(trigger.id);
+
+        // Detect manual on-disk reset or deletion of state/trigger-<id>.json while in backoff.
+        if (slot?.mode === "backoff" && !this.inFlight.has(trigger.id)) {
+          const curStat = fileStatStamp(this.store.triggerStatePath(this.botId, trigger.id));
+          if (curStat !== slot.stateStat) {
+            const freshState = this.store.readTriggerState(this.botId, trigger.id);
+            this.scheduleSlotForTrigger(entry, currentNow, freshState);
+            this.onStateChange?.();
+            slot = this.nextRunAt.get(trigger.id);
+          }
+        }
+
         if (!slot || currentNow < slot.dueAt) continue;
 
         if (trigger.kind === "once") {
           this.nextRunAt.delete(trigger.id);
+        } else if (slot.mode === "backoff") {
+          // Hold a provisional future backoff slot while the probe is in flight so consecutive
+          // ticks never spin-fire and a fleetLease skip never drops the timer.
+          const st = this.store.readTriggerState(this.botId, trigger.id);
+          const provisionalDelay = computeBackoffDelayMs(
+            trigger,
+            Math.max(1, st.backoffAttempt ?? 1),
+            this.errorBackoffStepsMs,
+          );
+          this.nextRunAt.set(trigger.id, {
+            dueAt: currentNow + provisionalDelay,
+            signature: slot.signature,
+            mode: "backoff",
+            stateStat: slot.stateStat,
+          });
         } else {
-          try {
-            const dueAt = this.computeNextSlot(entry, currentNow);
-            if (dueAt !== undefined) this.nextRunAt.set(trigger.id, { dueAt, signature: scheduleSignature(trigger) });
-            else this.nextRunAt.delete(trigger.id);
-          } catch {
-            this.nextRunAt.delete(trigger.id);
-          }
+          this.scheduleSlotForTrigger(entry, currentNow);
         }
 
         if (this.inFlight.has(trigger.id)) continue;
@@ -590,6 +714,11 @@ export class TriggerScheduler {
     }
   }
 
+  /**
+   * Explicitly invokes a trigger on demand as an operator/tool override. Clears prior error-backoff
+   * or pause state before executing (even for terminally paused one-shots, which never auto-retry
+   * in the background) and synchronizes the live schedule and badge afterward.
+   */
   async runNow(triggerId: string): Promise<TriggerExecutionSummary> {
     const cfg = this.store.requireConfig(this.botId);
     const entry = this.store.getEffectiveTriggers(this.botId).find((e) => e.trigger.id === triggerId);
@@ -599,27 +728,22 @@ export class TriggerScheduler {
       return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "already in flight" };
     }
     const st = this.store.readTriggerState(this.botId, trigger.id);
-    if (st.pausedForErrors || st.errorStreak > 0) {
+    if (st.pausedForErrors || st.errorStreak > 0 || st.backoffAttempt !== undefined || st.nextRetryAt !== undefined) {
       this.store.resetTriggerErrorState(this.botId, trigger.id);
     }
     const res = await this.executeTrigger(cfg, entry, true);
-    // Restore live schedule if runNow cleared a paused error streak on an enabled trigger
-    // (bot.json/_shared/triggers.json stats did not change, so syncFromDisk's cache would otherwise skip it).
-    if (res.outcome !== "error" && trigger.enabled && !this.stopped) {
-      try {
-        const dueAt = this.computeNextSlot(entry, this.now());
-        if (dueAt !== undefined) {
-          this.nextRunAt.set(trigger.id, { dueAt, signature: scheduleSignature(trigger) });
-        }
-      } catch {
-        // Ignore invalid schedule during reschedule.
-      }
+    // Keep live schedule and badge synchronized after manual runNow (bot.json/_shared/triggers.json
+    // stat stamps did not change, so syncFromDisk's cache would otherwise skip it).
+    if (!this.stopped) {
+      const currentEntry = this.lastEffectiveTriggers.find((e) => e.trigger.id === trigger.id) ?? entry;
+      this.scheduleSlotForTrigger(currentEntry, this.now());
+      this.onStateChange?.();
     }
     return res;
   }
 
   private recordHistory(
-    trigger: BotTrigger,
+    entry: EffectiveTrigger,
     record: TriggerRunRecord,
     patch: {
       lastHash?: string | null;
@@ -627,41 +751,124 @@ export class TriggerScheduler {
       clearError?: boolean;
       scriptState?: Record<string, unknown>;
       completedRunAt?: string;
+      expectedStateStamp?: string;
+      initialPaused?: boolean;
     },
   ): { pausedNow: boolean } {
     if (this.stopped) return { pausedNow: false };
+    const trigger = entry.trigger;
+    const recordedNowMs = this.now();
+    const statePath = this.store.triggerStatePath(this.botId, trigger.id);
+    const currentStateStamp = fileStatStamp(statePath);
     const prev = this.store.readTriggerState(this.botId, trigger.id);
+    const modifiedExternally =
+      (patch.expectedStateStamp !== undefined && currentStateStamp !== patch.expectedStateStamp) ||
+      Boolean(patch.initialPaused && !prev.pausedForErrors);
+    if (modifiedExternally) {
+      // Another writer (bot_trigger update, /bots unpause, or manual on-disk reset/delete)
+      // modified state/trigger-<id>.json while this execution was in flight. Discard this stale
+      // run's state transition and re-sync the live schedule from the newer disk state.
+      const currentEntry = this.lastEffectiveTriggers.find((e) => e.trigger.id === trigger.id);
+      if (currentEntry) {
+        this.scheduleSlotForTrigger(currentEntry, recordedNowMs, prev);
+      }
+      this.onStateChange?.();
+      return { pausedNow: false };
+    }
     const nextHistory = [...prev.history, record].slice(-MAX_TRIGGER_HISTORY);
     const nextStreak = patch.clearError ? 0 : patch.error !== undefined ? prev.errorStreak + 1 : prev.errorStreak;
     const threshold = trigger.pauseAfterErrors ?? DEFAULT_TRIGGER_ERROR_PAUSE_STREAK;
-    const pausedNow = patch.error !== undefined && nextStreak >= threshold;
-    const nextState = {
+
+    const wasPaused = Boolean(prev.pausedForErrors);
+    const recoveredFromBackoff = Boolean(patch.clearError && wasPaused);
+    const isErroredAboveThreshold = patch.error !== undefined && (nextStreak >= threshold || wasPaused);
+    const enteredBackoffNow = isErroredAboveThreshold && !wasPaused;
+    const recurring = isRecurringTrigger(trigger);
+
+    let nextBackoffAttempt: number | undefined = prev.backoffAttempt;
+    let nextRetryAt: string | undefined = prev.nextRetryAt;
+    let nextBackoffDelayMs: number | undefined;
+
+    if (patch.clearError) {
+      nextBackoffAttempt = undefined;
+      nextRetryAt = undefined;
+    } else if (isErroredAboveThreshold) {
+      if (recurring) {
+        nextBackoffAttempt = wasPaused ? (prev.backoffAttempt ?? 1) + 1 : 1;
+        nextBackoffDelayMs = computeBackoffDelayMs(trigger, nextBackoffAttempt, this.errorBackoffStepsMs);
+        nextRetryAt = new Date(recordedNowMs + nextBackoffDelayMs).toISOString();
+      } else {
+        nextBackoffAttempt = undefined;
+        nextRetryAt = undefined;
+      }
+    }
+
+    const nextState: TriggerRuntimeState = {
       ...prev,
       lastRunAt: record.at,
       errorStreak: nextStreak,
       ...(patch.lastHash === null ? { lastHash: undefined } : patch.lastHash !== undefined ? { lastHash: patch.lastHash } : {}),
-      ...(patch.clearError ? { lastError: undefined, pausedForErrors: false } : {}),
-      ...(patch.error !== undefined ? { lastError: patch.error, pausedForErrors: pausedNow || prev.pausedForErrors } : {}),
+      ...(patch.clearError
+        ? { lastError: undefined, pausedForErrors: false, backoffAttempt: undefined, nextRetryAt: undefined }
+        : {}),
+      ...(patch.error !== undefined
+        ? {
+            lastError: patch.error,
+            pausedForErrors: isErroredAboveThreshold,
+            backoffAttempt: nextBackoffAttempt,
+            nextRetryAt,
+          }
+        : {}),
       ...(patch.completedRunAt !== undefined ? { completedRunAt: patch.completedRunAt } : {}),
       ...(patch.scriptState !== undefined ? { scriptState: patch.scriptState } : {}),
       history: nextHistory,
     };
     this.store.writeTriggerState(this.botId, trigger.id, nextState);
-    if (pausedNow) {
-      this.nextRunAt.delete(trigger.id);
+
+    const currentEntry = this.lastEffectiveTriggers.find((e) => e.trigger.id === trigger.id);
+    if (isErroredAboveThreshold) {
+      if (recurring && currentEntry?.trigger.enabled) {
+        this.scheduleSlotForTrigger(currentEntry, recordedNowMs, nextState);
+      } else {
+        this.nextRunAt.delete(trigger.id);
+      }
+    } else if (recoveredFromBackoff) {
+      if (recurring && currentEntry?.trigger.enabled) {
+        this.scheduleSlotForTrigger(currentEntry, recordedNowMs, nextState);
+      } else {
+        this.nextRunAt.delete(trigger.id);
+      }
+    }
+
+    const resolveBotLabel = () => {
       let botCfg: BotConfig | undefined = this.lastConfig;
       try {
         botCfg = this.store.getConfig(this.botId) ?? this.lastConfig;
       } catch {
         // Fall back to cached config if bot.json is temporarily malformed.
       }
-      const label = botCfg ? `${botCfg.name} (${botCfg.id})` : this.botId;
-      const msg = `Trigger "${trigger.id}" on bot ${label} paused after ${nextStreak} consecutive errors: ${patch.error}`;
+      return botCfg ? `${botCfg.name} (${botCfg.id})` : this.botId;
+    };
+
+    if (enteredBackoffNow) {
+      const label = resolveBotLabel();
+      const msg =
+        recurring && nextBackoffDelayMs !== undefined
+          ? `Trigger "${trigger.id}" on bot ${label} entered error backoff after ${nextStreak} consecutive errors (next probe in ${formatDurationCompact(nextBackoffDelayMs)}): ${patch.error}`
+          : `Trigger "${trigger.id}" on bot ${label} paused after ${nextStreak} consecutive errors: ${patch.error}`;
       this.onNotify("error", msg);
       this.notifier.notify(`Pi bot trigger paused (${label})`, msg);
+    } else if (recoveredFromBackoff) {
+      const label = resolveBotLabel();
+      const errWord = prev.errorStreak === 1 ? "error" : "errors";
+      this.onNotify(
+        "info",
+        `Trigger "${trigger.id}" on bot ${label} recovered after ${prev.errorStreak} ${errWord}; resuming normal schedule.`,
+      );
     }
+
     this.onStateChange?.();
-    return { pausedNow };
+    return { pausedNow: enteredBackoffNow };
   }
 
   private fleetLeaseCooldownMs(trigger: BotTrigger): number {
@@ -695,6 +902,9 @@ export class TriggerScheduler {
     this.activeControllers.add(controller);
     const startedAt = this.now();
     const atIso = new Date(startedAt).toISOString();
+    const statePath = this.store.triggerStatePath(this.botId, trigger.id);
+    let expectedStateStamp = fileStatStamp(statePath);
+    const initialPaused = Boolean(this.store.readTriggerState(this.botId, trigger.id).pausedForErrors);
 
     let leaseLockPath: string | undefined;
     let leaseMetaPath: string | undefined;
@@ -775,9 +985,14 @@ export class TriggerScheduler {
             }
           }
           this.recordHistory(
-            trigger,
+            entry,
             { at: atIso, outcome: "woke", durationMs: this.now() - startedAt },
-            { clearError: true, ...(completedRunAt !== undefined ? { completedRunAt } : {}) },
+            {
+              clearError: true,
+              expectedStateStamp,
+              initialPaused,
+              ...(completedRunAt !== undefined ? { completedRunAt } : {}),
+            },
           );
           return { triggerId: trigger.id, outcome: "woke", emittedCount: 1 };
         }
@@ -794,7 +1009,11 @@ export class TriggerScheduler {
           }
           // Exit 1 means "quiet / condition false" ONLY in mode="exit"; in mode="changed" any non-zero exit is an error.
           if (mode === "exit" && res.exitCode === 1) {
-            this.recordHistory(trigger, { at: atIso, outcome: "skipped", detail: "exit 1", durationMs: this.now() - startedAt }, { clearError: true });
+            this.recordHistory(
+              entry,
+              { at: atIso, outcome: "skipped", detail: "exit 1", durationMs: this.now() - startedAt },
+              { clearError: true, expectedStateStamp, initialPaused },
+            );
             return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "exit 1" };
           }
           if (res.exitCode !== 0) {
@@ -805,9 +1024,9 @@ export class TriggerScheduler {
           if (mode === "changed") {
             if (!trimmed) {
               this.recordHistory(
-                trigger,
+                entry,
                 { at: atIso, outcome: "skipped", detail: "empty output", durationMs: this.now() - startedAt },
-                { lastHash: null, clearError: true },
+                { lastHash: null, clearError: true, expectedStateStamp, initialPaused },
               );
               return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "empty output" };
             }
@@ -815,9 +1034,9 @@ export class TriggerScheduler {
             const prevHash = this.store.readTriggerState(this.botId, trigger.id).lastHash;
             if (hash === prevHash) {
               this.recordHistory(
-                trigger,
+                entry,
                 { at: atIso, outcome: "skipped", detail: "unchanged", durationMs: this.now() - startedAt },
-                { clearError: true },
+                { clearError: true, expectedStateStamp, initialPaused },
               );
               return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "unchanged" };
             }
@@ -829,9 +1048,9 @@ export class TriggerScheduler {
               return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "session closed before delivery" };
             }
             this.recordHistory(
-              trigger,
+              entry,
               { at: atIso, outcome: "woke", durationMs: this.now() - startedAt },
-              { lastHash: hash, clearError: true },
+              { lastHash: hash, clearError: true, expectedStateStamp, initialPaused },
             );
             return { triggerId: trigger.id, outcome: "woke", emittedCount: 1 };
           }
@@ -841,7 +1060,11 @@ export class TriggerScheduler {
           if (this.stopped || !this.deliver(msg)) {
             return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "session closed before delivery" };
           }
-          this.recordHistory(trigger, { at: atIso, outcome: "woke", durationMs: this.now() - startedAt }, { clearError: true });
+          this.recordHistory(
+            entry,
+            { at: atIso, outcome: "woke", durationMs: this.now() - startedAt },
+            { clearError: true, expectedStateStamp, initialPaused },
+          );
           return { triggerId: trigger.id, outcome: "woke", emittedCount: 1 };
         }
 
@@ -873,11 +1096,13 @@ export class TriggerScheduler {
             force: manual,
             state: currentScriptState,
             saveState: (next) => {
-              // Fence timed-out or shut-down runs so late async writes cannot clobber newer cursor state.
+              // Fence timed-out, shut-down, or concurrently reset runs so late async writes cannot clobber newer state.
               if (controller.signal.aborted || this.stopped) return;
+              if (fileStatStamp(statePath) !== expectedStateStamp) return;
               currentScriptState = { ...next };
               const prev = this.store.readTriggerState(this.botId, trigger.id);
               this.store.writeTriggerState(this.botId, trigger.id, { ...prev, scriptState: currentScriptState });
+              expectedStateStamp = fileStatStamp(statePath);
             },
             mcp: {
               call: (tool, args, server) => invokeMcpToolFromTrigger(this.events, tool, args, server),
@@ -949,9 +1174,9 @@ export class TriggerScheduler {
           }
           const outcome = deliveredCount > 0 ? "woke" : "skipped";
           this.recordHistory(
-            trigger,
+            entry,
             { at: atIso, outcome, durationMs: this.now() - startedAt },
-            { clearError: true, scriptState: currentScriptState },
+            { clearError: true, scriptState: currentScriptState, expectedStateStamp, initialPaused },
           );
           return { triggerId: trigger.id, outcome, emittedCount: deliveredCount };
         }
@@ -967,9 +1192,9 @@ export class TriggerScheduler {
       }
       const message = error instanceof Error ? error.message : String(error);
       this.recordHistory(
-        trigger,
+        entry,
         { at: atIso, outcome: "error", detail: message.slice(0, 300), durationMs: this.now() - startedAt },
-        { error: message },
+        { error: message, expectedStateStamp, initialPaused },
       );
       return { triggerId: trigger.id, outcome: "error", emittedCount: 0, detail: message };
     } finally {

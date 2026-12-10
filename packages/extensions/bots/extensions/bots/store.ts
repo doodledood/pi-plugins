@@ -657,10 +657,14 @@ export class BotStore {
     }
   }
 
-  readTriggerState(botId: string, triggerId: string): TriggerRuntimeState {
+  triggerStatePath(botId: string, triggerId: string): string {
     const validBot = assertValidBotId(botId);
     const validTrigger = assertValidTriggerId(triggerId);
-    const statePath = join(this.botPaths(validBot).stateDir, `trigger-${validTrigger}.json`);
+    return join(this.botPaths(validBot).stateDir, `trigger-${validTrigger}.json`);
+  }
+
+  readTriggerState(botId: string, triggerId: string): TriggerRuntimeState {
+    const statePath = this.triggerStatePath(botId, triggerId);
     if (!existsSync(statePath)) {
       return { schemaVersion: SCHEMA_VERSION, errorStreak: 0, history: [] };
     }
@@ -670,13 +674,32 @@ export class BotStore {
         this.onCorrupt?.(`Resetting invalid trigger state file ${statePath}.`);
         return { schemaVersion: SCHEMA_VERSION, errorStreak: 0, history: [] };
       }
+      const pausedForErrors = typeof parsed.pausedForErrors === "boolean" ? parsed.pausedForErrors : undefined;
+      const validRetryAt =
+        pausedForErrors === true &&
+        typeof parsed.nextRetryAt === "string" &&
+        Number.isFinite(Date.parse(parsed.nextRetryAt))
+          ? parsed.nextRetryAt
+          : undefined;
+      const rawAttempt =
+        pausedForErrors === true &&
+        typeof parsed.backoffAttempt === "number" &&
+        Number.isInteger(parsed.backoffAttempt) &&
+        parsed.backoffAttempt >= 1
+          ? parsed.backoffAttempt
+          : undefined;
+      // Preserve paired backoff invariant at the parse boundary: a valid nextRetryAt on a paused
+      // trigger always carries backoffAttempt >= 1 (normalizing partial/legacy state files cleanly).
+      const backoffAttempt = rawAttempt ?? (validRetryAt !== undefined ? 1 : undefined);
       return {
         schemaVersion: SCHEMA_VERSION,
         ...(typeof parsed.lastRunAt === "string" ? { lastRunAt: parsed.lastRunAt } : {}),
         ...(typeof parsed.lastHash === "string" ? { lastHash: parsed.lastHash } : {}),
         errorStreak: typeof parsed.errorStreak === "number" && Number.isFinite(parsed.errorStreak) ? parsed.errorStreak : 0,
         ...(typeof parsed.lastError === "string" ? { lastError: parsed.lastError } : {}),
-        ...(typeof parsed.pausedForErrors === "boolean" ? { pausedForErrors: parsed.pausedForErrors } : {}),
+        ...(pausedForErrors !== undefined ? { pausedForErrors } : {}),
+        ...(backoffAttempt !== undefined ? { backoffAttempt } : {}),
+        ...(validRetryAt !== undefined ? { nextRetryAt: validRetryAt } : {}),
         ...(typeof parsed.completedRunAt === "string" ? { completedRunAt: parsed.completedRunAt } : {}),
         ...(isPlainObject(parsed.scriptState) ? { scriptState: parsed.scriptState } : {}),
         history: Array.isArray(parsed.history) ? parsed.history.slice(-MAX_TRIGGER_HISTORY) : [],
@@ -689,10 +712,9 @@ export class BotStore {
 
   writeTriggerState(botId: string, triggerId: string, state: TriggerRuntimeState): void {
     const validBot = assertValidBotId(botId);
-    const validTrigger = assertValidTriggerId(triggerId);
     const bp = this.botPaths(validBot);
     if (this.tombstones.has(validBot) || !existsSync(bp.dir)) return;
-    const statePath = join(bp.stateDir, `trigger-${validTrigger}.json`);
+    const statePath = this.triggerStatePath(validBot, triggerId);
     const bounded: TriggerRuntimeState = {
       ...state,
       schemaVersion: SCHEMA_VERSION,
@@ -708,6 +730,8 @@ export class BotStore {
       errorStreak: 0,
       pausedForErrors: false,
       lastError: undefined,
+      backoffAttempt: undefined,
+      nextRetryAt: undefined,
     });
   }
 
@@ -724,6 +748,7 @@ export class BotStore {
       const effective = this.getEffectiveTriggers(config.id, sharedTriggers);
       let pausedTriggerCount = 0;
       for (const entry of effective) {
+        if (!entry.trigger.enabled) continue;
         const st = this.readTriggerState(config.id, entry.trigger.id);
         if (st.pausedForErrors) pausedTriggerCount++;
       }

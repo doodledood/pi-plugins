@@ -6,6 +6,11 @@ export const SHARED_DIR = "_shared";
 export const WORKER_ENV_FLAG = "PI_BOT_WORKER";
 export const MAX_TRIGGER_HISTORY = 20;
 export const DEFAULT_TRIGGER_ERROR_PAUSE_STREAK = 5;
+export const DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS: readonly number[] = [
+  15 * 60 * 1000,
+  30 * 60 * 1000,
+  60 * 60 * 1000,
+];
 export const DEFAULT_TRIGGER_TIMEOUT_MS = 60_000;
 export const DEFAULT_WORKER_QUIET_MS = 10 * 60 * 1000;
 export const DEFAULT_WORKER_IDLE_STOP_MS = 30 * 60 * 1000;
@@ -140,6 +145,10 @@ export interface TriggerRuntimeState {
   errorStreak: number;
   lastError?: string;
   pausedForErrors?: boolean;
+  /** Number of consecutive auto-probe backoff steps entered (1 = first backoff, 2 = second, ...). */
+  backoffAttempt?: number;
+  /** ISO-8601 UTC timestamp of the next scheduled auto-probe retry while `pausedForErrors` is true. */
+  nextRetryAt?: string;
   /** For non-leased shared `once` triggers, records the `runAt` timestamp already fired by this bot. */
   completedRunAt?: string;
   /** Arbitrary JSON state persisted by `.mjs` triggers via saveState(). */
@@ -262,4 +271,100 @@ export function stripControlChars(text: string): string {
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+}
+
+export function formatDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "<1s";
+  if (ms < 60_000) return `${Math.max(1, Math.ceil(ms / 1000))}s`;
+  const mins = Math.ceil(ms / 60_000);
+  if (mins <= 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins === 0 ? `${hrs}h` : `${hrs}h${remMins}m`;
+}
+
+/**
+ * Formats a trigger's error-backoff or terminal-pause status token (without outer brackets)
+ * shared by `bot_trigger list` and `/bots` so both surfaces report honest status consistently.
+ */
+export function formatTriggerErrorBadge(
+  trigger: Pick<BotTrigger, "kind">,
+  state: Pick<TriggerRuntimeState, "errorStreak" | "pausedForErrors" | "nextRetryAt">,
+  nowMs: number,
+): string | undefined {
+  if (!state.pausedForErrors) return undefined;
+  const n = state.errorStreak;
+  const errWord = n === 1 ? "error" : "errors";
+  if (trigger.kind === "once") {
+    return `paused: ${n} ${errWord}`;
+  }
+  const retryMs = state.nextRetryAt ? Date.parse(state.nextRetryAt) : Number.NaN;
+  if (Number.isFinite(retryMs)) {
+    return `backoff: ${n} ${errWord}, retry in ${formatDurationCompact(retryMs - nowMs)}`;
+  }
+  return `backoff: ${n} ${errWord}`;
+}
+
+export interface SharedTriggerConsumerState {
+  botId: string;
+  state: Pick<TriggerRuntimeState, "errorStreak" | "pausedForErrors" | "nextRetryAt" | "lastError">;
+}
+
+/**
+ * Single owning projection selecting inheriting, non-overridden bots and their runtime states
+ * for a shared trigger, shared by `bot_trigger list` and `/bots` so both surfaces never drift.
+ */
+export function selectSharedTriggerConsumers(
+  bots: ReadonlyArray<{
+    botId: string;
+    effectiveTriggers: readonly EffectiveTrigger[];
+    getTriggerState: (
+      triggerId: string,
+    ) => Pick<TriggerRuntimeState, "errorStreak" | "pausedForErrors" | "nextRetryAt" | "lastError">;
+  }>,
+  triggerId: string,
+): SharedTriggerConsumerState[] {
+  const consumers: SharedTriggerConsumerState[] = [];
+  for (const bot of bots) {
+    if (!bot.effectiveTriggers.some((e) => e.source === "shared" && e.trigger.id === triggerId)) continue;
+    consumers.push({ botId: bot.botId, state: bot.getTriggerState(triggerId) });
+  }
+  return consumers;
+}
+
+/**
+ * Aggregates per-bot runtime error-backoff state for an enabled shared trigger across all
+ * inheriting bots so shared views never display plain `enabled`/`on` while any consumer is backing off.
+ */
+export function formatSharedTriggerErrorBadge(
+  trigger: Pick<BotTrigger, "kind">,
+  consumers: readonly SharedTriggerConsumerState[],
+  nowMs: number,
+  activeBotId?: string,
+): string | undefined {
+  const failing = consumers.filter((c) => Boolean(c.state.pausedForErrors));
+  if (failing.length === 0) return undefined;
+
+  if (activeBotId) {
+    const own = failing.find((c) => c.botId === activeBotId);
+    if (own) {
+      const base = formatTriggerErrorBadge(trigger, own.state, nowMs);
+      if (!base) return undefined;
+      const others = failing.length - 1;
+      return others > 0 ? `${base} (+${others} other)` : base;
+    }
+  }
+
+  const sorted = [...failing].sort((a, b) => {
+    const ams = a.state.nextRetryAt ? Date.parse(a.state.nextRetryAt) : Number.POSITIVE_INFINITY;
+    const bms = b.state.nextRetryAt ? Date.parse(b.state.nextRetryAt) : Number.POSITIVE_INFINITY;
+    const aNorm = Number.isFinite(ams) ? ams : Number.POSITIVE_INFINITY;
+    const bNorm = Number.isFinite(bms) ? bms : Number.POSITIVE_INFINITY;
+    return aNorm !== bNorm ? aNorm - bNorm : a.botId.localeCompare(b.botId);
+  });
+  const lead = sorted[0]!;
+  const base = formatTriggerErrorBadge(trigger, lead.state, nowMs);
+  if (!base) return undefined;
+  const others = sorted.length - 1;
+  return others > 0 ? `${base} on ${lead.botId} (+${others} other)` : `${base} on ${lead.botId}`;
 }
