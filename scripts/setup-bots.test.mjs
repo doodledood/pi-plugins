@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,9 +9,11 @@ import { run as runMemoryPrune } from "../packages/extensions/bots/templates/mem
 import {
   buildMorningBriefPrompt,
   collectSlackCandidates,
+  extractSearchHitTimestampsSec,
   filterUnanswered,
   loadMorningBriefConfig,
   parsePermalink,
+  readBotActiveSections,
   run as runMorningBrief,
   shouldFireMorningBrief,
 } from "../packages/extensions/bots/templates/morning-brief.mjs";
@@ -22,6 +25,7 @@ import {
   parsePrTarget,
   run as runPrWatch,
 } from "../packages/extensions/bots/templates/pr-watch.mjs";
+import { parsePrArg, safeMergeRetarget } from "../packages/extensions/bots/templates/safe-merge-retarget.mjs";
 import {
   addTargetEntriesToSet,
   buildHeadlessPiArgs,
@@ -52,6 +56,7 @@ import {
   stopTakeover,
 } from "../packages/extensions/bots/templates/slack-takeover.mjs";
 import { run as runSlackWatch } from "../packages/extensions/bots/templates/slack-watch.mjs";
+import { collectWatchHealth, formatWatchHealth, parseCliArgs as parseWatchHealthCliArgs } from "../packages/extensions/bots/templates/watch-health.mjs";
 
 const BOT_TEMPLATES_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "extensions", "bots", "templates");
 
@@ -1590,7 +1595,7 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
     mkdirSync(join(sharedDir, "memory"), { recursive: true });
     mkdirSync(join(coordDir, "triggers"), { recursive: true });
 
-    for (const f of ["memory-prune.mjs", "pr-watch.mjs", "slack-watch.mjs", "slack-core.mjs", "pi-service-tier.mjs", "slack-takeover.mjs", "slack-inbox.mjs", "slack-self-dm.mjs"]) {
+    for (const f of ["memory-prune.mjs", "pr-watch.mjs", "safe-merge-retarget.mjs", "watch-health.mjs", "slack-watch.mjs", "slack-core.mjs", "pi-service-tier.mjs", "slack-takeover.mjs", "slack-inbox.mjs", "slack-self-dm.mjs"]) {
       cpSync(join(BOT_TEMPLATES_DIR, f), join(sharedDir, f));
     }
     cpSync(join(BOT_TEMPLATES_DIR, "morning-brief.mjs"), join(coordDir, "triggers", "morning-brief.mjs"));
@@ -1836,6 +1841,607 @@ test("channel slack-watch suppresses only top-level messages, never unwatched th
   assert.equal(
     eventMatchesTargetSet({ channelId: "C123", ts: "1700000002.000000", threadTs: "1700000001.000000" }, muted),
     true,
+  );
+});
+
+test("watch-health: auto-discovers per-bot *-watches.json, shared *-state.json, malformed JSON, unhealthy triggers, and CLI flags", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-watch-health-"));
+  const nowMs = Date.parse("2026-12-10T12:00:00Z");
+  try {
+    // 1. Empty fleet renders cleanly with zero bots
+    const emptyHealth = collectWatchHealth(dir, nowMs);
+    assert.deepEqual(emptyHealth.watchKinds, []);
+    assert.deepEqual(emptyHealth.bots, []);
+    assert.deepEqual(emptyHealth.shared, {});
+    assert.match(formatWatchHealth(emptyHealth, nowMs), /\(no bots found\)/);
+
+    // 2. Multi-bot fleet with standard pr/slack watches, a custom release-watches.json, shared states, malformed JSON, and a paused non-watch trigger
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    mkdirSync(join(dir, "chief-of-staff", "state"), { recursive: true });
+    mkdirSync(join(dir, "backend-ops", "state"), { recursive: true });
+    mkdirSync(join(dir, ".hidden"), { recursive: true });
+
+    // Shared triggers: fleetLease pollers must NOT appear as per-bot watch columns; non-fleetLease *-watch does
+    writeFileSync(
+      join(dir, "_shared", "triggers.json"),
+      JSON.stringify([
+        { id: "pr-watch", kind: "script", scriptPath: "pr-watch.mjs" },
+        { id: "slack-watch", kind: "script", scriptPath: "slack-watch.mjs" },
+        { id: "queue-watch", kind: "script", scriptPath: "queue-watch.mjs", fleetLease: true },
+      ]),
+    );
+
+    // Shared states: slack-inbox, slack-self-dm, custom fleet-leased queue-watch, and a malformed shared state
+    writeFileSync(
+      join(dir, "_shared", "state", "slack-inbox-state.json"),
+      JSON.stringify({
+        lastPollAtMs: nowMs - 2 * 60_000,
+        lastPollByBot: "chief-of-staff",
+        botParticipatedThreads: { "C1:1": 1, "C2:2": 1 },
+        trackedThreads: { "C1:1": {} },
+      }),
+    );
+    writeFileSync(
+      join(dir, "_shared", "state", "slack-self-dm-state.json"),
+      JSON.stringify({
+        lastPollAtMs: nowMs - 60_000,
+        lastPollByBot: "chief-of-staff",
+        activeThreads: { "D1:1": {} },
+      }),
+    );
+    writeFileSync(
+      join(dir, "_shared", "state", "queue-watch-state.json"),
+      JSON.stringify({
+        checkedAt: "2026-12-10T11:55:00Z",
+        cliFailures: 2,
+        states: { job1: "running", job2: "waiting", job3: "done" },
+      }),
+    );
+    writeFileSync(
+      join(dir, "_shared", "state", "lease-queue-watch.meta.json"),
+      JSON.stringify({ holderBotId: "backend-ops", lastCompletedAt: "2026-12-10T11:55:00Z" }),
+    );
+    writeFileSync(join(dir, "_shared", "state", "broken-state.json"), "{not-valid-json");
+
+    // Bots
+    writeFileSync(join(dir, "chief-of-staff", "bot.json"), JSON.stringify({ id: "chief-of-staff" }));
+    writeFileSync(
+      join(dir, "chief-of-staff", "slack-watches.json"),
+      JSON.stringify([{ id: "release-thread", link: "https://example.slack.com/archives/C1/p1700000001000000" }]),
+    );
+    writeFileSync(
+      join(dir, "chief-of-staff", "state", "trigger-slack-watch.json"),
+      JSON.stringify({ lastRunAt: "2026-12-10T11:57:00Z", errorStreak: 0, pausedForErrors: false }),
+    );
+    writeFileSync(
+      join(dir, "chief-of-staff", "state", "trigger-morning-brief.json"),
+      JSON.stringify({ lastRunAt: "2026-12-10T09:00:00Z", errorStreak: 5, pausedForErrors: true }),
+    );
+
+    writeFileSync(join(dir, "backend-ops", "bot.json"), JSON.stringify({ id: "backend-ops" }));
+    writeFileSync(
+      join(dir, "backend-ops", "pr-watches.json"),
+      JSON.stringify([{ repo: "example-org/billing-api", number: 42 }]),
+    );
+    writeFileSync(
+      join(dir, "backend-ops", "release-watches.json"),
+      JSON.stringify([{ id: "rel-2026-12", target: "staging" }]),
+    );
+    writeFileSync(join(dir, "backend-ops", "slack-watches.json"), "{corrupt-json");
+    writeFileSync(
+      join(dir, "backend-ops", "state", "trigger-pr-watch.json"),
+      JSON.stringify({ lastRunAt: "2026-12-10T11:50:00Z", errorStreak: 1, pausedForErrors: false }),
+    );
+    writeFileSync(
+      join(dir, "backend-ops", "state", "trigger-release-watch.json"),
+      JSON.stringify({ lastRunAt: "2026-12-10T10:00:00Z", errorStreak: 0, pausedForErrors: false }),
+    );
+    // Custom state-only per-bot watcher (no custom-watches.json, not in triggers.json) MUST still be discovered!
+    writeFileSync(
+      join(dir, "backend-ops", "state", "trigger-audit-watch.json"),
+      JSON.stringify({ lastRunAt: "2026-12-10T11:40:00Z", errorStreak: 3, pausedForErrors: true }),
+    );
+    // Per-bot state file for a fleetLease shared trigger must NOT leak into per-bot watchKinds
+    writeFileSync(
+      join(dir, "backend-ops", "state", "trigger-queue-watch.json"),
+      JSON.stringify({ lastRunAt: "2026-12-10T11:55:00Z", errorStreak: 0, pausedForErrors: false }),
+    );
+    // Ignored directory (no bot.json)
+    mkdirSync(join(dir, "not-a-bot"), { recursive: true });
+    writeFileSync(join(dir, "not-a-bot", "custom-watches.json"), JSON.stringify([{ id: "ignored" }]));
+
+    const health = collectWatchHealth(dir, nowMs);
+    assert.deepEqual(
+      health.watchKinds,
+      ["audit", "pr", "release", "slack"],
+      "discovers pr/slack/custom watches (including state-only custom watchers) and excludes fleetLease shared pollers",
+    );
+    assert.deepEqual(
+      health.bots.map((b) => b.id),
+      ["backend-ops", "chief-of-staff"],
+    );
+
+    const backend = health.bots[0];
+    assert.equal(backend.watches.audit.count, 0);
+    assert.equal(backend.watches.audit.paused, true, "state-only custom watcher surfaces paused status");
+    assert.equal(backend.watches.audit.errorStreak, 3);
+    assert.equal(backend.watches.pr.count, 1);
+    assert.deepEqual(backend.watches.pr.ids, ["example-org/billing-api#42"]);
+    assert.equal(backend.watches.pr.errorStreak, 1);
+    assert.equal(backend.watches.release.count, 1);
+    assert.deepEqual(backend.watches.release.ids, ["rel-2026-12"]);
+    assert.equal(backend.watches.slack.invalidJson, true, "malformed watch JSON must surface invalidJson instead of silently reporting healthy 0");
+    assert.equal(backend.watches.slack.count, 0);
+
+    const cos = health.bots[1];
+    assert.equal(cos.watches.slack.count, 1);
+    assert.deepEqual(cos.watches.slack.ids, ["release-thread"]);
+    assert.equal(cos.unhealthyTriggers.length, 1);
+    assert.equal(cos.unhealthyTriggers[0].id, "morning-brief");
+    assert.equal(cos.unhealthyTriggers[0].paused, true);
+
+    assert.equal(health.shared["slack-inbox"].trackedCount, 2);
+    assert.equal(health.shared["slack-inbox"].checkedBy, "chief-of-staff");
+    assert.equal(health.shared["slack-self-dm"].trackedCount, 1);
+    assert.equal(health.shared["queue-watch"].trackedCount, 3);
+    assert.equal(health.shared["queue-watch"].checkedBy, "backend-ops", "falls back to lease metadata when state omits checkedBy");
+    assert.equal(health.shared["queue-watch"].errors, 2);
+    assert.equal(health.shared.broken.invalidJson, true);
+
+    const text = formatWatchHealth(health);
+    assert.match(text, /shared\s+slack-inbox: 2 tracked bot threads, last 2m ago \(by chief-of-staff\)/);
+    assert.match(text, /shared\s+queue-watch: 3 tracked items, last 5m ago \(by backend-ops, errors=2\)/);
+    assert.match(text, /shared\s+broken: INVALID_JSON/);
+    assert.match(text, /backend-ops\s+audit=0 PAUSED! \| pr=1 \[example-org\/billing-api#42\] \(10m ago err=1\) \| release=1 \[rel-2026-12\] \(2h 0m ago\) \| slack=INVALID_JSON/);
+    assert.match(text, /alerts\s+chief-of-staff: morning-brief PAUSED! \(err=5\)/);
+
+    // 3. CLI execution (--json, text mode, unknown flag error)
+    const watchHealthBin = join(BOT_TEMPLATES_DIR, "watch-health.mjs");
+    const jsonOut = execFileSync(process.execPath, [watchHealthBin, "--json", "--bots-root", dir], { encoding: "utf8" });
+    const parsedCli = JSON.parse(jsonOut);
+    assert.deepEqual(parsedCli.watchKinds, ["audit", "pr", "release", "slack"]);
+    assert.equal(parsedCli.bots.length, 2);
+
+    const textOut = execFileSync(process.execPath, [watchHealthBin, "--bots-root", dir], { encoding: "utf8" });
+    assert.match(textOut, /^Fleet Watch Health:/);
+    assert.match(textOut, /release=1 \[rel-2026-12\]/);
+
+    assert.throws(() => parseWatchHealthCliArgs(["--unknown"]), /Unknown argument/);
+    assert.throws(() => parseWatchHealthCliArgs(["--bots-root"]), /Missing value for --bots-root/);
+    let cliFailed = false;
+    try {
+      execFileSync(process.execPath, [watchHealthBin, "--bogus-flag"], { stdio: "pipe" });
+    } catch (err) {
+      cliFailed = err.status === 1;
+    }
+    assert.equal(cliFailed, true, "CLI exits non-zero on unknown argument");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("morning-brief: cross-room answered-elsewhere check respects configured timeZone across detailed & concise Slack responses", async () => {
+  // 1. Direct timestamp parsing across detailed, concise, DST, and ambiguous abbreviations (no hardcoded IST/+02:00)
+  const detailedWrapped = {
+    content: [
+      {
+        text: JSON.stringify({
+          results: [
+            "# Search Results",
+            "### Result 1 of 2",
+            "From: Other User (ID: UOTHER1)",
+            "Time: 2026-12-10 09:30:00 EST",
+            "Message_ts: 1796913000.000001",
+            "---",
+            "### Result 2 of 2",
+            "From: Owner (ID: UOWNER1)",
+            "Time: 2026-12-10 09:05:00 EST",
+            "Message_ts: 1796911500.000001",
+          ].join("\n"),
+        }),
+      },
+    ],
+  };
+  assert.deepEqual(
+    extractSearchHitTimestampsSec(detailedWrapped, { timeZone: "America/New_York", ownerId: "UOWNER1" }),
+    [1796911500.000001],
+    "detailed search parser skips non-owner blocks and returns exact Message_ts epoch seconds",
+  );
+
+  // Ambiguous "IST" resolves via configured IANA timeZone: Asia/Kolkata (+05:30) vs Asia/Jerusalem (+02:00)
+  const conciseIst = "2026-12-10 09:01:55 IST | #general | Owner: handled!";
+  assert.deepEqual(
+    extractSearchHitTimestampsSec(conciseIst, { timeZone: "Asia/Kolkata" }),
+    [Date.parse("2026-12-10T03:31:55Z") / 1000],
+  );
+  assert.deepEqual(
+    extractSearchHitTimestampsSec(conciseIst, { timeZone: "Asia/Jerusalem" }),
+    [Date.parse("2026-12-10T07:01:55Z") / 1000],
+  );
+
+  // DST-aware America/New_York: Dec (EST = UTC-5) vs Jul (EDT = UTC-4)
+  assert.deepEqual(
+    extractSearchHitTimestampsSec("2026-12-10 09:00:00 EST | DM | ok", { timeZone: "America/New_York" }),
+    [Date.parse("2026-12-10T14:00:00Z") / 1000],
+  );
+  assert.deepEqual(
+    extractSearchHitTimestampsSec("2026-07-10 09:00:00 EDT | DM | ok", { timeZone: "America/New_York" }),
+    [Date.parse("2026-07-10T13:00:00Z") / 1000],
+  );
+
+  // Explicit UTC / ISO offsets are honored regardless of configured timeZone
+  assert.deepEqual(
+    extractSearchHitTimestampsSec("2026-12-10T10:00:00Z\n2026-12-10 12:00:00 +0200\n2026-12-10 10:00:00 UTC", {
+      timeZone: "America/Los_Angeles",
+    }),
+    [
+      Date.parse("2026-12-10T10:00:00Z") / 1000,
+      Date.parse("2026-12-10T10:00:00Z") / 1000,
+      Date.parse("2026-12-10T10:00:00Z") / 1000,
+    ],
+  );
+
+  // 2. End-to-end filterUnanswered cross-room behavior (detailed drop, concise drop, older hit kept, search failure fail-safe, senderId fallback)
+  // Candidate timestamps around 2026-12-10T04:30:00Z (= 2026-12-09 20:30 PST in America/Los_Angeles -> after:2026-12-08)
+  const baseSec = Date.parse("2026-12-10T04:30:00Z") / 1000;
+  const makeLink = (ch, sec) => `https://example.slack.com/archives/${ch}/p${Math.floor(sec)}000000`;
+  const nowMs = Date.parse("2026-12-10T16:30:00Z");
+
+  const logLines = [
+    // C1: answered elsewhere (detailed Message_ts > candidate) -> dropped
+    JSON.stringify({ kind: "event", loggedAt: "2026-12-10T04:31:00Z", convKey: "C1:root", senderName: "Alice", senderId: "UALICE1", permalink: makeLink("C1", baseSec) }),
+    JSON.stringify({ kind: "triage", loggedAt: "2026-12-10T04:32:00Z", convKey: "C1:root", channelName: "#eng", priority: "now", reason: "Need review" }),
+    // C2: answered elsewhere (concise PST timestamp > candidate, senderId omitted in log so falls back to thread author) -> dropped
+    JSON.stringify({ kind: "event", loggedAt: "2026-12-10T04:31:00Z", convKey: "C2:root", senderName: "Bob", permalink: makeLink("C2", baseSec) }),
+    JSON.stringify({ kind: "triage", loggedAt: "2026-12-10T04:32:00Z", convKey: "C2:root", channelName: "#ops", priority: "now", reason: "Check alert" }),
+    // C3: owner only messaged Cara EARLIER (concise PST timestamp < candidate) -> KEPT
+    JSON.stringify({ kind: "event", loggedAt: "2026-12-10T04:31:00Z", convKey: "C3:root", senderName: "Cara", senderId: "UCARA1", permalink: makeLink("C3", baseSec) }),
+    JSON.stringify({ kind: "triage", loggedAt: "2026-12-10T04:32:00Z", convKey: "C3:root", channelName: "#api", priority: "now", reason: "Approve rollout" }),
+    // C4: cross-room search throws -> fail-safe, KEPT (and NOT marked unverified since thread read succeeded)
+    JSON.stringify({ kind: "event", loggedAt: "2026-12-10T04:31:00Z", convKey: "C4:root", senderName: "Dana", senderId: "UDANA1", permalink: makeLink("C4", baseSec) }),
+    JSON.stringify({ kind: "triage", loggedAt: "2026-12-10T04:32:00Z", convKey: "C4:root", channelName: "#infra", priority: "now", reason: "Disk quota" }),
+  ];
+
+  const candidates = collectSlackCandidates(logLines, nowMs);
+  assert.equal(candidates.find((c) => c.channelId === "C1")?.senderId, "UALICE1");
+  assert.equal(candidates.find((c) => c.channelId === "C2")?.senderId, "");
+
+  const searchCalls = [];
+  const mockMcp = {
+    async call(tool, args) {
+      if (tool === "slack_read_thread") {
+        const authors = { C1: "UALICE1", C2: "UBOB1", C3: "UCARA1", C4: "UDANA1" };
+        return `=== THREAD PARENT MESSAGE ===\nFrom: Sender (${authors[args.channel_id]})\nMessage TS: ${baseSec}.000000\nPing`;
+      }
+      if (tool === "slack_search_public_and_private") {
+        searchCalls.push(args);
+        if (args.filters.includes("with:<@UALICE1>")) {
+          return `### Result 1 of 1\nFrom: Owner (ID: UOWNER1)\nMessage_ts: ${baseSec + 120}.000000\nText:\n> Handled in DM`;
+        }
+        if (args.filters.includes("with:<@UBOB1>")) {
+          // 2026-12-09 20:35:00 PST == 2026-12-10T04:35:00Z (> baseSec 04:30:00Z)
+          return "2026-12-09 20:35:00 PST | DM | Owner: All sorted!";
+        }
+        if (args.filters.includes("with:<@UCARA1>")) {
+          // 2026-12-09 20:25:00 PST == 2026-12-10T04:25:00Z (< baseSec 04:30:00Z)
+          return "2026-12-09 20:25:00 PST | DM | Owner: Earlier message";
+        }
+        if (args.filters.includes("with:<@UDANA1>")) {
+          throw new Error("search rate limited");
+        }
+      }
+      return "";
+    },
+  };
+
+  const kept = await filterUnanswered({ mcp: mockMcp }, candidates, "UOWNER1", { timeZone: "America/Los_Angeles" });
+  assert.deepEqual(
+    kept.map((c) => c.channelId),
+    ["C3", "C4"],
+    "drops items answered elsewhere (detailed or concise) and keeps items with only earlier replies or failed search",
+  );
+  assert.equal(kept.find((c) => c.channelId === "C4")?.unverified, undefined);
+  assert.equal(searchCalls.length, 4);
+  for (const call of searchCalls) {
+    assert.match(call.filters, /^from:<@UOWNER1> with:<@U[A-Z0-9]+> after:2026-12-08$/, "after:<day> uses configured America/Los_Angeles timezone (Dec 9 - 1d = Dec 8)");
+    assert.equal(call.response_format, "detailed");
+    assert.equal(call.include_context, false);
+  }
+
+  // 3. End-to-end run() passes configured non-host timeZone through to cross-room search
+  const runDir = mkdtempSync(join(tmpdir(), "pi-setup-brief-run-tz-"));
+  try {
+    mkdirSync(join(runDir, "_shared", "state"), { recursive: true });
+    mkdirSync(join(runDir, "chief-of-staff"), { recursive: true });
+    writeFileSync(
+      join(runDir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerName: "Alex",
+        ownerUserId: "UOWNER1",
+        selfDmChannelId: "D111",
+        morningBrief: { timeZone: "America/Los_Angeles", startHour: 9, catchupEndHour: 15 },
+      }),
+    );
+    writeFileSync(join(runDir, "_shared", "state", "slack-inbox.jsonl"), `${logLines.join("\n")}\n`);
+
+    const runSearchCalls = [];
+    const runEmitted = [];
+    await runMorningBrief({
+      botsRoot: runDir,
+      bot: { id: "chief-of-staff", dir: join(runDir, "chief-of-staff") },
+      // 2026-12-10T17:30:00Z == 2026-12-10 09:30 PST (inside 09:00-15:00 America/Los_Angeles window)
+      now: () => Date.parse("2026-12-10T17:30:00Z"),
+      state: {},
+      saveState: async () => {},
+      emit: (m) => runEmitted.push(m),
+      mcp: {
+        async call(tool, args) {
+          if (tool === "slack_search_public_and_private") runSearchCalls.push(args);
+          return mockMcp.call(tool, args);
+        },
+      },
+    });
+    assert.equal(runEmitted.length, 1);
+    assert.equal(runSearchCalls.length, 4);
+    assert.ok(
+      runSearchCalls.every((c) => c.filters.endsWith("after:2026-12-08")),
+      "run() propagates configured America/Los_Angeles timeZone into cross-room after:<day>",
+    );
+    assert.doesNotMatch(runEmitted[0], /Alice in #eng/);
+    assert.doesNotMatch(runEmitted[0], /Bob in #ops/);
+    assert.match(runEmitted[0], /Cara in #api/);
+    assert.match(runEmitted[0], /Dana in #infra/);
+  } finally {
+    rmSync(runDir, { recursive: true, force: true });
+  }
+});
+
+test("morning-brief: reads local MEMORY.md ## Active sections (zero Slack calls) within <4 KB bound and populates *Overnight progress*", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-brief-active-"));
+  try {
+    mkdirSync(join(dir, "_shared"), { recursive: true });
+    mkdirSync(join(dir, "chief-of-staff"), { recursive: true });
+    mkdirSync(join(dir, "backend-ops"), { recursive: true });
+    mkdirSync(join(dir, "frontend-ops"), { recursive: true });
+    mkdirSync(join(dir, "quiet-bot"), { recursive: true });
+    mkdirSync(join(dir, ".hidden-bot"), { recursive: true });
+
+    // _shared and .hidden must be ignored
+    writeFileSync(join(dir, "_shared", "MEMORY.md"), "## Active\n- Shared noise should not be read as a bot\n");
+    writeFileSync(join(dir, ".hidden-bot", "MEMORY.md"), "## Active\n- Hidden noise\n");
+
+    // Multi-bot active sections with CRLF, comment-only section, and large multi-byte UTF-8 body
+    writeFileSync(
+      join(dir, "backend-ops", "MEMORY.md"),
+      "## Active\r\n- Billing queue retry PR #42 ready for review.\r\n- Waiting on staging verification.\r\n\r\n## Durable facts & traps\r\n- Never auto-delete logs.\r\n",
+    );
+    writeFileSync(
+      join(dir, "chief-of-staff", "MEMORY.md"),
+      "## Active\n<!-- Setup agent: empty placeholder -->\n\n## Durable facts & traps\n- Keep hot memory small.\n",
+    );
+    writeFileSync(
+      join(dir, "frontend-ops", "MEMORY.md"),
+      `## Active\n- Launch checklist 🚀 ${"detail ".repeat(400)}\n## Cold topics\n- docs\n`,
+    );
+    writeFileSync(join(dir, "quiet-bot", "MEMORY.md"), "## Durable facts & traps\n- No Active section here.\n");
+
+    const active = readBotActiveSections(dir);
+    assert.match(active, /^- `backend-ops`:/m);
+    assert.match(active, /Billing queue retry PR #42 ready for review/);
+    assert.doesNotMatch(active, /Never auto-delete logs/, "stops cleanly at next ## heading");
+    assert.doesNotMatch(active, /Shared noise/, "ignores _shared");
+    assert.doesNotMatch(active, /Hidden noise/, "ignores hidden directories");
+    assert.doesNotMatch(active, /chief-of-staff/, "skips comment-only Active section");
+    assert.doesNotMatch(active, /quiet-bot/, "skips bots without ## Active");
+    assert.match(active, /- `frontend-ops`:/);
+    assert.match(active, /… \[truncated\]/, "caps oversized per-bot Active section cleanly");
+    const perBotBlocks = active.split(/(?=^- `)/m);
+    for (const block of perBotBlocks) {
+      assert.ok(
+        Buffer.byteLength(block.trimEnd(), "utf8") <= 1200,
+        `expected each serialized bot block (including header) <= 1200 bytes, got ${Buffer.byteLength(block.trimEnd(), "utf8")}`,
+      );
+    }
+    assert.ok(Buffer.byteLength(active, "utf8") < 4096, "combined active block stays strictly under 4 KB hot memory budget");
+
+    // Fleet-wide cap stays strictly <= maxTotalBytes even across many oversized bots with multi-byte UTF-8
+    const bigDir = mkdtempSync(join(tmpdir(), "pi-setup-brief-active-cap-"));
+    try {
+      for (let i = 0; i < 8; i++) {
+        mkdirSync(join(bigDir, `bot-${i}`), { recursive: true });
+        writeFileSync(join(bigDir, `bot-${i}`, "MEMORY.md"), `## Active\n- Effort ${i} 🔥 ${"αβγδε ".repeat(300)}\n`);
+      }
+      const capped = readBotActiveSections(bigDir);
+      assert.ok(Buffer.byteLength(capped, "utf8") <= 3600, `expected <= 3600 UTF-8 bytes, got ${Buffer.byteLength(capped, "utf8")}`);
+      assert.ok(capped.includes("- `bot-0`:"));
+    } finally {
+      rmSync(bigDir, { recursive: true, force: true });
+    }
+
+    // End-to-end run() wires local ## Active into prompt with ZERO MCP calls
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({ ownerName: "Alex", morningBrief: { timeZone: "UTC", startHour: 9, catchupEndHour: 15 } }),
+    );
+    let mcpCallCount = 0;
+    const emitted = [];
+    await runMorningBrief({
+      botsRoot: dir,
+      bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+      now: () => Date.parse("2026-12-10T09:05:00Z"),
+      state: {},
+      saveState: async () => {},
+      emit: (m) => emitted.push(m),
+      mcp: {
+        async call() {
+          mcpCallCount++;
+          return "";
+        },
+      },
+    });
+    assert.equal(mcpCallCount, 0, "reading bot MEMORY.md ## Active makes zero Slack/MCP calls");
+    assert.equal(emitted.length, 1);
+    assert.match(emitted[0], /Active efforts per bot.*zero extra Slack calls/);
+    assert.match(emitted[0], /Billing queue retry PR #42 ready for review/);
+    assert.match(emitted[0], /\*Overnight progress\*/);
+
+    // Without any active sections, prompt omits *Overnight progress* cleanly
+    const plainPrompt = buildMorningBriefPrompt(new Date("2026-12-10T09:05:00Z"), { timeZone: "UTC", ownerName: "Alex" });
+    assert.doesNotMatch(plainPrompt, /Active efforts per bot/);
+    assert.doesNotMatch(plainPrompt, /\*Overnight progress\*/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("safe-merge-retarget: parses PR URLs, retargets children via REST PATCH before atomic SHA-pinned PUT merge, supports dry-run and delete-branch, and aborts safely on errors", async () => {
+  assert.deepEqual(parsePrArg("https://github.com/example-org/billing-api/pull/42"), {
+    repo: "example-org/billing-api",
+    number: 42,
+  });
+  assert.throws(() => parsePrArg("not-a-pr-url"), /Invalid GitHub PR URL/);
+
+  // 1. Happy path: PATCH child PR strictly before PUT /merge with atomic head SHA pin + same-repo branch delete
+  const calls = [];
+  const makeGhApi = (overrides = {}) => async (endpoint, opts = {}) => {
+    calls.push({ endpoint, method: opts.method || "GET", fields: opts.fields || null });
+    if (endpoint === "repos/example-org/billing-api/pulls/42" && !opts.method) {
+      return {
+        number: 42,
+        state: "open",
+        draft: false,
+        html_url: "https://github.com/example-org/billing-api/pull/42",
+        head: { ref: "feat/stack-parent", sha: "abcdef1234567890", repo: { full_name: "example-org/billing-api" } },
+        base: { ref: "main" },
+        ...overrides.pr,
+      };
+    }
+    if (endpoint.startsWith("repos/example-org/billing-api/pulls?state=open&base=feat%2Fstack-parent")) {
+      return overrides.children ?? [
+        [
+          {
+            number: 43,
+            html_url: "https://github.com/example-org/billing-api/pull/43",
+            base: { ref: "feat/stack-parent" },
+          },
+        ],
+      ];
+    }
+    if (endpoint === "repos/example-org/billing-api/pulls/43" && opts.method === "PATCH") {
+      return overrides.patchChild
+        ? overrides.patchChild(opts)
+        : {
+            number: 43,
+            html_url: "https://github.com/example-org/billing-api/pull/43",
+            base: { ref: opts.fields.base },
+          };
+    }
+    if (endpoint === "repos/example-org/billing-api/pulls/42/merge" && opts.method === "PUT") {
+      return overrides.merge ?? { merged: true, sha: "9999999999999999" };
+    }
+    if (endpoint === "repos/example-org/billing-api/git/refs/heads/feat%2Fstack-parent" && opts.method === "DELETE") {
+      if (overrides.deleteThrows) throw new Error("Reference does not exist");
+      return null;
+    }
+    throw new Error(`Unexpected call: ${opts.method || "GET"} ${endpoint}`);
+  };
+
+  const merged = await safeMergeRetarget(
+    {
+      repo: "example-org/billing-api",
+      number: 42,
+      matchHeadCommit: "abcdef1234",
+      deleteBranch: true,
+    },
+    { ghApi: makeGhApi() },
+  );
+  assert.equal(merged.merged, true);
+  assert.equal(merged.mergeCommitSha, "9999999999999999");
+  assert.equal(merged.branchDeleted, true);
+  assert.equal(merged.retargetedChildren.length, 1);
+  assert.equal(merged.retargetedChildren[0].number, 43);
+  assert.equal(merged.retargetedChildren[0].newBase, "main");
+
+  const patchIdx = calls.findIndex((c) => c.method === "PATCH");
+  const mergeIdx = calls.findIndex((c) => c.method === "PUT");
+  const deleteIdx = calls.findIndex((c) => c.method === "DELETE");
+  assert.ok(patchIdx >= 0 && mergeIdx > patchIdx && deleteIdx > mergeIdx, "strict order: PATCH children -> PUT merge -> DELETE branch");
+  assert.equal(calls[mergeIdx].fields.sha, "abcdef1234567890");
+  assert.equal(calls[mergeIdx].fields.merge_method, "squash");
+
+  // 2. Dry run performs zero mutations (no PATCH, PUT, or DELETE)
+  calls.length = 0;
+  const dry = await safeMergeRetarget(
+    { repo: "example-org/billing-api", number: 42, dryRun: true, deleteBranch: true },
+    { ghApi: makeGhApi() },
+  );
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.retargetedChildren.length, 1);
+  assert.equal(dry.retargetedChildren[0].dryRun, true);
+  assert.equal(calls.some((c) => c.method !== "GET"), false, "dry-run makes zero write API calls");
+
+  // 3. Branch delete failure (e.g. GitHub auto-delete already ran) is non-fatal; fork head skips DELETE
+  const alreadyDeleted = await safeMergeRetarget(
+    { repo: "example-org/billing-api", number: 42, deleteBranch: true },
+    { ghApi: makeGhApi({ deleteThrows: true }) },
+  );
+  assert.equal(alreadyDeleted.merged, true);
+  assert.equal(alreadyDeleted.branchDeleted, false);
+
+  calls.length = 0;
+  const forkMerge = await safeMergeRetarget(
+    { repo: "example-org/billing-api", number: 42, deleteBranch: true, method: "rebase" },
+    {
+      ghApi: makeGhApi({
+        pr: { head: { ref: "feat/stack-parent", sha: "abcdef1234567890", repo: { full_name: "contributor/billing-api" } } },
+        children: [[]],
+      }),
+    },
+  );
+  assert.equal(forkMerge.merged, true);
+  assert.equal(forkMerge.branchDeleted, false);
+  assert.equal(calls.some((c) => c.method === "DELETE"), false, "never deletes head ref on external fork");
+
+  // 4. Negative / abort guards: invalid method, closed PR, draft PR, SHA mismatch, short SHA, failed child retarget, refused merge
+  await assert.rejects(
+    () => safeMergeRetarget({ repo: "example-org/billing-api", number: 42, method: "fast-forward" }, { ghApi: makeGhApi() }),
+    /Unsupported merge method/,
+  );
+  await assert.rejects(
+    () => safeMergeRetarget({ repo: "example-org/billing-api", number: 42 }, { ghApi: makeGhApi({ pr: { state: "closed" } }) }),
+    /is not open/,
+  );
+  await assert.rejects(
+    () => safeMergeRetarget({ repo: "example-org/billing-api", number: 42 }, { ghApi: makeGhApi({ pr: { draft: true } }) }),
+    /still a draft/,
+  );
+
+  calls.length = 0;
+  await assert.rejects(
+    () => safeMergeRetarget({ repo: "example-org/billing-api", number: 42, matchHeadCommit: "0000000" }, { ghApi: makeGhApi() }),
+    /Head SHA mismatch/,
+  );
+  await assert.rejects(
+    () => safeMergeRetarget({ repo: "example-org/billing-api", number: 42, matchHeadCommit: "abc" }, { ghApi: makeGhApi() }),
+    /Head SHA mismatch/,
+  );
+  await assert.rejects(
+    () =>
+      safeMergeRetarget(
+        { repo: "example-org/billing-api", number: 42 },
+        { ghApi: makeGhApi({ patchChild: () => ({ number: 43, base: { ref: "feat/stack-parent" } }) }) },
+      ),
+    /Failed to verify retarget/,
+  );
+  assert.equal(calls.some((c) => c.method === "PUT"), false, "aborted runs must never call PUT /merge");
+
+  await assert.rejects(
+    () =>
+      safeMergeRetarget(
+        { repo: "example-org/billing-api", number: 42 },
+        { ghApi: makeGhApi({ children: [[]], merge: { merged: false, message: "Pull Request is not mergeable" } }) },
+      ),
+    /GitHub refused merge/,
   );
 });
 

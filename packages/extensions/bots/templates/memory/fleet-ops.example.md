@@ -46,6 +46,7 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
 - `pr-watch` automatically discovers each repo's required status checks from GitHub Rulesets (cached 6h per `<repo>:<base>`, with classic branch-protection fallback and optional manual `requiredChecks` override) — so slow optional checks never stall `ci_green` or `ready_to_merge`.
 - `ready_to_merge` fires only when `OPEN` + `APPROVED` + `MERGEABLE` (no conflicts/draft) + required checks green (including on cold start when `on` includes `"ready_to_merge"` or `emitIfAlreadyReady: true`).
 - Default `autoUnsubscribeOn` is `["merged", "closed"]`; add `"ready_to_merge"` or `"approved"` for one-shot watches.
+- **Safe stacked-PR merging (`safe-merge-retarget.mjs`, never `gh pr edit`):** Run `node ~/.pi/agent/bots/_shared/safe-merge-retarget.mjs <pr-url> --match-head-commit <sha>` (optional `--method squash|merge|rebase`, `--delete-branch`, `--dry-run`) to retarget every open child PR via GitHub REST `PATCH` and verify each moved strictly before merging the parent via REST `PUT` with atomic `sha` pinning.
 
 ## Muting Slack, per-thread takeovers & reading Slack history
 
@@ -64,8 +65,16 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
   - `startHour` / `catchupEndHour`: morning fire window (defaults to `9`–`15`, firing at most once per calendar day)
   - `includeGitHubPrs`: set `false` on machines without `gh` CLI (defaults to `true`)
   - `extraChecks`: optional strings appended to the brief's checklist (for example, your issue tracker)
-- When `ownerUserId` and Slack MCP are available, `morning-brief.mjs` deterministically pre-verifies overnight `slack-inbox.jsonl` candidates via `slack_read_thread` / `slack_read_channel` and drops already-answered threads/DMs before waking the LLM (retaining saved reminders and marking failed lookups `[answered-check failed]`).
+- When `ownerUserId` and Slack MCP are available, `morning-brief.mjs` deterministically pre-verifies overnight `slack-inbox.jsonl` candidates via `slack_read_thread`, `slack_read_channel`, and a lightweight cross-room *"answered elsewhere"* search (`from:<@owner> with:<@sender> after:<day>` resolved in the configured `timeZone`) to drop already-answered threads/DMs before waking the LLM (retaining saved reminders and failing safe on lookup errors).
+- Also reads each bot's local `<bot>/MEMORY.md` `## Active` section (zero extra Slack calls, safely bounded per bot and under the `<4 KB` hot memory contract) to populate a crisp `*Overnight progress*` section when active efforts exist.
 - Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured, or directly in the Pi bot tab when Slack is not configured.
+
+## Checking fleet watch health (`watch-health.mjs`)
+
+- Run `node ~/.pi/agent/bots/_shared/watch-health.mjs` (or add `--json` / `--bots-root <dir>`) for a read-only summary across every bot and shared poller:
+  - Auto-discovers every per-bot `<kind>-watches.json` file (such as `pr-watches.json`, `slack-watches.json`, or any custom watch file you add) along with its `state/trigger-<kind>-watch.json` tick age, error streak, and paused status.
+  - Auto-discovers shared trigger states under `_shared/state/*-state.json` (such as `slack-inbox` and `slack-self-dm`, falling back to `lease-<id>.meta.json` when needed).
+  - Surfaces malformed watch/state JSON (`INVALID_JSON`) and any paused or erroring non-watch triggers explicitly without modifying any files.
 
 ## Designing triggers & monitors (token efficiency)
 
