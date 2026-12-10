@@ -2,7 +2,7 @@
   {
     "id": "memory-prune",
     "name": "Weekly memory prune",
-    "usage": "Weekly zero-token memory hygiene; wakes when MEMORY.md or memory/*.md changed or when hot MEMORY.md exceeds 4 KB / 60 lines.",
+    "usage": "Weekly zero-token memory hygiene; wakes when MEMORY.md or memory/*.md changed, hot MEMORY.md exceeds 4 KB / 60 lines, or (coordinator-only, report-only) _shared/INSTRUCTIONS.md > 9 KB or <bot>/INSTRUCTIONS.md > 2 KB.",
     "kind": "script",
     "cron": "0 18 * * 0",
     "scriptPath": "memory-prune.mjs",

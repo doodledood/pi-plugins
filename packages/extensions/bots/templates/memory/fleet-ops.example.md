@@ -3,7 +3,7 @@
 <!-- Setup agent: copy to ~/.pi/agent/bots/_shared/memory/fleet-ops.md, replace D_YOUR_SELF_DM_CHANNEL_ID
      (or delete Slack/PR sections the user does not use), and remove this comment. -->
 
-Read on demand when adding/removing watches, muting Slack threads, checking Slack logs, configuring the morning brief, designing triggers, or creating/retiring bots.
+Read on demand when adding/removing watches, muting Slack threads, checking Slack logs, configuring the morning brief or biweekly calibration retro, checking fleet watch health, designing triggers, or creating/retiring bots.
 
 ## Watching Slack threads/channels (`slack-watches.json`)
 
@@ -68,6 +68,18 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
 - When `ownerUserId` and Slack MCP are available, `morning-brief.mjs` deterministically pre-verifies overnight `slack-inbox.jsonl` candidates via `slack_read_thread`, `slack_read_channel`, and a lightweight cross-room *"answered elsewhere"* search (`from:<@owner> with:<@sender> after:<day>` resolved in the configured `timeZone`) to drop already-answered threads/DMs before waking the LLM (retaining saved reminders and failing safe on lookup errors).
 - Also reads each bot's local `<bot>/MEMORY.md` `## Active` section (zero extra Slack calls, safely bounded per bot and under the `<4 KB` hot memory contract) to populate a crisp `*Overnight progress*` section when active efforts exist.
 - Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured, or directly in the Pi bot tab when Slack is not configured.
+
+## Biweekly calibration retro (`biweekly-calibration-retro.mjs`)
+
+- Install `biweekly-calibration-retro.mjs` as an optional **bot-local** trigger on your coordinator bot (default `chief-of-staff`) rather than in shared `_shared/triggers.json`, polling every 30 minutes (`intervalMs: 1800000`).
+- Configure schedule and thresholds under optional `"calibrationRetro"` in `_shared/slack-inbox.config.json`:
+  - `timeZone`: IANA timezone (empty = falls back to `morningBrief.timeZone`, then host local timezone)
+  - `workdays`: array of weekday numbers `0` (Sun) through `6` (Sat); defaults to `morningBrief.workdays` or `[1, 2, 3, 4, 5]` (Mon–Fri)
+  - `startHour`: earliest local hour to run (default `12`)
+  - `cadenceDays`: minimum days between retros (default `14`)
+  - `minSteeringTurns`: minimum captured real owner turns required to wake when there are zero trigger issues (default `5`)
+- Pre-extracts recent real owner steering turns (direct turns + authentic Slack self-DM follow-ups, filtering synthetic `[Trigger ...]`, `[Bot message ...]`, `[Worker ...]`, and compaction notices) across all bots' top-level `session/*.jsonl` files plus trigger error streaks into `<coordinator>/state/calibration-retro-input.md` (bounded to the latest 45 turns).
+- Stays silent at zero tokens below threshold (`turns < minSteeringTurns` and `0` trigger issues). When signal meets threshold, wakes a read-only local `bot_session` worker (`/figure-out --autonomous` when available) to propose no more than 5 concrete yes/no upgrades (strictly propose-only — never edits instructions, rules, or principles automatically).
 
 ## Checking fleet watch health (`watch-health.mjs`)
 
