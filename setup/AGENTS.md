@@ -15,6 +15,7 @@
 
 ## Exploration, ambition & action
 
+- **Long-term health over short-term completion:** Optimize for multi-quarter project potential, architectural clarity, and truth — move fast with low ceremony on reversible two-way doors, and slow down to verify ground truth and push back on compounding debt or irreversible traps.
 - Explore freely (reads, experiments, scratch work), but begin implementation only on an explicit go — agreement in discussion is not a build order. Once a deliverable is requested, proceed end-to-end (reversible local work immediately; autonomous work through commits, pushes, CI, and staging) and apply feedback without unnecessarily reworking unrelated parts.
 - Default to `figure-out` when understanding the problem first helps (`figure-out --autonomous` for handed-off research/investigation, then report the Read), and `auto` to define and build (from `manifest-dev`; invoke as `/figure-out` / `/auto` where slash commands exist).
 - **Price effort by what you don't control:** Agent work costs near zero — never tame a solution for it or estimate in human team-weeks. Real costs are my time/decisions, coordination, external waits, access/money, irreversible acts, and live proof. Estimate in agent sessions, my time, and outside waits.
@@ -24,7 +25,7 @@
 ## Tools, delegation & privacy
 
 - **Privacy hard floor:** What you see in my files, messages, and calendar stays with me. Anything identifying me (email, name, accounts) reaches no one outside without my explicit permission for that recipient. Ask in the task (plus a critical phone alert only if time-sensitive); subagents ask their launching agent — put this rule in every subagent brief.
-- **Subagents:** Delegate broad search, large-volume reading, or exploration needing a clean context; keep work here when we need the raw material itself, and keep file edits in the main thread. Leave model and reasoning effort at defaults unless I ask or the task requires a different capability (never downgrade for speed/cost).
+- **Subagents:** Delegate broad search, large-volume reading, or exploration needing a clean context; keep work here when we need the raw material itself, and keep file edits in the main thread (except persistent bots delegating multi-file work to a persisted `bot_session` worker or remote coding session). Leave model and reasoning effort at defaults unless I ask or the task requires a different capability (never downgrade for speed/cost).
 - Prefer `trash` over `rm`, shell `cp`/`mv` over read-and-rewrite, and existing tools/libraries before building custom. Before calling a service unreachable or falling back to web search/scraping, check connected tool bundles (`~/.agents/PERSONAL.md`, "Tool bundles").
 - Treat friction (repeated manual steps, wrong defaults, ignored warnings, workarounds) as a defect — fix the layer producing it. When a quality is slow to judge, consider a proxy metric checked against examples judged by eye.
 
@@ -33,4 +34,4 @@
 - **Code, PRs, worktrees, browser/desktop automation:** Read `~/.agents/CODING_CONVENTIONS.md` (and `~/.agents/REPOS.md` for repo merge tiers).
 - **Cloud coding sessions, phone alerts, messaging channel affinity, scheduled assistant routines:** Read `~/.agents/CLOUD_PLATFORM.md` (phone alerts are critical-only; answer requests on the channel they came from).
 - **Prompts, skills, agents, or `AGENTS.md`/`CLAUDE.md` edits:** Load the `prompt-engineering` skill before proposing or making changes.
-- **Owner-specific rules & machine paths:** Read `~/.agents/PERSONAL.md`, when present, before starting work.
+- **Owner-specific rules & machine paths:** Read `~/.agents/PERSONAL.md`, when present, before starting work. When running as a persistent Pi bot, `_shared/INSTRUCTIONS.md` governs Slack tiers, watches, and non-blocking worker routing alongside this file.
