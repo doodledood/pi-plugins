@@ -7,6 +7,6 @@
 - **Slack router (`slack-inbox`):** *(Remove if Slack is unused.)* Saved-for-later reminders (`usernoted` `"saved"`) log silently to `_shared/state/slack-inbox.jsonl` for morning-brief pickup instead of firing immediate wakes.
 
 ## Cold topics
-- `memory/fleet-ops.md` — schemas and playbooks for `slack-watches.json`, `pr-watches.json`, `slack-muted.json`, `slack-inbox.jsonl`, `morning-brief.mjs`, zero-token trigger design, and creating/retiring bots.
+- `memory/fleet-ops.md` — schemas and playbooks for `slack-watches.json`, `pr-watches.json`, `slack-muted.json`, `slack-inbox.jsonl`, `morning-brief.mjs`, `biweekly-calibration-retro.mjs`, `watch-health.mjs`, zero-token trigger design, and creating/retiring bots.
 - `memory/people.md` (and linked `memory/people/<slug>.md`) — shared people and audience directory (Eng vs non-Eng vs External, Slack/DM/GitHub IDs, communication notes); read before messaging or drafting and update with verified facts.
 - `memory/glossary.md` — shared glossary of repos, services, acronyms, and projects; read on demand and add newly encountered terms.

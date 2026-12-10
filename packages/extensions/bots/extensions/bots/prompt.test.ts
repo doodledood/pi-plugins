@@ -42,6 +42,9 @@ test("prompt snapshot includes base guidance, editable _shared/INSTRUCTIONS.md, 
     assert.match(snap1.sectionText, /edited freely by the owner or authorized bots/);
     assert.match(snap1.sectionText, /bot_session stop/i);
     assert.match(snap1.sectionText, /Owner-directed launches — launch first, don't pre-investigate/i);
+    assert.match(snap1.sectionText, /complementary bionic extension of the owner, not a mirror/i);
+    assert.match(snap1.sectionText, /Self-calibrate and earn wider autonomy/i);
+    assert.match(snap1.sectionText, /widening permissions silently/i);
     assert.match(snap1.sectionText, /premise and deletion pass/i);
     assert.match(snap1.sectionText, /<4 KB and ~40–60 lines max/i);
     assert.match(snap1.sectionText, /explicit scope boundaries/i);
