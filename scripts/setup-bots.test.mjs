@@ -1034,6 +1034,7 @@ test("slack-watch: renders typed scope, outOfScope, escalateWhen and co-owner br
     assert.match(typedBlock, /Note: Short informational note\./);
     assert.doesNotMatch(plainBlock, /\n(?:Scope|Out of scope|Escalate when):/);
     assert.match(emitted[0], /Verify premise, live code\/state, and watch scope/);
+    assert.match(emitted[0], /plain English for PM\/CX\/QA/);
     assert.match(emitted[0], /run a deletion pass before launching code/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
