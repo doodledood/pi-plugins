@@ -1487,3 +1487,247 @@ test("/bots highlights interrupted workers distinctly from stopped across list, 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Enforces docs/adr/20261210-self-healing-trigger-backoff.md
+test("/bots renders honest [backoff: N errors, retry in Xm] and [paused: N errors] across Detail and Shared Triggers tabs at 56/60/100/140 cols, short panes, disabled guards, and u unpause", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-ui-backoff-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+  const store = new BotStore(agentDir, () => nowMs);
+  const locks = new BotLockManager({ instanceId: "ui-backoff", now: () => nowMs });
+  store.writeSharedTriggers([
+    { id: "slack-watch", kind: "script", enabled: true, intervalMs: 120_000, scriptPath: "slack-watch.mjs" },
+    { id: "disabled-shared", kind: "script", enabled: false, intervalMs: 60_000, scriptPath: "disabled.mjs" },
+  ]);
+  store.createBot({ id: "ops", name: "Ops", role: "Primary", cwd: workspace });
+  store.createBot({ id: "feature-checkout-orchestrator", name: "Checkout", role: "Long-ID sibling", cwd: workspace });
+
+  store.mutateBotConfig("ops", (cfg) => {
+    cfg.triggers.push(
+      { id: "one-shot", kind: "once", enabled: true, runAt: "2026-12-10T11:00:00.000Z", prompt: "Once" },
+      { id: "off-trig", kind: "interval", enabled: false, intervalMs: 60_000, prompt: "Disabled" },
+      { id: "github-pr-merge-readiness", kind: "script", enabled: true, intervalMs: 90 * 60_000, scriptPath: "pr.mjs" },
+    );
+    return { config: cfg, result: undefined };
+  });
+
+  store.writeTriggerState("ops", "slack-watch", {
+    schemaVersion: 1,
+    errorStreak: 5,
+    pausedForErrors: true,
+    backoffAttempt: 1,
+    nextRetryAt: new Date(nowMs + 15 * 60_000).toISOString(),
+    lastError: "VPN timeout",
+    history: [],
+  });
+  store.writeTriggerState("ops", "one-shot", {
+    schemaVersion: 1,
+    errorStreak: 3,
+    pausedForErrors: true,
+    lastError: "delivery failed",
+    history: [],
+  });
+  store.writeTriggerState("ops", "off-trig", {
+    schemaVersion: 1,
+    errorStreak: 5,
+    pausedForErrors: true,
+    nextRetryAt: new Date(nowMs + 15 * 60_000).toISOString(),
+    lastError: "stale error must hide on disabled trigger",
+    history: [],
+  });
+  store.writeTriggerState("ops", "disabled-shared", {
+    schemaVersion: 1,
+    errorStreak: 5,
+    pausedForErrors: true,
+    lastError: "stale shared error must hide",
+    history: [],
+  });
+  store.writeTriggerState("ops", "github-pr-merge-readiness", {
+    schemaVersion: 1,
+    errorStreak: 12,
+    pausedForErrors: true,
+    backoffAttempt: 3,
+    nextRetryAt: new Date(nowMs + 90 * 60_000).toISOString(),
+    history: [],
+  });
+  store.writeTriggerState("feature-checkout-orchestrator", "slack-watch", {
+    schemaVersion: 1,
+    errorStreak: 6,
+    pausedForErrors: true,
+    backoffAttempt: 2,
+    nextRetryAt: new Date(nowMs + 12 * 60_000).toISOString(),
+    history: [],
+  });
+
+  let activeBot: string | undefined = "ops";
+  let reloaded = 0;
+  const handle: BotCommandsHandle = {
+    store,
+    locks,
+    now: () => nowMs,
+    getActiveBotId: () => activeBot,
+    getTriggerScheduler: () => ({ reload: () => { reloaded++; } }) as any,
+    getWorkerSupervisor: () => undefined,
+    notify: () => {},
+    refreshStatusBadge: () => {},
+  };
+
+  try {
+    const snap = buildPanelSnapshot(handle);
+    // Disabled off-trig and disabled-shared must NOT inflate pausedTriggerCount (only 3 enabled triggers are paused/backing off).
+    assert.equal(snap.bots.find((b) => b.config.id === "ops")?.pausedTriggerCount, 3);
+
+    for (const width of [56, 60, 100, 140]) {
+      const fired: BotsPanelAction[] = [];
+      const panel = new BotsPanel(
+        () => buildPanelSnapshot(handle),
+        async (a) => {
+          fired.push(a);
+        },
+        () => {},
+        ansiPaint,
+        () => {},
+        32,
+      );
+      // Select ops (index 1 alphabetically after feature-checkout-orchestrator)
+      panel.handleInput("j");
+      panel.handleInput("i"); // detail -> triggers
+      const detailLines = panel.render(width);
+      assertValidAnsiAndWidth(detailLines, width, `backoff-detail@${width}`);
+      const detailPlain = stripControlChars(detailLines.join("\n"));
+      assert.match(detailPlain, /\[backoff: 5 errors, retry in 15m\]/, `detail triggers must show full unclipped backoff badge at ${width} cols`);
+      assert.match(detailPlain, /\[backoff: 12 errors, retry in 1h30m\]/, `long duration badge must never clip at ${width} cols`);
+      assert.match(detailPlain, /\[paused: 3 errors\]/, `detail triggers must show paused for one-shot at ${width} cols`);
+      assert.match(detailPlain, /off-trig.*off/, `disabled trigger must show off even with stale pausedForErrors at ${width} cols`);
+      assert.doesNotMatch(detailPlain, /stale error must hide|stale shared error must hide/, `disabled triggers must not show red err: lines at ${width} cols`);
+      assert.doesNotMatch(detailPlain, /script ·…|script · ev…|script…/, `must not render truncated metadata stubs at ${width} cols`);
+      assert.match(detailLines.join("\n"), /\x1b\[31m\[backoff: 5 errors, retry in 15m\]\x1b\[39m/, "backoff badge renders in error ANSI color");
+
+      // Pressing t on disabled shared trigger with stale pausedForErrors must NOT dispatch unpause_trigger!
+      panel.handleInput("j"); // off-trig
+      panel.handleInput("j"); // github-pr-merge-readiness
+      panel.handleInput("j"); // slack-watch
+      panel.handleInput("j"); // disabled-shared
+      panel.handleInput("t");
+      assert.equal(fired.length, 0, "t on disabled shared trigger with stale error state must show guidance instead of unpause_trigger");
+
+      // Shared triggers tab surfaces backoff state across mixed/multi-bot consumers AND offers u unpause!
+      panel.handleInput("s");
+      const sharedLines = panel.render(width);
+      assertValidAnsiAndWidth(sharedLines, width, `backoff-shared@${width}`);
+      const sharedPlain = stripControlChars(sharedLines.join("\n"));
+      assert.match(sharedPlain, /\[backoff: 5 errors, retry in 15m \(\+1 other\)\]/, `shared triggers tab must show full badge at ${width} cols`);
+      assert.match(sharedPlain, /u unpause/, `shared triggers footer must offer u unpause at ${width} cols`);
+      panel.handleInput("u");
+      assert.deepEqual(fired, [{ kind: "unpause_shared_trigger", triggerId: "slack-watch" }]);
+      await new Promise((r) => setImmediate(r));
+    }
+
+    // Non-bot observer view with long bot ID at 56/60 cols AND tight 14-row split pane with 3-line wrapped error notice:
+    // badge must wrap cleanly (keeping `(+1 other)]` intact) and NEVER vanish under tight height!
+    activeBot = undefined;
+    for (const width of [56, 60]) {
+      const tightPanel = new BotsPanel(
+        () => ({
+          ...buildPanelSnapshot(handle),
+          notice: {
+            level: "error" as const,
+            text: "Invalid bot.json for broken-bot: Unexpected token } in JSON at position 42 while reading configuration file",
+          },
+        }),
+        async () => {},
+        () => {},
+        ansiPaint,
+        () => {},
+        14,
+      );
+      tightPanel.handleInput("s");
+      tightPanel.handleInput("\t"); // shared -> triggers
+      const tightLines = tightPanel.render(width);
+      assertValidAnsiAndWidth(tightLines, width, `backoff-shared-tight@${width}x14`);
+      assert.ok(tightLines.length <= 14);
+      const tightPlain = stripControlChars(tightLines.join(" "));
+      assert.match(tightPlain, /slack-watch/, `selected trigger visible at ${width}x14`);
+      assert.match(tightPlain, /\[backoff: 6 errors, retry in 12m/, `backoff badge must never be starved out at ${width}x14`);
+      assert.match(tightPlain, /feature-checkout-orchestrator.*\(\+1 other\)\]/, `full wrapped multi-bot badge stays intact at ${width}x14`);
+      assert.match(tightPlain, /esc back/, `pinned footer stays visible at ${width}x14`);
+
+      // Shared -> Rules in compact 14-row height must still show Default/Self-edit policy state!
+      tightPanel.handleInput("\t");
+      const compactRulesPlain = stripControlChars(tightPanel.render(width).join("\n"));
+      assert.match(compactRulesPlain, /Default: allow · Self-edit: off/, `compact Shared -> Rules must preserve live policy line at ${width}x14`);
+
+      // Boundary split heights (maxRows=12 on Detail -> Triggers, maxRows=11 on Shared -> Triggers) with 1-line feedback
+      // must drop the blank spacer above footer rather than hiding or slicing the selected trigger's backoff badge!
+      const boundaryDetail = new BotsPanel(
+        () => ({
+          ...buildPanelSnapshot(handle),
+          notice: { level: "info" as const, text: "ops: inherit shared triggers -> yes." },
+        }),
+        async () => {},
+        () => {},
+        ansiPaint,
+        () => {},
+        12,
+      );
+      boundaryDetail.handleInput("j"); // ops
+      boundaryDetail.handleInput("i"); // detail -> triggers
+      boundaryDetail.handleInput("j"); // off-trig
+      boundaryDetail.handleInput("j"); // github-pr-merge-readiness (stacked badge at 56/60 cols)
+      const boundaryDetailLines = boundaryDetail.render(width);
+      assertValidAnsiAndWidth(boundaryDetailLines, width, `boundary-detail@${width}x12`);
+      assert.ok(boundaryDetailLines.length <= 12);
+      const boundaryDetailPlain = stripControlChars(boundaryDetailLines.join(" "));
+      assert.match(boundaryDetailPlain, /github-pr-merge-readiness/, `selected trigger visible at ${width}x12`);
+      assert.match(boundaryDetailPlain, /\[backoff: 12 errors, retry in 1h30m\]/, `backoff badge must not be starved by footer blank at ${width}x12`);
+      assert.match(boundaryDetailPlain, /esc back/, `footer pinned at ${width}x12`);
+
+      const boundaryShared = new BotsPanel(
+        () => ({
+          ...buildPanelSnapshot(handle),
+          notice: { level: "info" as const, text: "ops: inherit shared triggers -> yes." },
+        }),
+        async () => {},
+        () => {},
+        ansiPaint,
+        () => {},
+        11,
+      );
+      boundaryShared.handleInput("s");
+      boundaryShared.handleInput("\t"); // shared -> triggers
+      const boundarySharedLines = boundaryShared.render(width);
+      assertValidAnsiAndWidth(boundarySharedLines, width, `boundary-shared@${width}x11`);
+      assert.ok(boundarySharedLines.length <= 11);
+      const boundarySharedPlain = stripControlChars(boundarySharedLines.join(" "));
+      assert.match(boundarySharedPlain, /feature-checkout-orchestrator.*\(\+1 other\)\]/, `2-line wrapped badge stays intact at ${width}x11`);
+      assert.match(boundarySharedPlain, /esc back/, `footer pinned at ${width}x11`);
+    }
+
+    // Full height non-bot observer at 60 cols keeps `(+1 other)]` unclipped across wrapped lines!
+    const fullObserver = new BotsPanel(() => buildPanelSnapshot(handle), async () => {}, () => {}, ansiPaint, () => {}, 24);
+    fullObserver.handleInput("s");
+    fullObserver.handleInput("\t");
+    const obsPlain = stripControlChars(fullObserver.render(60).join(" "));
+    assert.match(obsPlain, /\(\+1 other\)\]/, "long multi-bot badge must wrap instead of clipping (+1 other)]");
+
+    // executePanelAction("unpause_shared_trigger") resets backoff across ALL inheriting bots without disabling the trigger!
+    activeBot = "ops";
+    const unpauseRes = await executePanelAction(
+      handle,
+      { kind: "unpause_shared_trigger", triggerId: "slack-watch" },
+      { cwd: workspace, hasUI: true } as any,
+      async (fn) => await fn(),
+    );
+    assert.match(unpauseRes.feedback?.text ?? "", /Unpaused shared trigger "slack-watch" across 2 bots/);
+    assert.equal(store.readSharedTriggers().find((t) => t.id === "slack-watch")?.enabled, true, "unpause_shared_trigger must not disable trigger");
+    assert.equal(store.readTriggerState("ops", "slack-watch").pausedForErrors, false);
+    assert.equal(store.readTriggerState("feature-checkout-orchestrator", "slack-watch").pausedForErrors, false);
+    assert.equal(reloaded, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

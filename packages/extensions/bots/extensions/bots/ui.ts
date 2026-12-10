@@ -4,6 +4,9 @@
 // and every rendered line fits strictly within `width` cells using ANSI-safe truncation.
 import { type Component, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
+  formatSharedTriggerErrorBadge,
+  formatTriggerErrorBadge,
+  selectSharedTriggerConsumers,
   stripControlChars,
   type BotConfig,
   type BotTrigger,
@@ -300,6 +303,7 @@ export interface BotsPanelSnapshot {
   bots: PanelBotItem[];
   sharedRules: SharedRulesFile;
   sharedTriggers: BotTrigger[];
+  nowMs?: number;
   activeBotId?: string;
   notice?: { level: "info" | "warning" | "error"; text: string };
 }
@@ -321,6 +325,7 @@ export type BotsPanelAction =
   | { kind: "toggle_trigger"; botId: string; triggerId: string; enabled: boolean }
   | { kind: "unpause_trigger"; botId: string; triggerId: string }
   | { kind: "toggle_shared_trigger"; triggerId: string; enabled: boolean }
+  | { kind: "unpause_shared_trigger"; triggerId: string }
   | { kind: "remove_shared_trigger"; triggerId: string }
   | { kind: "toggle_inherit_shared_triggers"; botId: string; enabled: boolean }
   | { kind: "run_trigger"; botId: string; triggerId: string }
@@ -338,6 +343,8 @@ interface ScrollBlock {
   selected: boolean;
   /** Non-selectable chrome blocks (placeholders, section headings) set `countable: false` so ↑/↓ N more counts only selectable items. */
   countable?: boolean;
+  /** Minimum rows required to display this block's primary label + full status badge when selected under tight heights. */
+  essentialLines?: number;
 }
 
 interface PanelLayout {
@@ -612,6 +619,16 @@ export class BotsPanel implements Component {
           this.run({ kind: "toggle_shared_trigger", triggerId: selected.id, enabled: !selected.enabled });
           return;
         }
+        if (data === "u" && selected && selected.enabled) {
+          const hasPausedConsumer = this.sharedTriggerConsumersFor(selected.id).some((c) => Boolean(c.state.pausedForErrors));
+          if (hasPausedConsumer) {
+            this.run({ kind: "unpause_shared_trigger", triggerId: selected.id });
+          } else {
+            this.inlineFeedback = { level: "info", text: `Shared trigger "${selected.id}" is not currently in error backoff.` };
+            this.requestRender();
+          }
+          return;
+        }
         if (data === "x" && selected) {
           this.run({ kind: "remove_shared_trigger", triggerId: selected.id });
           return;
@@ -783,7 +800,7 @@ export class BotsPanel implements Component {
           const trig = entry.trigger;
           const st = bot.triggerStates[trig.id];
           if (entry.source === "shared") {
-            if (st?.pausedForErrors) {
+            if (trig.enabled && st?.pausedForErrors) {
               this.run({ kind: "unpause_trigger", botId: bot.config.id, triggerId: trig.id });
             } else {
               this.inlineFeedback = {
@@ -794,8 +811,8 @@ export class BotsPanel implements Component {
             }
             return;
           }
-          // If paused due to errors, pressing `t` immediately unpauses and clears the error streak.
-          const nextEnabled = st?.pausedForErrors ? true : !trig.enabled;
+          // If enabled and paused due to errors, pressing `t` immediately unpauses and clears the error streak.
+          const nextEnabled = trig.enabled && st?.pausedForErrors ? true : !trig.enabled;
           this.run({ kind: "toggle_trigger", botId: bot.config.id, triggerId: trig.id, enabled: nextEnabled });
           return;
         }
@@ -910,24 +927,34 @@ export class BotsPanel implements Component {
         : this.mode === "confirm-unlink-worker"
           ? this.buildConfirmUnlinkWorker(inner)
           : this.mode === "shared"
-            ? this.buildShared(inner)
+            ? this.buildShared(inner, maxBodyRows)
             : this.mode === "detail"
               ? this.buildDetail(inner, maxBodyRows)
               : this.buildList(inner);
 
+    const selectedBlock = layout.blocks?.find((b) => b.selected);
+    const selectedBlockLines = selectedBlock?.lines.length ?? 1;
     const rawFooter = layout.footer;
     const footerWithBlank = rawFooter.length > 0 ? ["", ...rawFooter] : [];
+    const desiredMinMiddle = selectedBlock?.essentialLines ?? (selectedBlockLines >= 2 ? 2 : 1);
+    const minFeedbackRows = feedback ? 1 : 0;
     const useFooterBlank =
-      footerWithBlank.length > 0 && layout.header.length + footerWithBlank.length + 1 <= maxBodyRows;
+      footerWithBlank.length > 0 &&
+      layout.header.length + footerWithBlank.length + desiredMinMiddle + minFeedbackRows <= maxBodyRows;
     const footerBlock = useFooterBlank ? footerWithBlank : rawFooter;
 
     // Reserve footer first so esc back/close can never be sliced off even on 18-row split panes,
-    // and keep at least 1 middle row whenever possible.
+    // and keep enough middle rows for the selected item's primary line + full status badge whenever possible.
     const maxHeaderRows = Math.max(1, maxBodyRows - footerBlock.length - (maxBodyRows - footerBlock.length >= 2 ? 1 : 0));
     const keptHeader = layout.header.length <= maxHeaderRows ? layout.header : layout.header.slice(0, maxHeaderRows);
 
     const availableForMiddleAndFeedback = Math.max(0, maxBodyRows - keptHeader.length - footerBlock.length);
-    const minMiddleRows = availableForMiddleAndFeedback >= 1 ? 1 : 0;
+    const minMiddleRows =
+      availableForMiddleAndFeedback === 0
+        ? 0
+        : feedback
+          ? Math.min(desiredMinMiddle, Math.max(1, availableForMiddleAndFeedback - 1))
+          : Math.min(desiredMinMiddle, availableForMiddleAndFeedback);
     const maxFeedbackRows = Math.max(0, availableForMiddleAndFeedback - minMiddleRows);
     let boundedFeedback: string[] = [];
     if (feedback && maxFeedbackRows > 0) {
@@ -1194,8 +1221,11 @@ export class BotsPanel implements Component {
         };
       }
       const selectedEntry = bot.effectiveTriggers[this.detailItemIdx];
-      const selectedPaused = selectedEntry ? Boolean(bot.triggerStates[selectedEntry.trigger.id]?.pausedForErrors) : false;
+      const selectedPaused = selectedEntry
+        ? Boolean(selectedEntry.trigger.enabled && bot.triggerStates[selectedEntry.trigger.id]?.pausedForErrors)
+        : false;
       const selectedShared = selectedEntry?.source === "shared";
+      const nowMs = this.snapshot.nowMs ?? Date.now();
 
       const blocks: ScrollBlock[] = bot.effectiveTriggers.map((entry, idx) => {
         const t = entry.trigger;
@@ -1210,39 +1240,53 @@ export class BotsPanel implements Component {
               : t.kind === "once"
                 ? t.runAt
                 : t.cron ?? formatIntervalHuman(t.intervalMs!);
-        const badgeColor: PaintColor = st?.pausedForErrors ? "error" : t.enabled ? "success" : "muted";
-        const badgeText = st?.pausedForErrors ? `paused (${st.errorStreak}!)` : t.enabled ? "on" : "off";
+        const errorBadge = t.enabled && st ? formatTriggerErrorBadge(t, st, nowMs) : undefined;
+        const badgeColor: PaintColor = !t.enabled ? "muted" : errorBadge ? "error" : "success";
+        const badgeText = !t.enabled ? "off" : errorBadge ? `[${errorBadge}]` : "on";
         const originTag = entry.source === "shared" ? "(shared)" : entry.overridesShared ? "(override)" : "(bot)";
         const originColor: PaintColor = entry.source === "shared" ? "dim" : "muted";
+        const idColor: PaintColor = selected ? "text" : !t.enabled ? "muted" : "text";
+        const paintId = (raw: string) =>
+          selected ? this.paint.bold(this.paint.fg(idColor, raw)) : this.paint.fg(idColor, raw);
         const metaPart = `${t.kind} · ${sched}${t.fleetLease ? " · fleet" : ""}`;
         const rightWidth = visibleWidth(badgeText) + 1;
-        const leftBudget = Math.max(10, width - rightWidth - 2);
-        const fullRaw = `${t.id} ${originTag}  ${metaPart}`;
-        const idTagRaw = `${t.id} ${originTag}`;
-        let leftStyled: string;
-        let overflowMetaLine: string | undefined;
+        const inlineLeftBudget = width - rightWidth - 2;
+        const minInlineLeft = visibleWidth(originTag) + 1 + Math.min(visibleWidth(t.id), 16);
+        const rowLines: string[] = [];
 
-        if (visibleWidth(fullRaw) <= leftBudget) {
-          leftStyled = `${this.paint.fg("text", t.id)} ${this.paint.fg(originColor, originTag)}  ${this.paint.fg("dim", metaPart)}`;
-        } else {
-          const remainingForMeta = leftBudget - visibleWidth(idTagRaw) - 2;
-          if (remainingForMeta >= 8) {
-            leftStyled = `${this.paint.fg("text", t.id)} ${this.paint.fg(originColor, originTag)}  ${this.paint.fg("dim", cut(metaPart, remainingForMeta))}`;
+        let essentialLines = 1;
+        if (inlineLeftBudget >= minInlineLeft && visibleWidth(badgeText) <= width - 2) {
+          const leftBudget = inlineLeftBudget;
+          const fullRaw = `${t.id} ${originTag}  ${metaPart}`;
+          let leftStyled: string;
+          let overflowMetaLine: string | undefined;
+
+          if (visibleWidth(fullRaw) <= leftBudget) {
+            leftStyled = `${paintId(t.id)} ${this.paint.fg(originColor, originTag)}  ${this.paint.fg("dim", metaPart)}`;
           } else {
             const idBudget = Math.max(4, leftBudget - visibleWidth(originTag) - 1);
-            leftStyled = `${this.paint.fg("text", cut(t.id, idBudget))} ${this.paint.fg(originColor, originTag)}`;
+            leftStyled = `${paintId(cut(t.id, idBudget))} ${this.paint.fg(originColor, originTag)}`;
             overflowMetaLine = `  ${this.paint.fg("dim", cut(metaPart, width - 2))}`;
           }
+          rowLines.push(`${cursor} ${padRight(leftStyled, leftBudget)} ${this.paint.fg(badgeColor, badgeText)}`);
+          if (overflowMetaLine) rowLines.push(overflowMetaLine);
+        } else {
+          const idBudget = Math.max(4, width - 2 - visibleWidth(originTag) - 1);
+          rowLines.push(`${cursor} ${paintId(cut(t.id, idBudget))} ${this.paint.fg(originColor, originTag)}`);
+          const wrappedBadge = wrapPlain(badgeText, Math.max(8, width - 2));
+          for (const bLine of wrappedBadge) {
+            rowLines.push(`  ${this.paint.fg(badgeColor, bLine)}`);
+          }
+          essentialLines = 1 + wrappedBadge.length;
+          rowLines.push(`  ${this.paint.fg("dim", cut(metaPart, width - 2))}`);
         }
-        const rowLines = [`${cursor} ${padRight(leftStyled, leftBudget)} ${this.paint.fg(badgeColor, badgeText)}`];
-        if (overflowMetaLine) rowLines.push(overflowMetaLine);
         if (t.usage) {
           rowLines.push(`  ${this.paint.fg("muted", cut(t.usage, width - 2))}`);
         }
-        if (st?.lastError) {
+        if (t.enabled && st?.lastError) {
           rowLines.push(`  ${this.paint.fg("error", cut(`err: ${st.lastError}`, width - 2))}`);
         }
-        return { lines: rowLines, selected };
+        return { lines: rowLines, selected, essentialLines };
       });
       const toggleHint = selectedShared ? (selectedPaused ? ["t unpause"] : []) : [selectedPaused ? "t unpause" : "t on/off"];
       return {
@@ -1446,8 +1490,20 @@ export class BotsPanel implements Component {
     };
   }
 
-  private buildShared(width: number): { header: string[]; blocks?: ScrollBlock[]; staticBody?: string[]; footer: string[] } {
+  private sharedTriggerConsumersFor(triggerId: string) {
+    return selectSharedTriggerConsumers(
+      this.snapshot.bots.map((b) => ({
+        botId: b.config.id,
+        effectiveTriggers: b.effectiveTriggers,
+        getTriggerState: (id: string) => b.triggerStates[id] ?? { errorStreak: 0 },
+      })),
+      triggerId,
+    );
+  }
+
+  private buildShared(width: number, maxBodyRows = 26): { header: string[]; blocks?: ScrollBlock[]; staticBody?: string[]; footer: string[] } {
     const { sharedRules, sharedTriggers } = this.snapshot;
+    const compactShared = maxBodyRows <= 16;
     const sharedTabLabel = (sec: SharedSection, text: string) =>
       this.sharedSection === sec ? this.paint.bold(this.paint.fg("accent", `▸ ${text}`)) : this.paint.fg("muted", text);
     const tabsLine = `${sharedTabLabel("rules", `Rules (${sharedRules.rules.length})`)}   ${sharedTabLabel("triggers", `Triggers (${sharedTriggers.length})`)}`;
@@ -1458,14 +1514,19 @@ export class BotsPanel implements Component {
         visibleWidth(titleRaw) <= width
           ? `${this.paint.bold(this.paint.fg("text", "Shared triggers"))} ${this.paint.fg("dim", "(_shared/triggers.json)")}`
           : this.paint.bold(this.paint.fg("text", "Shared triggers"));
+      const subtitleText = this.snapshot.activeBotId
+        ? `Inherited live by all bots · viewing from ${this.snapshot.activeBotId}`
+        : "Inherited live by all bots (unless opted out)";
 
-      const header = [
-        titleLine,
-        this.paint.fg("muted", cut("Inherited live by all bots (unless opted out)", width)),
-        this.paint.fg("borderMuted", "─".repeat(width)),
-        tabsLine,
-        "",
-      ];
+      const header = compactShared
+        ? [titleLine, this.paint.fg("borderMuted", "─".repeat(width)), tabsLine]
+        : [
+            titleLine,
+            this.paint.fg("muted", cut(subtitleText, width)),
+            this.paint.fg("borderMuted", "─".repeat(width)),
+            tabsLine,
+            "",
+          ];
 
       if (sharedTriggers.length === 0) {
         return {
@@ -1476,6 +1537,13 @@ export class BotsPanel implements Component {
           footer: wrapKeyHints(["tab rules", "esc back"], width).map((l) => this.paint.fg("dim", l)),
         };
       }
+
+      const nowMs = this.snapshot.nowMs ?? Date.now();
+      const selectedTrigger = sharedTriggers[this.sharedTriggerIdx];
+      const selectedHasPausedConsumer = Boolean(
+        selectedTrigger?.enabled &&
+          this.sharedTriggerConsumersFor(selectedTrigger.id).some((c) => Boolean(c.state.pausedForErrors)),
+      );
 
       const blocks: ScrollBlock[] = sharedTriggers.map((t, idx) => {
         const selected = idx === this.sharedTriggerIdx;
@@ -1488,37 +1556,61 @@ export class BotsPanel implements Component {
               : t.kind === "once"
                 ? t.runAt
                 : t.cron ?? formatIntervalHuman(t.intervalMs!);
-        const badgeColor: PaintColor = t.enabled ? "success" : "muted";
-        const badgeText = t.enabled ? "on" : "off";
+        const consumers = this.sharedTriggerConsumersFor(t.id);
+        const errorBadge = t.enabled
+          ? formatSharedTriggerErrorBadge(t, consumers, nowMs, this.snapshot.activeBotId)
+          : undefined;
+        const badgeColor: PaintColor = !t.enabled ? "muted" : errorBadge ? "error" : "success";
+        const badgeText = !t.enabled ? "off" : errorBadge ? `[${errorBadge}]` : "on";
+        const idColor: PaintColor = selected ? "text" : !t.enabled ? "muted" : "text";
+        const paintId = (raw: string) =>
+          selected ? this.paint.bold(this.paint.fg(idColor, raw)) : this.paint.fg(idColor, raw);
         const metaPart = `${t.kind} · ${sched}${t.fleetLease ? " · fleet" : ""}`;
         const rightWidth = visibleWidth(badgeText) + 1;
-        const leftBudget = Math.max(10, width - rightWidth - 2);
-        const leftRaw = `${t.id}  ${metaPart}`;
-        let leftStyled: string;
-        let overflowMetaLine: string | undefined;
-        if (visibleWidth(leftRaw) <= leftBudget) {
-          leftStyled = `${this.paint.fg("text", t.id)}  ${this.paint.fg("dim", metaPart)}`;
-        } else {
-          const remainingForMeta = leftBudget - visibleWidth(t.id) - 2;
-          if (remainingForMeta >= 8) {
-            leftStyled = `${this.paint.fg("text", t.id)}  ${this.paint.fg("dim", cut(metaPart, remainingForMeta))}`;
+        const inlineLeftBudget = width - rightWidth - 2;
+        const minInlineLeft = Math.min(visibleWidth(t.id), 16);
+        const rowLines: string[] = [];
+
+        let essentialLines = 1;
+        if (inlineLeftBudget >= minInlineLeft && visibleWidth(badgeText) <= width - 2) {
+          const leftBudget = inlineLeftBudget;
+          const leftRaw = `${t.id}  ${metaPart}`;
+          let leftStyled: string;
+          let overflowMetaLine: string | undefined;
+          if (visibleWidth(leftRaw) <= leftBudget) {
+            leftStyled = `${paintId(t.id)}  ${this.paint.fg("dim", metaPart)}`;
           } else {
-            leftStyled = this.paint.fg("text", cut(t.id, leftBudget));
+            leftStyled = paintId(cut(t.id, leftBudget));
             overflowMetaLine = `  ${this.paint.fg("dim", cut(metaPart, width - 2))}`;
           }
+          rowLines.push(`${cursor} ${padRight(leftStyled, leftBudget)} ${this.paint.fg(badgeColor, badgeText)}`);
+          if (overflowMetaLine) rowLines.push(overflowMetaLine);
+        } else {
+          rowLines.push(`${cursor} ${paintId(cut(t.id, width - 2))}`);
+          const wrappedBadge = wrapPlain(badgeText, Math.max(8, width - 2));
+          for (const bLine of wrappedBadge) {
+            rowLines.push(`  ${this.paint.fg(badgeColor, bLine)}`);
+          }
+          essentialLines = 1 + wrappedBadge.length;
+          rowLines.push(`  ${this.paint.fg("dim", cut(metaPart, width - 2))}`);
         }
-        const rowLines = [`${cursor} ${padRight(leftStyled, leftBudget)} ${this.paint.fg(badgeColor, badgeText)}`];
-        if (overflowMetaLine) rowLines.push(overflowMetaLine);
         if (t.usage) {
           rowLines.push(`  ${this.paint.fg("muted", cut(t.usage, width - 2))}`);
         }
-        return { lines: rowLines, selected };
+        return { lines: rowLines, selected, essentialLines };
       });
 
+      const hints = [
+        "tab rules",
+        ...(selectedHasPausedConsumer ? ["u unpause"] : []),
+        "t on/off",
+        "x remove",
+        "esc back",
+      ];
       return {
         header,
         blocks,
-        footer: wrapKeyHints(["tab rules", "t on/off", "x remove", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+        footer: wrapKeyHints(hints, width).map((l) => this.paint.fg("dim", l)),
       };
     }
 
@@ -1528,16 +1620,13 @@ export class BotsPanel implements Component {
         ? `${this.paint.bold(this.paint.fg("text", "Shared rules"))} ${this.paint.fg("dim", "(_shared/rules.json)")}`
         : this.paint.bold(this.paint.fg("text", "Shared rules"));
 
-    const header = [
-      titleLine,
-      this.paint.fg(
-        "muted",
-        cut(`Default: ${sharedRules.defaultEffect} · Self-edit: ${sharedRules.allowSelfRuleEdit ? "on" : "off"}`, width),
-      ),
-      this.paint.fg("borderMuted", "─".repeat(width)),
-      tabsLine,
-      "",
-    ];
+    const policyLine = this.paint.fg(
+      "muted",
+      cut(`Default: ${sharedRules.defaultEffect} · Self-edit: ${sharedRules.allowSelfRuleEdit ? "on" : "off"}`, width),
+    );
+    const header = compactShared
+      ? [titleLine, policyLine, this.paint.fg("borderMuted", "─".repeat(width)), tabsLine]
+      : [titleLine, policyLine, this.paint.fg("borderMuted", "─".repeat(width)), tabsLine, ""];
 
     if (sharedRules.rules.length === 0) {
       return {

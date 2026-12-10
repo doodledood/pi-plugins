@@ -231,12 +231,47 @@ test("live-inherited _shared/triggers.json: read/write, empty triggers on create
       schemaVersion: 1,
       errorStreak: 5,
       pausedForErrors: true,
+      backoffAttempt: 2,
+      nextRetryAt: "2026-12-10T12:30:00.000Z",
       lastError: "script failed",
       history: [],
     });
+    const persistedBackoff = store.readTriggerState("ops", "memory-prune");
+    assert.equal(persistedBackoff.backoffAttempt, 2);
+    assert.equal(persistedBackoff.nextRetryAt, "2026-12-10T12:30:00.000Z");
     const summary = store.listSummaries(locks).find((s) => s.config.id === "ops")!;
     assert.equal(summary.effectiveTriggerCount, 3);
     assert.equal(summary.pausedTriggerCount, 1);
+
+    // resetTriggerErrorState clears errorStreak, pausedForErrors, lastError, backoffAttempt, and nextRetryAt together.
+    store.resetTriggerErrorState("ops", "memory-prune");
+    const resetBackoff = store.readTriggerState("ops", "memory-prune");
+    assert.equal(resetBackoff.errorStreak, 0);
+    assert.equal(resetBackoff.pausedForErrors, false);
+    assert.equal(resetBackoff.lastError, undefined);
+    assert.equal(resetBackoff.backoffAttempt, undefined);
+    assert.equal(resetBackoff.nextRetryAt, undefined);
+
+    // Storage boundary normalization: partial legacy state with pausedForErrors+nextRetryAt normalizes backoffAttempt=1;
+    // orphan backoffAttempt/nextRetryAt with pausedForErrors=false are stripped cleanly.
+    const statePath = store.triggerStatePath("ops", "memory-prune");
+    writeFileSync(
+      statePath,
+      JSON.stringify({ schemaVersion: 1, errorStreak: 5, pausedForErrors: true, nextRetryAt: "2026-12-10T12:45:00.000Z", history: [] }),
+      "utf8",
+    );
+    const normalizedPaused = store.readTriggerState("ops", "memory-prune");
+    assert.equal(normalizedPaused.backoffAttempt, 1, "missing backoffAttempt paired with valid nextRetryAt normalizes to 1");
+    assert.equal(normalizedPaused.nextRetryAt, "2026-12-10T12:45:00.000Z");
+
+    writeFileSync(
+      statePath,
+      JSON.stringify({ schemaVersion: 1, errorStreak: 0, pausedForErrors: false, backoffAttempt: 2, nextRetryAt: "2026-12-10T12:45:00.000Z", history: [] }),
+      "utf8",
+    );
+    const normalizedHealthy = store.readTriggerState("ops", "memory-prune");
+    assert.equal(normalizedHealthy.backoffAttempt, undefined, "orphan backoffAttempt dropped when pausedForErrors=false");
+    assert.equal(normalizedHealthy.nextRetryAt, undefined, "orphan nextRetryAt dropped when pausedForErrors=false");
 
     // Disabling inheritSharedTriggers detaches from _shared/triggers.json cleanly.
     store.updateBot("ops", { inheritSharedTriggers: false });

@@ -63,6 +63,8 @@ export interface BotsOverrides {
   now?: () => number;
   isWorker?: boolean;
   triggerTickMs?: number;
+  triggerSleepJumpMs?: number;
+  errorBackoffStepsMs?: readonly number[];
   inboxPollMs?: number;
   workerQuietMs?: number;
   workerIdleStopMs?: number;
@@ -238,14 +240,15 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
       return;
     }
     let paused = 0;
-    let effectiveIds: string[];
+    let effectiveTriggers: Array<{ id: string; enabled: boolean }>;
     try {
-      effectiveIds = store.getEffectiveTriggers(cfg.id).map((e) => e.trigger.id);
+      effectiveTriggers = store.getEffectiveTriggers(cfg.id).map((e) => ({ id: e.trigger.id, enabled: e.trigger.enabled }));
     } catch {
-      effectiveIds = cfg.triggers.map((t) => t.id);
+      effectiveTriggers = cfg.triggers.map((t) => ({ id: t.id, enabled: t.enabled }));
     }
-    for (const id of effectiveIds) {
-      if (store.readTriggerState(cfg.id, id).pausedForErrors) paused++;
+    for (const trig of effectiveTriggers) {
+      if (!trig.enabled) continue;
+      if (store.readTriggerState(cfg.id, trig.id).pausedForErrors) paused++;
     }
     const counts = workerSupervisor?.workerCounts() ?? summarizeWorkerCounts([]);
     target.ui.setStatus(STATUS_KEY, formatStatusBadge(cfg.name, counts, paused));
@@ -567,6 +570,8 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
       },
       now,
       tickMs: overrides.triggerTickMs ?? 1_000,
+      ...(overrides.triggerSleepJumpMs !== undefined ? { sleepJumpMs: overrides.triggerSleepJumpMs } : {}),
+      ...(overrides.errorBackoffStepsMs !== undefined ? { errorBackoffStepsMs: overrides.errorBackoffStepsMs } : {}),
     });
     triggerScheduler.start();
     overrides.onScheduler?.(triggerScheduler);

@@ -53,6 +53,10 @@ test("prompt snapshot includes base guidance, editable _shared/INSTRUCTIONS.md, 
     assert.match(snap1.sectionText, /Owner-directed launches — launch first, don't pre-investigate/i);
     assert.match(snap1.sectionText, /complementary bionic extension of the owner, not a mirror/i);
     assert.match(snap1.sectionText, /long-term health and architectural clarity over short-term completion/i);
+    assert.match(
+      snap1.sectionText,
+      /Force convergence toward real value in iterative\/bot-to-bot loops: fix genuine correctness, security, or usability defects and push back to defer cosmetic nit churn rather than spinning endless polish rounds\./,
+    );
     assert.match(snap1.sectionText, /moving fast with low ceremony on reversible work/i);
     assert.match(snap1.sectionText, /meaningful phase\/status transitions/i);
     assert.match(snap1.sectionText, /Self-calibrate and earn wider autonomy/i);

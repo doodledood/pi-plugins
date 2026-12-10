@@ -1107,3 +1107,679 @@ test("bot_trigger add/update/list manages optional usage on bot and shared scope
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Enforces docs/adr/20261210-self-healing-trigger-backoff.md
+test("self-healing trigger backoff: bounded exponential progression (15m->30m->60m cap, floored by intervalMs) and silent probe escalation", async () => {
+  const { DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS } = await import("./types.ts");
+  assert.deepEqual(
+    DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS,
+    [15 * 60_000, 30 * 60_000, 60 * 60_000],
+    "default backoff steps must be 15m -> 30m -> 60m cap",
+  );
+
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-backoff-steps-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "healer", name: "Healer", role: "Self-heals triggers", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "healer");
+  writeFileSync(join(bp.triggersDir, "boom.mjs"), `export default async function() { throw new Error("transient VPN drop"); }\n`, "utf8");
+
+  const cfg = store.requireConfig("healer");
+  cfg.triggers.push(
+    { id: "flaky", kind: "script", enabled: true, intervalMs: 500, scriptPath: "boom.mjs", pauseAfterErrors: 3 },
+    { id: "slow-interval", kind: "script", enabled: true, intervalMs: 2_500, scriptPath: "boom.mjs", pauseAfterErrors: 2 },
+  );
+  store.saveBotConfig(cfg);
+
+  let clock = 2_200_000_000_000;
+  let scheduler: TriggerScheduler | undefined;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      now: () => clock,
+      triggerTickMs: 60_000,
+      errorBackoffStepsMs: [1_000, 2_000, 4_000],
+      onScheduler: (s) => {
+        scheduler = s;
+      },
+    },
+  });
+
+  try {
+    assert.ok(scheduler);
+
+    // 3 consecutive errors enter backoff at step 1 (+1_000ms) and notify ONCE.
+    for (let i = 1; i <= 3; i++) {
+      clock += 500;
+      await scheduler!.tick();
+      await waitUntil(() => store.readTriggerState("healer", "flaky").errorStreak >= i);
+    }
+    const st1 = store.readTriggerState("healer", "flaky");
+    assert.equal(st1.pausedForErrors, true);
+    assert.equal(st1.errorStreak, 3);
+    assert.equal(st1.backoffAttempt, 1);
+    assert.equal(Date.parse(st1.nextRetryAt ?? ""), clock + 1_000);
+    assert.equal(h.notices.filter((n) => n.level === "error" && n.text.includes("flaky")).length, 1);
+    assert.equal(h.desktopAlerts.filter((a) => a.body.includes("flaky")).length, 1);
+
+    // Before nextRetryAt (+900ms), ticking must NOT probe early.
+    clock += 900;
+    await scheduler!.tick();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(store.readTriggerState("healer", "flaky").errorStreak, 3);
+
+    // Step 1 -> step 2 (+2_000ms), step 2 -> step 3 (+4_000ms cap), step 3 -> step 4 (still +4_000ms cap), all silent.
+    clock += 100;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("healer", "flaky").errorStreak >= 4);
+    assert.equal(store.readTriggerState("healer", "flaky").backoffAttempt, 2);
+    assert.equal(Date.parse(store.readTriggerState("healer", "flaky").nextRetryAt ?? ""), clock + 2_000);
+
+    clock += 2_000;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("healer", "flaky").errorStreak >= 5);
+    assert.equal(store.readTriggerState("healer", "flaky").backoffAttempt, 3);
+    assert.equal(Date.parse(store.readTriggerState("healer", "flaky").nextRetryAt ?? ""), clock + 4_000);
+
+    clock += 4_000;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("healer", "flaky").errorStreak >= 6);
+    assert.equal(store.readTriggerState("healer", "flaky").backoffAttempt, 4);
+    assert.equal(Date.parse(store.readTriggerState("healer", "flaky").nextRetryAt ?? ""), clock + 4_000);
+    assert.equal(h.notices.filter((n) => n.level === "error" && n.text.includes("flaky")).length, 1, "no repeated error notices");
+    assert.equal(h.desktopAlerts.filter((a) => a.body.includes("flaky")).length, 1, "no repeated desktop alerts");
+
+    // slow-interval (intervalMs=2_500 > step1=1_000 & step2=2_000) floors backoff by its own intervalMs.
+    const slowSt = store.readTriggerState("healer", "slow-interval");
+    assert.equal(slowSt.pausedForErrors, true);
+    assert.ok(
+      slowSt.nextRetryAt && Date.parse(slowSt.nextRetryAt) - Date.parse(slowSt.lastRunAt!) >= 2_500,
+      "backoff delay must never be shorter than trigger's own intervalMs",
+    );
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("self-healing trigger backoff: in-flight probe never spin-fires, and first healthy probe recovers with info notice and resumes normal cadence", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-backoff-recover-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "recoverer", name: "Recoverer", role: "Recovers cleanly", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "recoverer");
+  const modeFile = join(root, "mode.txt");
+  writeFileSync(modeFile, "fail", "utf8");
+  writeFileSync(
+    join(bp.triggersDir, "flaky.mjs"),
+    `import { readFileSync } from "node:fs";
+export default async function(ctx) {
+  const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+  if (mode === "fail") throw new Error("transient outage");
+  if (mode === "slow-fail") {
+    await new Promise((r) => setTimeout(r, 80));
+    throw new Error("slow outage");
+  }
+  if (mode === "quiet") {
+    ctx.saveState({ quietRecovered: (ctx.state.quietRecovered ?? 0) + 1 });
+    return;
+  }
+  ctx.emit("HEALTHY_AGAIN");
+}
+`,
+    "utf8",
+  );
+
+  const cfg = store.requireConfig("recoverer");
+  cfg.triggers.push({ id: "flaky", kind: "script", enabled: true, intervalMs: 500, scriptPath: "flaky.mjs", pauseAfterErrors: 2 });
+  store.saveBotConfig(cfg);
+
+  let clock = 2_250_000_000_000;
+  let scheduler: TriggerScheduler | undefined;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      now: () => clock,
+      triggerTickMs: 60_000,
+      errorBackoffStepsMs: [1_000, 2_000, 4_000],
+      onScheduler: (s) => {
+        scheduler = s;
+      },
+    },
+  });
+
+  try {
+    assert.ok(scheduler);
+    for (let i = 1; i <= 2; i++) {
+      clock += 500;
+      await scheduler!.tick();
+      await waitUntil(() => store.readTriggerState("recoverer", "flaky").errorStreak >= i);
+    }
+
+    // Tick again while step-1 slow-fail probe is in flight -> must NOT spin-fire twice.
+    writeFileSync(modeFile, "slow-fail", "utf8");
+    clock += 1_000;
+    await scheduler!.tick();
+    clock += 10;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("recoverer", "flaky").errorStreak >= 3);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(store.readTriggerState("recoverer", "flaky").errorStreak, 3, "in-flight probe must not spin-fire");
+    assert.equal(store.readTriggerState("recoverer", "flaky").backoffAttempt, 2);
+
+    // First healthy probe (quiet skipped outcome with 0 emits) self-heals completely and emits info notice.
+    writeFileSync(modeFile, "quiet", "utf8");
+    clock += 2_000;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("recoverer", "flaky").pausedForErrors === false);
+
+    const recovered = store.readTriggerState("recoverer", "flaky");
+    assert.equal(recovered.errorStreak, 0);
+    assert.equal(recovered.pausedForErrors, false);
+    assert.equal(recovered.backoffAttempt, undefined);
+    assert.equal(recovered.nextRetryAt, undefined);
+    assert.equal(recovered.lastError, undefined);
+    assert.equal(recovered.scriptState?.quietRecovered, 1);
+    assert.equal(
+      h.notices.filter((n) => n.level === "info" && n.text.includes("flaky") && /recover/i.test(n.text)).length,
+      1,
+      "emits one concise info recovery notice on first healthy probe",
+    );
+
+    // Normal 500ms cadence resumes immediately on the next tick.
+    writeFileSync(modeFile, "wake", "utf8");
+    const callsBefore = h.calls.length;
+    clock += 500;
+    await scheduler!.tick();
+    await waitUntil(() => h.calls.length === callsBefore + 1);
+    assert.match(textOf((h.calls.at(-1)!.context.messages as any[]).at(-1)?.content), /HEALTHY_AGAIN/);
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("one-shot triggers stay terminally paused after pauseAfterErrors with zero automatic retries", async () => {
+  const { TriggerScheduler } = await import("./triggers.ts");
+
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-once-paused-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "oneshot-bot", name: "OneShot", role: "Tests once pause", cwd: workspace });
+  const oneClockStart = Date.parse("2026-12-10T10:00:00.000Z");
+  let oneClock = oneClockStart;
+  const onceCfg = store.requireConfig("oneshot-bot");
+  onceCfg.triggers.push({
+    id: "one-ping",
+    kind: "once",
+    enabled: true,
+    runAt: new Date(oneClockStart + 1_000).toISOString(),
+    prompt: "One-shot prompt",
+    pauseAfterErrors: 1,
+  });
+  store.saveBotConfig(onceCfg);
+
+  let deliverAttempts = 0;
+  const onceSched = new TriggerScheduler({
+    store,
+    botId: "oneshot-bot",
+    events: { emit() {} },
+    notifier: { notify() {} },
+    now: () => oneClock,
+    tickMs: 60_000,
+    errorBackoffStepsMs: [500, 1_000, 2_000],
+    onNotify: () => {},
+    deliver: () => {
+      deliverAttempts++;
+      throw new Error("delivery failure");
+    },
+  });
+  try {
+    onceSched.start();
+    oneClock += 1_000;
+    await onceSched.tick();
+    await waitUntil(() => store.readTriggerState("oneshot-bot", "one-ping").pausedForErrors === true);
+
+    const onceSt = store.readTriggerState("oneshot-bot", "one-ping");
+    assert.equal(onceSt.pausedForErrors, true);
+    assert.equal(onceSt.backoffAttempt, undefined, "one-shot trigger must not enter recurring backoff");
+    assert.equal(onceSt.nextRetryAt, undefined, "one-shot trigger must not schedule nextRetryAt");
+
+    // Advance well past backoff steps AND trigger sleep-jump: one-shot must NEVER auto-retry!
+    oneClock += 10_000;
+    await onceSched.tick();
+    oneClock += 2 * 60 * 60 * 1000;
+    await onceSched.tick();
+    oneClock += 10_000;
+    await onceSched.tick();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(deliverAttempts, 1, "paused one-shot trigger must never auto-retry");
+  } finally {
+    onceSched.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("wake-from-sleep (sleepJumpMs) schedules a prompt recovery probe for backing-off recurring triggers without disturbing healthy triggers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-sleep-probe-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "sleeper", name: "Sleeper", role: "Wakes from sleep", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "sleeper");
+
+  const flakyModeFile = join(root, "flaky-mode.txt");
+  writeFileSync(flakyModeFile, "fail", "utf8");
+  writeFileSync(
+    join(bp.triggersDir, "flaky.mjs"),
+    `import { readFileSync } from "node:fs";
+export default async function(ctx) {
+  if (readFileSync(${JSON.stringify(flakyModeFile)}, "utf8").trim() === "fail") {
+    throw new Error("offline during sleep");
+  }
+  ctx.emit("WOKE_AFTER_SLEEP_PROBE");
+}
+`,
+    "utf8",
+  );
+  writeFileSync(
+    join(bp.triggersDir, "healthy.mjs"),
+    `export default async function(ctx) { ctx.emit("HEALTHY_TICK"); }\n`,
+    "utf8",
+  );
+
+  const cfg = store.requireConfig("sleeper");
+  cfg.triggers.push(
+    { id: "flaky", kind: "script", enabled: true, intervalMs: 120_000, scriptPath: "flaky.mjs", pauseAfterErrors: 2 },
+    { id: "healthy", kind: "script", enabled: true, intervalMs: 120_000, scriptPath: "healthy.mjs", pauseAfterErrors: 2 },
+  );
+  store.saveBotConfig(cfg);
+
+  let clock = 2_300_000_000_000;
+  let scheduler: TriggerScheduler | undefined;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      now: () => clock,
+      triggerTickMs: 1_000, // sleepJumpMs threshold = max(60_000, 10_000) = 60_000ms
+      errorBackoffStepsMs: [15 * 60_000, 30 * 60_000, 60 * 60_000],
+      onScheduler: (s) => {
+        scheduler = s;
+      },
+    },
+  });
+
+  try {
+    assert.ok(scheduler);
+    // Enter backoff on flaky (step 1 = 15m -> nextRetryAt = clock + 15m) while healthy stays healthy.
+    // Advance in 30s increments (<60s sleepJumpMs) and await each async trigger execution cleanly.
+    for (let errNum = 1; errNum <= 2; errNum++) {
+      for (let sub = 0; sub < 4; sub++) {
+        clock += 30_000;
+        await scheduler!.tick();
+      }
+      await waitUntil(() => store.readTriggerState("sleeper", "flaky").errorStreak >= errNum);
+    }
+    const entered = store.readTriggerState("sleeper", "flaky");
+    assert.equal(entered.backoffAttempt, 1);
+    assert.ok(Date.parse(entered.nextRetryAt!) - clock >= 14 * 60_000, "waiting ~15m before sleep");
+
+    const callsBeforeSleep = h.calls.length;
+    // Laptop sleeps 2 minutes (> 60s sleepJumpMs), STILL 13 minutes before the 15m nextRetryAt!
+    clock += 2 * 60_000;
+    await scheduler!.tick();
+    const firstWakeRetryAt = store.readTriggerState("sleeper", "flaky").nextRetryAt;
+    assert.ok(
+      firstWakeRetryAt && Date.parse(firstWakeRetryAt) === clock + 5_000,
+      `expected first wake probe at clock+5s, got ${firstWakeRetryAt}`,
+    );
+    // Repeated sleep-jump tick right after must NOT postpone the already-armed prompt probe!
+    clock += 2 * 60_000;
+    await scheduler!.tick();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.calls.length, callsBeforeSleep, "sleep-jump must not immediately storm-replay healthy triggers");
+    assert.equal(store.readTriggerState("sleeper", "healthy").pausedForErrors ?? false, false);
+    assert.equal(
+      store.readTriggerState("sleeper", "flaky").nextRetryAt,
+      firstWakeRetryAt,
+      "repeated sleep-jump tick must preserve earliest armed prompt probe instead of postponing it",
+    );
+
+    // Case 1: next normal tick fires immediately (probe is already due) while network is STILL down -> advances backoff silently (attempt 1 -> 2, 30m)!
+    clock += 1_000;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("sleeper", "flaky").errorStreak >= 3);
+    const failedProbeSt = store.readTriggerState("sleeper", "flaky");
+    assert.equal(failedProbeSt.backoffAttempt, 2, "failed wake probe advances backoff cleanly");
+    assert.equal(Date.parse(failedProbeSt.nextRetryAt!), clock + 30 * 60_000);
+    assert.equal(h.notices.filter((n) => n.level === "error" && n.text.includes("flaky")).length, 1, "no duplicate error spam");
+
+    // Case 2: network recovers, laptop wakes again -> prompt probe at +5s self-heals immediately!
+    writeFileSync(flakyModeFile, "ok", "utf8");
+    clock += 2 * 60_000;
+    await scheduler!.tick();
+    clock += 5_000;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("sleeper", "flaky").pausedForErrors === false);
+    await waitUntil(() => h.calls.some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("WOKE_AFTER_SLEEP_PROBE")));
+    const healed = store.readTriggerState("sleeper", "flaky");
+    assert.equal(healed.errorStreak, 0);
+    assert.equal(healed.backoffAttempt, undefined);
+    assert.equal(healed.nextRetryAt, undefined);
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("honest bot_trigger list status (bot & shared mixed states + one-shot), bot_trigger update live backoff reset, and on-disk state reset re-arming", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-status-reset-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "ops", name: "Ops", role: "Primary", cwd: workspace });
+  store.createBot({ id: "peer", name: "Peer", role: "Sibling", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "ops");
+
+  const shouldFailFile = join(root, "fail.flag");
+  writeFileSync(shouldFailFile, "1", "utf8");
+  writeFileSync(
+    join(bp.triggersDir, "local-poll.mjs"),
+    `import { existsSync } from "node:fs";
+export default async function(ctx) {
+  if (existsSync(${JSON.stringify(shouldFailFile)})) throw new Error("local outage");
+  ctx.emit("LOCAL_REARMED");
+}
+`,
+    "utf8",
+  );
+  writeFileSync(
+    join(store.paths().sharedDir, "shared-poll.mjs"),
+    `import { existsSync } from "node:fs";
+export default async function(ctx) {
+  if (existsSync(${JSON.stringify(shouldFailFile)})) throw new Error("shared outage");
+  ctx.emit("SHARED_REARMED");
+}
+`,
+    "utf8",
+  );
+
+  store.writeSharedTriggers([
+    { id: "shared-poll", kind: "script", enabled: true, intervalMs: 1_000, scriptPath: "shared-poll.mjs", pauseAfterErrors: 2 },
+  ]);
+  const opsCfg = store.requireConfig("ops");
+  opsCfg.triggers.push(
+    { id: "local-poll", kind: "script", enabled: true, intervalMs: 1_000, scriptPath: "local-poll.mjs", pauseAfterErrors: 2 },
+    { id: "one-shot", kind: "once", enabled: true, runAt: "2026-12-10T10:00:00.000Z", prompt: "Once" },
+  );
+  store.saveBotConfig(opsCfg);
+
+  let clock = Date.parse("2026-12-10T12:00:00.000Z");
+  // Pre-seed one-shot paused state and peer healthy state (mixed shared trigger state!).
+  store.writeTriggerState("ops", "one-shot", {
+    schemaVersion: 1,
+    errorStreak: 5,
+    pausedForErrors: true,
+    lastError: "one-shot failed",
+    history: [],
+  });
+  store.writeTriggerState("peer", "shared-poll", {
+    schemaVersion: 1,
+    lastRunAt: new Date(clock).toISOString(),
+    errorStreak: 0,
+    pausedForErrors: false,
+    history: [],
+  });
+
+  let scheduler: TriggerScheduler | undefined;
+  const toolOutputs: string[] = [];
+  let listStep = 0;
+  let updateStep = 0;
+
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      now: () => clock,
+      triggerTickMs: 60_000,
+      errorBackoffStepsMs: [15 * 60_000, 30 * 60_000, 60 * 60_000],
+      onScheduler: (s) => {
+        scheduler = s;
+      },
+    },
+    replies: (ctx) => {
+      const lastMsg = (ctx.messages as any[]).at(-1);
+      if (lastMsg?.role === "toolResult") toolOutputs.push(textOf(lastMsg.content));
+      const lastUser = [...(ctx.messages as any[])].reverse().find((m) => m.role === "user");
+      const userTxt = lastUser ? textOf(lastUser.content) : "";
+      if (userTxt === "List triggers") {
+        listStep++;
+        if (listStep === 1) return { kind: "tool", name: "bot_trigger", args: { action: "list" } };
+        if (listStep === 2) return { kind: "tool", name: "bot_trigger", args: { action: "list", scope: "shared" } };
+      }
+      if (userTxt === "Update triggers to reset backoff") {
+        updateStep++;
+        if (updateStep === 1) {
+          // Touch/change intervalMs WITHOUT passing enabled:true -> must STILL clear backoff & re-arm!
+          return { kind: "tool", name: "bot_trigger", args: { action: "update", id: "local-poll", intervalMs: 800 } };
+        }
+        if (updateStep === 2) {
+          return { kind: "tool", name: "bot_trigger", args: { action: "update", scope: "shared", id: "shared-poll", pauseAfterErrors: 4 } };
+        }
+        if (updateStep === 3) return { kind: "tool", name: "bot_trigger", args: { action: "list" } };
+        if (updateStep === 4) return { kind: "tool", name: "bot_trigger", args: { action: "list", scope: "shared" } };
+      }
+      return { kind: "text", text: "ok" };
+    },
+  });
+
+  try {
+    assert.ok(scheduler);
+
+    // Drive both local-poll and shared-poll into 15m backoff.
+    for (let i = 1; i <= 2; i++) {
+      clock += 1_000;
+      await scheduler!.tick();
+      await waitUntil(
+        () =>
+          store.readTriggerState("ops", "local-poll").errorStreak >= i &&
+          store.readTriggerState("ops", "shared-poll").errorStreak >= i,
+      );
+    }
+
+    // 1. bot_trigger list (both bot AND shared scopes!) MUST honestly show [backoff: ...] / [paused: ...] — NEVER plain [enabled]!
+    await h.prompt("List triggers");
+    const botList = toolOutputs[0] ?? "";
+    const sharedList = toolOutputs[1] ?? "";
+    assert.match(botList, /local-poll \(bot\).*\[backoff: 2 errors, retry in 15m\]/, `bot list must show backoff for local-poll, got:\n${botList}`);
+    assert.match(botList, /shared-poll \(shared\).*\[backoff: 2 errors, retry in 15m\]/, `bot list must show backoff for shared-poll, got:\n${botList}`);
+    assert.match(botList, /one-shot \(bot\).*\[paused: 5 errors\]/, `bot list must show paused for one-shot, got:\n${botList}`);
+    assert.doesNotMatch(botList, /local-poll.*\[enabled\]/);
+    assert.doesNotMatch(botList, /shared-poll.*\[enabled\]/);
+    assert.match(sharedList, /shared-poll \(shared\).*\[backoff: 2 errors, retry in 15m\]/, `shared list must not falsely display [enabled], got:\n${sharedList}`);
+    assert.doesNotMatch(sharedList, /shared-poll.*\[enabled\]/);
+
+    // Also verify shared list from a NON-BOT session (mixed per-bot state: peer healthy, ops backing off)!
+    let nonBotListOut = "";
+    let nbStep = 0;
+    const nonBot = await createBotHarness({
+      agentDir,
+      workspace,
+      overrides: { now: () => clock, lockDeps: { instanceId: "nb-shared-list" }, triggerTickMs: 60_000 },
+      replies: (ctx) => {
+        const lastMsg = (ctx.messages as any[]).at(-1);
+        if (lastMsg?.role === "toolResult") nonBotListOut = textOf(lastMsg.content);
+        nbStep++;
+        if (nbStep === 1) return { kind: "tool", name: "bot_trigger", args: { action: "list", scope: "shared" } };
+        return { kind: "text", text: "done" };
+      },
+    });
+    try {
+      await nonBot.prompt("Check shared status from non-bot session");
+      assert.match(nonBotListOut, /shared-poll \(shared\).*\[backoff: 2 errors, retry in 15m on ops\]/, `non-bot shared list must surface backing-off bot, got:\n${nonBotListOut}`);
+      assert.doesNotMatch(nonBotListOut, /\[enabled\]/);
+    } finally {
+      await nonBot.dispose();
+    }
+
+    // 2. Fix underlying scripts, call bot_trigger update (bot & shared) -> clears backoff AND re-arms immediately!
+    rmSync(shouldFailFile, { force: true });
+    await h.prompt("Update triggers to reset backoff");
+    assert.equal(store.readTriggerState("ops", "local-poll").pausedForErrors, false);
+    assert.equal(store.readTriggerState("ops", "local-poll").errorStreak, 0);
+    assert.equal(store.readTriggerState("ops", "local-poll").backoffAttempt, undefined);
+    assert.equal(store.readTriggerState("ops", "local-poll").nextRetryAt, undefined);
+    assert.equal(store.readTriggerState("ops", "shared-poll").pausedForErrors, false);
+    assert.equal(store.readTriggerState("ops", "shared-poll").nextRetryAt, undefined);
+    assert.match(toolOutputs[4] ?? "", /local-poll \(bot\).*\[enabled\]/);
+    assert.match(toolOutputs[5] ?? "", /shared-poll \(shared\).*\[enabled\]/);
+
+    // Both triggers fire on their normal short interval (NOT waiting 15m!)
+    clock += 1_000;
+    await scheduler!.tick();
+    await waitUntil(
+      () =>
+        h.calls.some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("LOCAL_REARMED")) &&
+        h.calls.some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("SHARED_REARMED")),
+    );
+
+    // 3. Put local-poll back into 15m backoff, then reset state/trigger-local-poll.json directly on disk -> re-arms on next tick!
+    writeFileSync(shouldFailFile, "1", "utf8");
+    for (let i = 1; i <= 2; i++) {
+      clock += 800;
+      await scheduler!.tick();
+      await waitUntil(() => store.readTriggerState("ops", "local-poll").errorStreak >= i);
+    }
+    assert.equal(store.readTriggerState("ops", "local-poll").pausedForErrors, true);
+
+    rmSync(shouldFailFile, { force: true });
+    const callsBeforeDiskReset = h.calls.length;
+    // Manually reset trigger state file directly on disk (without calling bot_trigger or reload()).
+    await new Promise((r) => setTimeout(r, 15));
+    store.resetTriggerErrorState("ops", "local-poll");
+    clock += 100;
+    await scheduler!.tick(); // detects disk reset and re-arms active slot!
+    clock += 800;
+    await scheduler!.tick(); // fires on normal 800ms interval (not waiting 15m)!
+    await waitUntil(() =>
+      h.calls.slice(callsBeforeDiskReset).some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("LOCAL_REARMED")),
+    );
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("in-flight failing backoff probe cannot overwrite a concurrent manual reset (bot_trigger update or on-disk reset)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-inflight-reset-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "racer", name: "Racer", role: "Tests concurrent reset", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "racer");
+
+  const modeFile = join(root, "mode.txt");
+  const startedFile = join(root, "started.txt");
+  writeFileSync(modeFile, "fast-fail", "utf8");
+  writeFileSync(
+    join(bp.triggersDir, "racy.mjs"),
+    `import { readFileSync, writeFileSync } from "node:fs";
+export default async function(ctx) {
+  const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+  if (mode === "fast-fail") throw new Error("initial failure");
+  if (mode === "slow-fail") {
+    writeFileSync(${JSON.stringify(startedFile)}, "1", "utf8");
+    await new Promise((r) => setTimeout(r, 120));
+    throw new Error("stale probe failure");
+  }
+  ctx.emit("CLEAN_AFTER_RESET");
+}
+`,
+    "utf8",
+  );
+
+  const cfg = store.requireConfig("racer");
+  cfg.triggers.push({ id: "racy", kind: "script", enabled: true, intervalMs: 500, scriptPath: "racy.mjs", pauseAfterErrors: 1 });
+  store.saveBotConfig(cfg);
+
+  let clock = 2_400_000_000_000;
+  let scheduler: TriggerScheduler | undefined;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      now: () => clock,
+      triggerTickMs: 60_000,
+      errorBackoffStepsMs: [1_000, 2_000, 4_000],
+      onScheduler: (s) => {
+        scheduler = s;
+      },
+    },
+  });
+
+  try {
+    assert.ok(scheduler);
+    // Enter step-1 backoff (1_000ms) on first error (pauseAfterErrors=1).
+    clock += 500;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("racer", "racy").pausedForErrors === true);
+
+    // Trigger step-1 backoff probe as slow-fail (120ms in flight) and confirm it actually started!
+    writeFileSync(modeFile, "slow-fail", "utf8");
+    clock += 1_000;
+    await scheduler!.tick();
+    const { existsSync } = await import("node:fs");
+    await waitUntil(() => existsSync(startedFile));
+
+    // While the stale probe is STILL in flight, fix the underlying issue and manually reset error state + reload!
+    writeFileSync(modeFile, "ok", "utf8");
+    store.resetTriggerErrorState("racer", "racy");
+    scheduler!.reload();
+
+    // Wait for the stale in-flight probe to finish failing (120ms + buffer).
+    await new Promise((r) => setTimeout(r, 180));
+
+    // Stale probe failure MUST NOT undo the manual reset or re-enter backoff!
+    const afterStaleFinish = store.readTriggerState("racer", "racy");
+    assert.equal(afterStaleFinish.pausedForErrors, false, "stale in-flight failure must not re-pause after concurrent reset");
+    assert.equal(afterStaleFinish.errorStreak, 0, "stale in-flight failure must not increment errorStreak after concurrent reset");
+    assert.equal(afterStaleFinish.nextRetryAt, undefined);
+
+    // Normal 500ms cadence runs immediately without waiting 30m!
+    clock += 500;
+    await scheduler!.tick();
+    await waitUntil(() => h.calls.some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("CLEAN_AFTER_RESET")));
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
