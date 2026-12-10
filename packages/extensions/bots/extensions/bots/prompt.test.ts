@@ -41,7 +41,10 @@ test("prompt snapshot includes base guidance, editable _shared/INSTRUCTIONS.md, 
     assert.match(snap1.sectionText, /<bot_memory>/);
     assert.match(snap1.sectionText, /edited freely by the owner or authorized bots/);
     assert.match(snap1.sectionText, /bot_session stop/i);
-    assert.match(snap1.sectionText, /Launch first, don't pre-investigate/i);
+    assert.match(snap1.sectionText, /Owner-directed launches — launch first, don't pre-investigate/i);
+    assert.match(snap1.sectionText, /premise and deletion pass/i);
+    assert.match(snap1.sectionText, /<4 KB and ~40–60 lines max/i);
+    assert.match(snap1.sectionText, /explicit scope boundaries/i);
     assert.match(snap1.sectionText, /never auto-delete `\.jsonl` files/i);
     assert.match(snap1.sectionText, /never duplicate rules from `INSTRUCTIONS\.md` into `MEMORY\.md`/i);
     assert.match(snap1.sectionText, /ctx\.sendToBot/);

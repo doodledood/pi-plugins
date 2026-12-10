@@ -53,6 +53,6 @@
   ],
   "immediateUrgencyRegex": "\\b(urgent|asap|sev[01]|incident|outage|prod(uction)? (is )?(down|broken|failing)|400 errors|500 errors)\\b",
   "routingHints": {
-    "chief-of-staff": "Everything else: cross-domain coordination, general engineering/PRs/deploys, calendar/team logistics, 1:1 DMs"
+    "chief-of-staff": "Default for everything else: cross-domain coordination, general engineering/PRs/deploys, praise/shoutouts/launch announcements, people/org/calendar logistics, and all 1:1 DMs not specifically about a specialist's systems"
   }
 }

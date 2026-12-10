@@ -67,12 +67,17 @@ function hasRealContent(text) {
     });
 }
 
+const HOT_MAX_BYTES = 4096;
+const HOT_MAX_LINES = 60;
+
 export async function run(ctx) {
   const botsRoot = typeof ctx.botsRoot === "string" && ctx.botsRoot.trim() ? ctx.botsRoot : dirname(ctx.bot.dir);
   const { files, ownsShared, sharedDir } = collectMemoryFiles(ctx.bot, botsRoot);
   const hash = createHash("sha256");
   let nonEmptyCount = 0;
   let totalLines = 0;
+  let totalBytes = 0;
+  const overBudget = [];
   const summary = [];
 
   for (const f of files) {
@@ -80,15 +85,20 @@ export async function run(ctx) {
     if (!hasRealContent(text)) continue;
     nonEmptyCount++;
     const lines = text.split("\n").length;
+    const bytes = Buffer.byteLength(text, "utf8");
     totalLines += lines;
-    summary.push(`- ${f.label} (${lines} lines)`);
+    totalBytes += bytes;
+    const isHot = f.label.endsWith("/MEMORY.md");
+    const hotFlag = isHot && (bytes > HOT_MAX_BYTES || lines > HOT_MAX_LINES);
+    if (hotFlag) overBudget.push(`${f.label} (${bytes} B, ${lines} lines)`);
+    summary.push(`- ${f.label} (${lines} lines, ${bytes} B${hotFlag ? " — OVER 4 KB / 60-line hot budget" : ""})`);
     hash.update(f.label).update("\0").update(text).update("\0");
   }
 
   if (nonEmptyCount === 0) return;
 
   const digest = hash.digest("hex");
-  if (ctx.state?.lastDigest === digest) return;
+  if (ctx.state?.lastDigest === digest && overBudget.length === 0) return;
 
   await ctx.saveState({
     lastDigest: digest,
@@ -100,6 +110,6 @@ export async function run(ctx) {
     : `\`${ctx.bot.dir}/MEMORY.md\` and \`${ctx.bot.dir}/memory/**/*.md\``;
 
   ctx.emit(
-    `Weekly memory maintenance (${totalLines} lines across ${nonEmptyCount} file(s)):\n${summary.join("\n")}\n\nDelegate this prune to its own dedicated **local** \`bot_session\` worker (cwd: \`${ctx.bot.dir}\`; never a remote session) so your main thread stays clean:\n- Scope the worker strictly to ${targetPaths}.\n- Have it remove resolved or superseded items, reconcile contradictions, keep \`MEMORY.md\` under ~100 lines by moving deep detail into \`memory/<topic>.md\` with one-line pointers, and fix broken pointers — making no edits if already clean.\n- Once the worker finishes, stop it and note in one short line what changed (or that nothing needed pruning).`,
+    `Weekly memory maintenance (${totalLines} lines, ${totalBytes} B across ${nonEmptyCount} file(s)):\n${summary.join("\n")}\n\nDelegate this prune to its own dedicated **local** \`bot_session\` worker (cwd: \`${ctx.bot.dir}\`; never a remote session) so your main thread stays clean:\n- Scope the worker strictly to ${targetPaths}.\n- Remove resolved or superseded items, reconcile contradictions, keep hot \`MEMORY.md\` under **4 KB and ~40–60 lines** (spilling PR/release ledgers and deep detail into \`memory/<topic>.md\` with one-line pointers), and fix broken pointers — making no edits if already clean.\n- Once the worker finishes, stop it and note in one short line what changed (or that nothing needed pruning).`,
   );
 }

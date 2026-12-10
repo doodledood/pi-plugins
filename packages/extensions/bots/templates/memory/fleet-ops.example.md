@@ -16,11 +16,15 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
     "link": "https://YOUR-WORKSPACE.slack.com/archives/C_EXAMPLE_CHANNEL/p1700000000000001",
     "until": "<clear stop condition>",
     "expiresAt": "<ISO-8601 UTC, default +72h for threads>",
-    "note": "<what to look for or do>"
+    "scope": ["<explicit in-scope work / allowed actions>"],
+    "outOfScope": ["<explicit cut list / forbidden phases or actions>"],
+    "escalateWhen": ["<boundary crossings that must stop for the owner>"],
+    "note": "<short informational context only — never policy or raw forwarded threads>"
   }
   ```
 - Set `"kind": "channel"` for whole-channel watches; threads are auto-detected from `/p...` or `?thread_ts=...`.
-- Always set `until` and `expiresAt`, and remove the entry once `until` is met (or `bot_trigger remove` for one-off triggers).
+- Put authorization boundaries in `scope`, `outOfScope`, and `escalateWhen` — keep `note` short and informational (never dump raw forwarded threads or unbounded "launch code on every bullet" mandates into `note`). Split distinct workflows (for example, urgent live-regression fixes vs. non-urgent QA ticket intake) into separate watches.
+- Always set `until` and `expiresAt`, and remove the entry immediately once `until` is met (or `bot_trigger remove` for one-off triggers).
 
 ## Watching GitHub PRs (`pr-watches.json`)
 

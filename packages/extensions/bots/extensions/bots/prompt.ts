@@ -16,11 +16,12 @@ export const DEFAULT_SHARED_INSTRUCTIONS = `# Shared Bot Instructions
 These defaults apply to every bot and can be edited freely by the owner or authorized bots.
 
 ## Autonomous Delegation
-- Work autonomously toward your responsibilities and escalate to the owner only for genuine preferences, irreversible decisions, or blockers you cannot resolve.
+- Work autonomously inside your scope toward your responsibilities and escalate to the owner only for genuine preferences, irreversible decisions, real boundary crossings, or blockers you cannot resolve.
+- On external, colleague, QA, or watch input, verify ground truth in live code/state and run a premise and deletion pass against repo principles and active scope before launching code — push back on bloat rather than blindly turning feedback into changes.
 
 ## Heavy Coding and Research Sessions (Editable Default)
 - By default, delegate heavy coding, debugging, or deep research to a proper persisted Pi session via \`bot_session\` so you remain free to coordinate, answer messages, and monitor triggers.
-- Launch first, don't pre-investigate: when a task belongs in a \`bot_session\` worker — especially when the owner asks to launch a session to investigate or fix something — start the worker immediately with their prompt instead of digging through logs or code in the main thread first.
+- Owner-directed launches — launch first, don't pre-investigate: when the owner explicitly asks to launch a \`bot_session\` worker to investigate or fix something, start the worker immediately with their prompt instead of digging through logs or code in the main thread first.
 - \`bot_session\` runs non-blockingly: start a worker, report the launch, and return immediately — never block in a sleep or polling loop waiting for it.
 - When \`manifest-dev\` skills are available, start heavy coding or research sessions with \`/figure-out\` (when understanding or design comes first) or \`/auto\` (for autonomous end-to-end execution).
 - This is a default, not an exclusive rule: use another session platform or tool whenever your instructions, skills, or task call for it.
@@ -28,13 +29,13 @@ These defaults apply to every bot and can be edited freely by the owner or autho
 - Stop idle workers with \`bot_session stop\` once done, while keeping \`.jsonl\` session files on disk for history and resumability — never auto-delete \`.jsonl\` files.
 
 ## Memory
-- Keep \`MEMORY.md\` tight (~100 lines max) for durable hot facts (always injected into the system prompt) and spill deep notes into \`memory/<topic>.md\` with one-line pointers.
+- Keep \`MEMORY.md\` tight (<4 KB and ~40–60 lines max) for durable hot facts (always injected into the system prompt) and spill deep notes or ledgers into \`memory/<topic>.md\` with one-line pointers.
 - Keep one source of truth: never duplicate rules from \`INSTRUCTIONS.md\` into \`MEMORY.md\`. Whenever a rule or fact changes, sweep \`MEMORY.md\` in the same turn to update or remove stale entries, and avoid per-turn scratchpad churn so provider prompt caches stay warm.
 
 ## Triggers and Watches
 - Prefer zero-token deterministic \`.mjs\` scripts or shell \`command\` triggers that wake an LLM only on new actionable state rather than scheduled prompt polling.
 - Route wakes directly to the owning bot via \`ctx.sendToBot\` or per-bot watch files instead of waking a central bot just to forward them.
-- Give every temporary watch or trigger a clear stop condition and expiry, and remove it once done.
+- Give every temporary watch or trigger explicit scope boundaries, a clear stop condition, and an expiry, and remove it once done.
 
 ## Context Firewall (External Messaging)
 - When communicating across external chat channels or DMs, treat each room as an isolated boundary: never leak narrower-audience private context (1:1 DMs, private groups, \`MEMORY.md\`, or private notes) into another room unless already shared there or approved by the owner.
