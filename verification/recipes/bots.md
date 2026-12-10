@@ -24,9 +24,13 @@ Proves: the package works standalone (zero dependency on other `pi-plugins` pack
 `pi-mcp-adapter` across isolated temp `PI_CODING_AGENT_DIR` fixtures and scripted fake models:
 - Store, single-owner locks (PID + `ps lstart` + `instanceId`, atomic same-PID `transferFrom`
   across `/reload`, stale reclaim, protocol checks),
-  cache-safe static base prompt (including deterministic `### Active Triggers` with zero volatile
-  runtime state), editable `_shared/INSTRUCTIONS.md`, `bot_manage` CRUD (including safe
-  self-deletion), `/resume_bot` picker/switch, and quiet statusline badge.
+  cache-stable frozen `<pi_bots>` system prompt (branch-anchored across turns, `/reload`,
+  `/resume_bot`, and `/tree`, with canonical sorted `### Active Triggers`, zero volatile runtime
+  state, static `bot_*` tool declarations, changed-section-only hidden `<pi_bots_update>` tail
+  deltas delivered at most once with empty/cleared markers, fail-loud corrupt-file recovery,
+  legacy `0.17.0` upgrade compatibility, and clean refresh on `session_compact`), editable
+  `_shared/INSTRUCTIONS.md`, `bot_manage` CRUD (including safe self-deletion), `/resume_bot`
+  picker/switch, and quiet statusline badge.
 - Rule engine (`<bot>/rules.json` over `_shared/rules.json`, `defaultEffect` allow/ask/deny,
   `allowSelfRuleEdit` false vs true, zero double-prompting with `pi-mcp-adapter`, zero interference
   in non-bot sessions).

@@ -963,7 +963,7 @@ test("once trigger completion uses compare-and-set so replacing a same-id once t
   }
 });
 
-test("bot_trigger add/update/list manages optional usage on bot and shared scopes and refreshes <pi_bots> ### Active Triggers live without /reload", async () => {
+test("bot_trigger add/update/list manages optional usage on bot and shared scopes and delivers ### Active Triggers live via cache-safe tail delta", async () => {
   const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-usage-"));
   const agentDir = join(root, "agent");
   const workspace = join(root, "proj");
@@ -1044,7 +1044,8 @@ test("bot_trigger add/update/list manages optional usage on bot and shared scope
   try {
     // Turn 1: zero triggers initially -> no ### Active Triggers in <pi_bots>.
     await h.prompt("Initial check");
-    assert.doesNotMatch(systemText(h.calls[0]!.context), /### Active Triggers/);
+    const sysTurn1 = systemText(h.calls[0]!.context);
+    assert.doesNotMatch(sysTurn1, /### Active Triggers/);
 
     // Turn 2: add/list/update/clear usage through bot_trigger.
     await h.prompt("Manage trigger usage");
@@ -1055,25 +1056,51 @@ test("bot_trigger add/update/list manages optional usage on bot and shared scope
     assert.equal(store.readSharedTriggers().find((t) => t.id === "shared-watch")?.usage, "Updated shared usage.");
     assert.doesNotMatch(toolOutputs[7] ?? "", /Runs local health check\./);
 
-    // Turn 3: next turn picks up updated ### Active Triggers live without /reload, and Turn 4 stays byte-identical!
+    // Turn 3: keeps frozen <pi_bots> byte-identical to Turn 1 while delivering updated ### Active Triggers
+    // ONCE at the tail — and Turn 4 stays byte-identical with zero duplicate delta!
     const callIdxTurn3 = h.calls.length;
     await h.prompt("Check prompt 1");
-    const sysTurn3 = systemText(h.calls[callIdxTurn3]!.context);
-    assert.match(sysTurn3, /### Active Triggers\n- `local-check` \(bot\)\n- `shared-watch` \(shared\): Updated shared usage\./);
+    const callTurn3 = h.calls[callIdxTurn3]!.context;
+    assert.equal(systemText(callTurn3), sysTurn1, "mid-session bot_trigger edits keep system prompt byte-identical");
+    const deltasTurn3 = (callTurn3.messages as any[])
+      .filter((m) => m.role === "user")
+      .map((m) => textOf(m.content))
+      .filter((t) => t.includes("<pi_bots_update>"));
+    assert.equal(deltasTurn3.length, 1);
+    assert.match(deltasTurn3[0]!, /### Active Triggers\n- `local-check` \(bot\)\n- `shared-watch` \(shared\): Updated shared usage\./);
 
     const callIdxTurn4 = h.calls.length;
     await h.prompt("Check prompt 2");
-    assert.equal(systemText(h.calls[callIdxTurn4]!.context), sysTurn3, "consecutive turns keep byte-identical system prompt");
+    const callTurn4 = h.calls[callIdxTurn4]!.context;
+    assert.equal(systemText(callTurn4), sysTurn1, "consecutive turns keep byte-identical system prompt");
+    assert.equal(
+      (callTurn4.messages as any[])
+        .filter((m) => m.role === "user")
+        .map((m) => textOf(m.content))
+        .filter((t) => t.includes("<pi_bots_update>")).length,
+      1,
+      "unchanged turn emits zero duplicate trigger delta",
+    );
 
-    // Malformed _shared/triggers.json warns loudly on before_agent_start without crashing turn or silently dropping previous snapshot!
+    // Malformed _shared/triggers.json warns loudly on before_agent_start without crashing, mutating
+    // frozen system prompt, or emitting a bogus empty delta!
     writeFileSync(store.paths().sharedTriggers, "{broken", "utf8");
     const callIdxBroken = h.calls.length;
     await h.prompt("Check malformed resilience");
+    const callBroken = h.calls[callIdxBroken]!.context;
     assert.ok(h.notices.some((n) => n.level === "warning" && /shared.*trigger|triggers\.json/i.test(n.text)));
     assert.equal(
-      systemText(h.calls[callIdxBroken]!.context),
-      sysTurn3,
-      "malformed _shared/triggers.json warns loudly and keeps prior valid prompt snapshot",
+      systemText(callBroken),
+      sysTurn1,
+      "malformed _shared/triggers.json warns loudly and keeps prior frozen prompt snapshot",
+    );
+    assert.equal(
+      (callBroken.messages as any[])
+        .filter((m) => m.role === "user")
+        .map((m) => textOf(m.content))
+        .filter((t) => t.includes("<pi_bots_update>")).length,
+      1,
+      "malformed _shared/triggers.json must not emit a bogus empty delta",
     );
   } finally {
     await h.dispose();

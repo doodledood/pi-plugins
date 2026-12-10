@@ -78,7 +78,7 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
   - `startHour`: earliest local hour to run (default `12`)
   - `cadenceDays`: minimum days between retros (default `14`)
   - `minSteeringTurns`: minimum captured real owner turns required to wake when there are zero trigger issues (default `5`)
-- Pre-extracts recent real owner steering turns (direct turns + authentic Slack self-DM follow-ups, filtering synthetic `[Trigger ...]`, `[Bot message ...]`, `[Worker ...]`, and compaction notices) across all bots' top-level `session/*.jsonl` files plus trigger error streaks into `<coordinator>/state/calibration-retro-input.md` (bounded to the latest 45 turns).
+- Pre-extracts recent real owner steering turns (direct turns + authentic Slack self-DM follow-ups, filtering synthetic `[Trigger ...]`, `[Bot message ...]`, `[Worker ...]`, and compaction notices) across all bots' main `session.jsonl` (and any top-level `session/*.jsonl`) files plus trigger error streaks into `<coordinator>/state/calibration-retro-input.md` (bounded to the latest 45 turns).
 - Stays silent at zero tokens below threshold (`turns < minSteeringTurns` and `0` trigger issues). When signal meets threshold, wakes a read-only local `bot_session` worker (`/figure-out --autonomous` when available) to propose no more than 5 concrete yes/no upgrades (strictly propose-only — never edits instructions, rules, or principles automatically).
 
 ## Checking fleet watch health (`watch-health.mjs`)
