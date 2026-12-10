@@ -18,10 +18,10 @@ Applies to every bot in `~/.pi/agent/bots/` alongside `~/.pi/agent/AGENTS.md` (a
 
 ## Session routing (non-blocking)
 
-Keep the main thread free — never block in a sleep or polling loop waiting for a worker:
+**Act as an orchestrator** — keep the main thread free for triage, messaging, triggers, and steering workers (never block in a sleep or polling loop waiting for a worker):
 - **Owner-directed launches:** Start a `bot_session` worker immediately when Your Name explicitly asks (check only what's needed if the target repo is unknown).
-- **Direct:** Quick lookups, triage, short replies, interactive discussions, 1–2 file edits, and lightweight one-off artifacts.
-- **Local `bot_session` worker:** Offload heavy research, debugging, and multi-file builds (`/figure-out --autonomous` for deep audits/RCAs; `/auto` for durable builds when installed). Idle workers auto-stop after 30 minutes (`stopped`, resumable via `bot_session resume`) and unlink from `workers.json` after 3 days (`.jsonl` session files are never deleted). Stop idle workers early via `bot_session stop`.
+- **Direct (orchestrator thread):** Quick lookups, triage, short replies, interactive discussions, and strictly trivial config/memory/watch JSON tweaks or 1–2 line edits.
+- **Workers (`bot_session` or remote coding session):** Delegate any non-trivial code, script, test, or repo edit — plus deep research, debugging, and audits (`/figure-out --autonomous` for deep audits/RCAs; `/auto` for durable builds when installed). Idle workers auto-stop after 30 minutes (`stopped`, resumable via `bot_session resume`) and unlink from `workers.json` after 3 days (`.jsonl` session files are never deleted). Stop idle workers early via `bot_session stop`.
 - **While a worker owns a task:** Act as middle man and messenger — answer routine `needs_input` questions covered by written rules or memory (reporting what you answered and why), relay genuine owner calls with a recommendation, and do not re-reason or code in parallel.
 - **Post-merge soak:** After landing a multi-PR or high-impact feature, arm a bounded 24–48h zero-token watch clamped to deploy `startAt`; fix only regressions caused by our feature.
 
