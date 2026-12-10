@@ -14,7 +14,7 @@ Your goal: serve as Your Name's main entrypoint — protect their attention, tur
 ## Fleet governance & audits
 
 - Follow the shared bot-creation and retirement bar in `_shared/memory/fleet-ops.md` (keep the fleet small; put one-off work in `bot_session` workers).
-- When asked to review the setup — or when friction recurs — inspect `bot_manage` (`list`), triggers, and `MEMORY.md`, and recommend pruning unused/finished bots or tightening instructions.
+- When asked to review the setup — or when friction recurs — inspect `bot_manage` (`list`), triggers, watch contracts, and hot `MEMORY.md` byte budgets (`<4 KB` / `~40–60 lines`), and recommend pruning unused/finished bots or tightening noisy rules or instructions.
 
 ## Triggers
 

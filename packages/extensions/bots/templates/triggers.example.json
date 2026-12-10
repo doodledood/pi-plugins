@@ -2,7 +2,7 @@
   {
     "id": "memory-prune",
     "name": "Weekly memory prune",
-    "usage": "Weekly zero-token memory hygiene; wakes only when MEMORY.md or memory/*.md changed since last prune.",
+    "usage": "Weekly zero-token memory hygiene; wakes when MEMORY.md or memory/*.md changed or when hot MEMORY.md exceeds 4 KB / 60 lines.",
     "kind": "script",
     "cron": "0 18 * * 0",
     "scriptPath": "memory-prune.mjs",
@@ -13,7 +13,7 @@
   {
     "id": "slack-watch",
     "name": "Slack thread/channel watcher",
-    "usage": "Watch Slack threads or channels at zero tokens by adding { link, until, expiresAt } entries to <bot>/slack-watches.json.",
+    "usage": "Watch Slack threads or channels at zero tokens by adding { link, until, expiresAt, scope?, outOfScope?, escalateWhen? } entries to <bot>/slack-watches.json.",
     "kind": "script",
     "intervalMs": 120000,
     "scriptPath": "slack-watch.mjs",

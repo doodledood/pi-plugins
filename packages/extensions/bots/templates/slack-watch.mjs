@@ -201,10 +201,17 @@ export async function run(ctx) {
   const sections = [];
 
   if (updates.length > 0) {
+    const fmtList = (v) => (Array.isArray(v) ? v.filter(Boolean).join("; ") : typeof v === "string" ? v.trim() : "");
     const blocks = updates.map(({ watch, id, target, newest, body }) => {
+      const scope = fmtList(watch.scope);
+      const outOfScope = fmtList(watch.outOfScope);
+      const escalateWhen = fmtList(watch.escalateWhen);
       const header = [
         `### Watch "${id}" (${target.kind} ${target.channelId}${target.threadTs ? ` / ${target.threadTs}` : ""})`,
         watch.link ? `Link: ${watch.link}` : "",
+        scope ? `Scope: ${scope}` : "",
+        outOfScope ? `Out of scope: ${outOfScope}` : "",
+        escalateWhen ? `Escalate when: ${escalateWhen}` : "",
         watch.note ? `Note: ${watch.note}` : "",
         watch.until ? `Stop when: ${watch.until}` : "",
         `Latest ts: ${newest}`,
@@ -214,7 +221,7 @@ export async function run(ctx) {
       return `${header}\n\n${body.slice(0, 3500)}`;
     });
     sections.push(
-      `New Slack activity on ${updates.length} watch(es):\n\n${blocks.join("\n\n---\n\n")}\n\nDecide whether to act, reply (using the 🤖 Slack voice rules), or stay quiet. If a watch's "Stop when" condition is met, remove its entry from ${watchesFile}.`,
+      `New Slack activity on ${updates.length} watch(es):\n\n${blocks.join("\n\n---\n\n")}\n\nVerify premise, live code/state, and watch scope before acting, replying (using the 🤖 Slack voice rules), or staying quiet — run a deletion pass before launching code, push back on bloat, and escalate only on escalateWhen or a real boundary crossing. If "Stop when" is met, remove this entry from ${watchesFile}.`,
     );
   }
 
