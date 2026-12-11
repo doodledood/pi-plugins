@@ -67,6 +67,7 @@ test("onboarding paths resolve bundled templates/README.md carrying proposal-bef
   assert.match(guide, /0\.18\.0\+/);
   assert.match(guide, /#\<name\>-bot-pings|#<name>-bot-pings/);
   assert.match(guide, /#\<name\>-bot-log|#<name>-bot-log/);
+  assert.match(guide, /slack-muted\.json[\s\S]*channel_id[\s\S]*kind[\s\S]*channel[\s\S]*0 tokens/);
   assert.match(guide, /Insert a variable/i);
   assert.match(guide, /colored pill chip/i);
   assert.match(guide, /chmod 600 ~\/\.pi\/agent\/bot-notify-webhooks\.json/);

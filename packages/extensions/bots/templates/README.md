@@ -129,6 +129,7 @@ Present **one concrete proposal** adapted to what Phase 1 found and Phase 2 lear
 5. **Install the files and create your `chmod 600` webhook config locally (never paste webhook URLs into chat):**
    - Copy `bot-notify.mjs` → `~/.pi/agent/bots/_shared/bot-notify.mjs`
    - Copy `bot-slack-notify.ts` → `~/.pi/agent/extensions/bot-slack-notify.ts`, then run `/reload` in Pi so the local extension loads.
+   - Add both private `#<name>-bot-pings` and `#<name>-bot-log` channel IDs to `~/.pi/agent/bots/_shared/slack-muted.json` (`{ "channel_id": "C_...", "kind": "channel", "note": "..." }`) so `slack-inbox` unconditionally skips its own webhook pings at 0 tokens (and never echoes pings containing urgent/error keywords back into the fleet).
    - In your own terminal (outside chat), write `~/.pi/agent/bot-notify-webhooks.json` with mode `0600`:
      ```bash
      umask 077
