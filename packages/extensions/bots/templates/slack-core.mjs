@@ -137,6 +137,7 @@ export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
     selfDmMinPollIntervalMs: 18_000,
     selfDmThreadMaxAgeHours: 24,
     selfDmBotPostMaxAgeHours: 4,
+    selfDmTopLevelReplyMaxAgeHours: 2,
     selfDmMaxActiveThreads: 10,
     trackedThreadsPollEveryNTicks: 2,
     maxTrackedThreads: 10,

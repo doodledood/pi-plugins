@@ -9,6 +9,7 @@
   "selfDmMinPollIntervalMs": 18000,
   "selfDmThreadMaxAgeHours": 24,
   "selfDmBotPostMaxAgeHours": 4,
+  "selfDmTopLevelReplyMaxAgeHours": 2,
   "selfDmMaxActiveThreads": 10,
   "trackedThreadsPollEveryNTicks": 2,
   "maxTrackedThreads": 10,
