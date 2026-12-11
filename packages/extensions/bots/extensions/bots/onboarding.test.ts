@@ -55,6 +55,7 @@ test("onboarding paths resolve bundled templates/README.md carrying proposal-bef
   assert.match(guide, /wait for explicit user approval/i);
   assert.match(guide, /NEW custom zero-token triggers/i);
   assert.match(guide, /pr-watch\.mjs/);
+  assert.match(guide, /repo-audit-watch\.mjs/);
   assert.match(guide, /safe-merge-retarget\.mjs/);
   assert.match(guide, /watch-health\.mjs/);
   assert.match(guide, /morning-brief\.mjs/);

@@ -19,7 +19,7 @@ argument-hint: '<optional mode: both | to-repo | to-local | dry-run>'
 
 ### Always sync (generalized/sanitized)
 
-- **Portable shared and coordinator scripts/helpers:** `slack-*` (`slack-core.mjs`, `slack-inbox.mjs`, `slack-self-dm.mjs`, `slack-takeover.mjs`, `slack-watch.mjs`), `bot-notify.mjs`, `bot-slack-notify.ts` (optional local Pi extension template synced against `~/.pi/agent/extensions/bot-slack-notify.ts`), `pr-watch.mjs`, `memory-prune.mjs`, `pi-service-tier.mjs`, `safe-merge-retarget.mjs`, `watch-health.mjs`, portable `morning-brief.mjs`, and portable `calibration-and-cost-retro.mjs`.
+- **Portable shared and coordinator scripts/helpers:** `slack-*` (`slack-core.mjs`, `slack-inbox.mjs`, `slack-self-dm.mjs`, `slack-takeover.mjs`, `slack-watch.mjs`), `bot-notify.mjs`, `bot-slack-notify.ts` (optional local Pi extension template synced against `~/.pi/agent/extensions/bot-slack-notify.ts`), `pr-watch.mjs`, `repo-audit-watch.mjs`, `memory-prune.mjs`, `pi-service-tier.mjs`, `safe-merge-retarget.mjs`, `watch-health.mjs`, portable `morning-brief.mjs`, and portable `calibration-and-cost-retro.mjs`.
 - **Full sanitized operating model and playbooks:** `INSTRUCTIONS.example.md`, `chief-of-staff.INSTRUCTIONS.example.md`, `MEMORY.example.md`, `memory/fleet-ops.example.md`, `memory/people.example.md`, `memory/glossary.example.md`, and example configs/rules/triggers (`slack-inbox.config.example.json`, `slack-muted.example.json`, `rules.example.json`, `triggers.example.json`).
 - **Channel-agnostic core habits:** Strictly channel-agnostic operating rules promoted into `DEFAULT_SHARED_INSTRUCTIONS` in `packages/extensions/bots/extensions/bots/prompt.ts` (zero Slack, GitHub, or personal-file coupling).
 
@@ -39,7 +39,7 @@ argument-hint: '<optional mode: both | to-repo | to-local | dry-run>'
 ## Sync mechanics by file class
 
 1. **Unified shared `.mjs` scripts (byte-for-byte two-way merge):**
-   `memory-prune.mjs`, `pr-watch.mjs`, `safe-merge-retarget.mjs`, `watch-health.mjs`, `slack-watch.mjs`, `slack-core.mjs`, `pi-service-tier.mjs`, `slack-takeover.mjs`, `slack-inbox.mjs`, `slack-self-dm.mjs`, `bot-notify.mjs` (plus optional local extension template `bot-slack-notify.ts` synced against `~/.pi/agent/extensions/bot-slack-notify.ts`).
+   `memory-prune.mjs`, `pr-watch.mjs`, `repo-audit-watch.mjs`, `safe-merge-retarget.mjs`, `watch-health.mjs`, `slack-watch.mjs`, `slack-core.mjs`, `pi-service-tier.mjs`, `slack-takeover.mjs`, `slack-inbox.mjs`, `slack-self-dm.mjs`, `bot-notify.mjs` (plus optional local extension template `bot-slack-notify.ts` synced against `~/.pi/agent/extensions/bot-slack-notify.ts`).
    - Always diff both directions before editing — never blindly copy one side over the other.
    - Keep caller-specific choices (`ownerName`, `replyPolicyMode`, `digestWorkHours`, `triage.serviceTier`, `morningBrief`, `calibrationRetro`) in `_shared/slack-inbox.config.json` and webhook URLs in `chmod 600 ~/.pi/agent/bot-notify-webhooks.json` — and keep `watch-health.mjs` auto-discovering `<kind>-watches.json` and `_shared/state/*-state.json` generically — so both sides stay byte-for-byte identical without forking scripts or hardcoding personal IDs, workspace URLs, or timezones.
    - Preserve repo-side testability and hygiene (`resolveBotsRoot`, `ctx.now`, `ctx.manual`, `--no-extensions`, `?t=` hot-reload propagation, symlink safety, fail-loud config validation).
@@ -57,7 +57,7 @@ argument-hint: '<optional mode: both | to-repo | to-local | dry-run>'
 
 1. **Inspect drift first:**
    ```bash
-   for f in memory-prune.mjs pr-watch.mjs safe-merge-retarget.mjs watch-health.mjs slack-watch.mjs slack-core.mjs pi-service-tier.mjs slack-takeover.mjs slack-inbox.mjs slack-self-dm.mjs bot-notify.mjs; do
+   for f in memory-prune.mjs pr-watch.mjs repo-audit-watch.mjs safe-merge-retarget.mjs watch-health.mjs slack-watch.mjs slack-core.mjs pi-service-tier.mjs slack-takeover.mjs slack-inbox.mjs slack-self-dm.mjs bot-notify.mjs; do
      echo "=== $f ==="
      diff -u "packages/extensions/bots/templates/$f" "$HOME/.pi/agent/bots/_shared/$f" || true
    done
@@ -77,7 +77,7 @@ argument-hint: '<optional mode: both | to-repo | to-local | dry-run>'
 4. **Back-sync safely to local (`both` or `to-local`):**
    - Before overwriting any file in `~/.pi/agent/bots/_shared/` (or `~/.pi/agent/extensions/bot-slack-notify.ts`), run `diff -u` on each unified script and classify every hunk as **repo-only** (intended improvement), **local-only**, or **conflict**.
    - **Abort before copying** if any local-only or conflicting edit is not yet merged into `packages/extensions/bots/templates/`; reconcile it into `packages/extensions/bots/templates/` (or pause for the owner) and re-diff until every remaining diff is strictly repo-only.
-   - Back up every destination file to a timestamped folder under `/tmp/pi-bots-backsync-backup-<ts>/`, then copy the 11 unified `.mjs` scripts from `packages/extensions/bots/templates/` into `~/.pi/agent/bots/_shared/` (and `bot-slack-notify.ts` into `~/.pi/agent/extensions/bot-slack-notify.ts` when installed locally).
+   - Back up every destination file to a timestamped folder under `/tmp/pi-bots-backsync-backup-<ts>/`, then copy the 12 unified `.mjs` scripts from `packages/extensions/bots/templates/` into `~/.pi/agent/bots/_shared/` (and `bot-slack-notify.ts` into `~/.pi/agent/extensions/bot-slack-notify.ts` when installed locally).
    - Verify byte-for-byte parity (`cmp`) on all unified scripts and run local offline unit tests in `~/.pi/agent/bots/_shared/`.
 
 5. **Verify:**
