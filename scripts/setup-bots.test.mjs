@@ -4556,3 +4556,175 @@ test("repo-audit-watch: cold-start silent seed, release-commit exclusion, thresh
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("watcher templates (pr-watch, slack-watch, repo-audit-watch): loud deduped schema errors and isolated per-entry fetch errors with recovery", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-bots-watch-resilience-"));
+  try {
+    // 1. pr-watch
+    const prBotDir = join(dir, "pr-bot");
+    mkdirSync(prBotDir, { recursive: true });
+    writeFileSync(
+      join(prBotDir, "pr-watches.json"),
+      JSON.stringify([
+        "not-an-object",
+        { id: "bad-pr", repo: "example-org/app" },
+        { id: "broken-pr", url: "https://github.com/example-org/app/pull/999" },
+        { id: "ok-pr", url: "https://github.com/example-org/app/pull/42" },
+      ]),
+    );
+    let prState = {};
+    const prEmitted = [];
+    let prBrokenFails = true;
+    const prCtx = {
+      bot: { id: "pr-bot", dir: prBotDir },
+      get state() { return prState; },
+      async saveState(s) { prState = s; },
+      emit(m) { prEmitted.push(m); },
+      signal: new AbortController().signal,
+    };
+    const fetchPr = async (_repo, num) => {
+      if (num === 999) {
+        if (prBrokenFails) throw new Error("gh 404");
+        return makePr({ number: 999 });
+      }
+      return makePr({ number: 42 });
+    };
+    await runPrWatch(prCtx, { fetchPr, nowMs: 1_000_000 });
+    assert.equal(prEmitted.length, 1);
+    assert.match(prEmitted[0], /Invalid PR watch/i);
+    assert.match(prEmitted[0], /bad-pr/);
+    assert.equal(prState.snapshots["ok-pr"].state, "OPEN");
+    assert.equal(prState.watchErrors["broken-pr"].count, 1);
+    await runPrWatch(prCtx, { fetchPr, nowMs: 1_060_000 });
+    assert.equal(prEmitted.length, 2);
+    assert.doesNotMatch(prEmitted[1], /Invalid PR watch/i);
+    assert.match(prEmitted[1], /broken-pr.*2 consecutive error.*gh 404/i);
+    await runPrWatch(prCtx, { fetchPr, nowMs: 1_120_000 });
+    assert.equal(prEmitted.length, 2);
+    prBrokenFails = false;
+    writeFileSync(
+      join(prBotDir, "pr-watches.json"),
+      JSON.stringify([
+        { id: "broken-pr", url: "https://github.com/example-org/app/pull/999" },
+        { id: "ok-pr", url: "https://github.com/example-org/app/pull/42" },
+      ]),
+    );
+    await runPrWatch(prCtx, { fetchPr, nowMs: 1_180_000 });
+    assert.deepEqual(prState.schemaErrors, {});
+    assert.deepEqual(prState.watchErrors, {});
+
+    // 2. slack-watch
+    const slackRoot = join(dir, "slack-fleet");
+    const slackBotDir = join(slackRoot, "ops");
+    mkdirSync(join(slackRoot, "_shared"), { recursive: true });
+    mkdirSync(slackBotDir, { recursive: true });
+    writeFileSync(join(slackRoot, "_shared", "slack-inbox.config.json"), JSON.stringify({ triage: { enabled: false } }));
+    writeFileSync(
+      join(slackBotDir, "slack-watches.json"),
+      JSON.stringify([
+        "bad-entry",
+        { id: "missing-chan", note: "oops" },
+        { id: "broken-chan", kind: "channel", channel_id: "C_EXAMPLE_BAD", expiresAt: "2026-12-25T00:00:00Z" },
+        { id: "ok-chan", kind: "channel", channel_id: "C_EXAMPLE_OK", expiresAt: "2026-12-25T00:00:00Z" },
+      ]),
+    );
+    let slState = { cursors: { "broken-chan": "1700000000.000000", "ok-chan": "1700000000.000000" } };
+    const slEmitted = [];
+    let slBrokenFails = true;
+    const slCtx = {
+      botsRoot: slackRoot,
+      bot: { id: "ops", dir: slackBotDir },
+      get state() { return slState; },
+      async saveState(s) { slState = s; },
+      emit(m) { slEmitted.push(m); },
+      mcp: {
+        async call(_tool, args) {
+          if (args.channel_id === "C_EXAMPLE_BAD") {
+            if (slBrokenFails) throw new Error("channel_not_found");
+            return { messages: "" };
+          }
+          return {
+            messages: "Channel: #ops (C_EXAMPLE_OK)\n\n=== Message from Dev (U_EXAMPLE_1) at 10:00 ===\nMessage TS: 1700000100.000001\n> Hello",
+          };
+        },
+      },
+      now: () => Date.parse("2026-12-10T10:00:00Z"),
+    };
+    await runSlackWatch(slCtx);
+    assert.equal(slEmitted.length, 1);
+    assert.match(slEmitted[0], /Invalid Slack watch/i);
+    assert.match(slEmitted[0], /Hello/);
+    assert.equal(slState.cursors["broken-chan"], "1700000000.000000");
+    assert.equal(slState.watchErrors["broken-chan"].count, 1);
+    await runSlackWatch(slCtx);
+    assert.equal(slEmitted.length, 2);
+    assert.match(slEmitted[1], /broken-chan.*2 consecutive error.*channel_not_found/i);
+    slBrokenFails = false;
+    writeFileSync(
+      join(slackBotDir, "slack-watches.json"),
+      JSON.stringify([{ id: "broken-chan", kind: "channel", channel_id: "C_EXAMPLE_BAD", expiresAt: "2026-12-25T00:00:00Z" }]),
+    );
+    await runSlackWatch(slCtx);
+    assert.deepEqual(slState.schemaErrors, {});
+    assert.deepEqual(slState.watchErrors, {});
+
+    // 3. repo-audit-watch
+    const raBotDir = join(dir, "ra-bot");
+    mkdirSync(raBotDir, { recursive: true });
+    const baseSha = "1111111111111111111111111111111111111111";
+    writeFileSync(
+      join(raBotDir, "repo-audit-watches.json"),
+      JSON.stringify([
+        "bad-entry",
+        { id: "bad-repo", repo: "not-a-repo" },
+        { id: "broken-repo", repo: "example-org/broken", branch: "main", thresholdPrs: 2 },
+        { id: "ok-repo", repo: "example-org/ok", branch: "main", thresholdPrs: 2 },
+      ]),
+    );
+    let raState = {
+      repos: {
+        "broken-repo": { repo: "example-org/broken", branch: "main", lastAuditedSha: baseSha },
+        "ok-repo": { repo: "example-org/ok", branch: "main", lastAuditedSha: baseSha },
+      },
+    };
+    const raEmitted = [];
+    let raBrokenFails = true;
+    const raCtx = {
+      bot: { id: "chief-of-staff", dir: raBotDir },
+      trigger: { id: "repo-audit-watch" },
+      get state() { return raState; },
+      async saveState(s) { raState = s; },
+      emit(m) { raEmitted.push(m); },
+      signal: new AbortController().signal,
+    };
+    const raDeps = {
+      nowMs: Date.parse("2026-12-10T10:00:00Z"),
+      fetchCompare: async (repo) => {
+        if (repo === "example-org/broken" && raBrokenFails) throw new Error("gh 404");
+        return { status: "identical", ahead_by: 0, total_commits: 0, commits: [] };
+      },
+      fetchHeadCommit: async (repo) => {
+        if (repo === "example-org/broken" && raBrokenFails) throw new Error("repo missing");
+        return { sha: baseSha, date: "2026-12-10T09:00:00Z" };
+      },
+    };
+    await runRepoAuditWatch(raCtx, raDeps);
+    assert.equal(raEmitted.length, 1);
+    assert.match(raEmitted[0], /Invalid repo-audit watch/i);
+    assert.equal(raState.repos["broken-repo"].lastAuditedSha, baseSha);
+    assert.equal(raState.watchErrors["broken-repo"].count, 1);
+    await runRepoAuditWatch(raCtx, { ...raDeps, nowMs: Date.parse("2026-12-10T11:00:00Z") });
+    assert.equal(raEmitted.length, 2);
+    assert.match(raEmitted[1], /broken-repo.*2 consecutive error.*repo missing/i);
+    raBrokenFails = false;
+    writeFileSync(
+      join(raBotDir, "repo-audit-watches.json"),
+      JSON.stringify([{ id: "broken-repo", repo: "example-org/broken", branch: "main", thresholdPrs: 2 }]),
+    );
+    await runRepoAuditWatch(raCtx, { ...raDeps, nowMs: Date.parse("2026-12-10T12:00:00Z") });
+    assert.deepEqual(raState.schemaErrors, {});
+    assert.deepEqual(raState.watchErrors, {});
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

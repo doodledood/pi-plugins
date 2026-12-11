@@ -14,6 +14,7 @@ const execFileAsync = promisify(execFile);
 const PR_URL_RE = /github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/i;
 const DEFAULT_AUTO_UNSUBSCRIBE_ON = ["merged", "closed"];
 const RULES_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const ERROR_ALERT_THRESHOLD = 2;
 
 export const KNOWN_EVENTS = new Set([
   "merged",
@@ -303,11 +304,20 @@ function readWatches(filePath) {
   return parsed;
 }
 
+function invalidEntryDescriptor(entry, idx) {
+  const isObj = Boolean(entry && typeof entry === "object" && !Array.isArray(entry));
+  const id = isObj && typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : "";
+  const rawSig = JSON.stringify(entry);
+  const key = id ? `id:${id}` : `idx:${idx}:${rawSig.slice(0, 120)}`;
+  const label = id ? `"${id}" (index ${idx})` : `index ${idx}`;
+  return { key, label, signature: rawSig };
+}
+
 function removeWatchesSafely(filePath, removeIds) {
   if (removeIds.size === 0 || !existsSync(filePath)) return;
   const current = readWatches(filePath);
   const kept = current.filter((w) => {
-    if (!w || typeof w !== "object") return false;
+    if (!w || typeof w !== "object" || Array.isArray(w)) return true;
     try {
       const { id } = parsePrTarget(w);
       return !removeIds.has(id);
@@ -352,9 +362,15 @@ export async function run(ctx, deps = {}) {
   }
 
   if (watches.length === 0) {
-    if (ctx.state?.snapshots && Object.keys(ctx.state.snapshots).length > 0) {
+    const hasStaleState =
+      (ctx.state?.snapshots && Object.keys(ctx.state.snapshots).length > 0) ||
+      (ctx.state?.schemaErrors && Object.keys(ctx.state.schemaErrors).length > 0) ||
+      (ctx.state?.watchErrors && Object.keys(ctx.state.watchErrors).length > 0);
+    if (hasStaleState) {
       await ctx.saveState({
         snapshots: {},
+        schemaErrors: {},
+        watchErrors: {},
         rulesCache: ctx.state?.rulesCache || {},
         checkedAt: new Date(nowMs).toISOString(),
       });
@@ -362,13 +378,52 @@ export async function run(ctx, deps = {}) {
     return;
   }
 
+  const errorAlertThreshold =
+    typeof deps.errorAlertThreshold === "number" ? deps.errorAlertThreshold : ERROR_ALERT_THRESHOLD;
+  const prevSnapshots =
+    ctx.state && typeof ctx.state.snapshots === "object" && ctx.state.snapshots !== null
+      ? ctx.state.snapshots
+      : {};
+  const prevInvalidWarned =
+    ctx.state && typeof ctx.state.invalidWarned === "object" && ctx.state.invalidWarned !== null
+      ? ctx.state.invalidWarned
+      : {};
+  const prevSchemaErrors =
+    ctx.state && typeof ctx.state.schemaErrors === "object" && ctx.state.schemaErrors !== null
+      ? ctx.state.schemaErrors
+      : {};
+  const prevWatchErrors =
+    ctx.state && typeof ctx.state.watchErrors === "object" && ctx.state.watchErrors !== null
+      ? ctx.state.watchErrors
+      : {};
+  const rulesCache =
+    ctx.state && typeof ctx.state.rulesCache === "object" && ctx.state.rulesCache !== null
+      ? { ...ctx.state.rulesCache }
+      : {};
+
   const active = [];
   const expired = [];
   const idsToRemove = new Set();
+  const nextSchemaErrors = {};
+  const schemaWarnings = [];
 
-  for (const w of watches) {
-    if (!w || typeof w !== "object") continue;
-    const target = parsePrTarget(w);
+  for (let idx = 0; idx < watches.length; idx++) {
+    const w = watches[idx];
+    let target;
+    try {
+      if (!w || typeof w !== "object" || Array.isArray(w)) {
+        throw new Error("entry must be a JSON object with a GitHub PR url or { repo, number }.");
+      }
+      target = parsePrTarget(w);
+    } catch (err) {
+      const desc = invalidEntryDescriptor(w, idx);
+      const reason = err instanceof Error ? err.message : String(err);
+      nextSchemaErrors[desc.key] = desc.signature;
+      if (prevSchemaErrors[desc.key] !== desc.signature) {
+        schemaWarnings.push(`- Entry ${desc.label}: ${reason} Fix or remove in ${watchesFile}.`);
+      }
+      continue;
+    }
     const expMs = typeof w.expiresAt === "string" ? Date.parse(w.expiresAt) : Number.NaN;
     if (Number.isFinite(expMs) && expMs <= nowMs) {
       expired.push({ watch: w, target });
@@ -378,22 +433,12 @@ export async function run(ctx, deps = {}) {
     }
   }
 
-  const prevSnapshots =
-    ctx.state && typeof ctx.state.snapshots === "object" && ctx.state.snapshots !== null
-      ? ctx.state.snapshots
-      : {};
-  const prevInvalidWarned =
-    ctx.state && typeof ctx.state.invalidWarned === "object" && ctx.state.invalidWarned !== null
-      ? ctx.state.invalidWarned
-      : {};
-  const rulesCache =
-    ctx.state && typeof ctx.state.rulesCache === "object" && ctx.state.rulesCache !== null
-      ? { ...ctx.state.rulesCache }
-      : {};
   const nextSnapshots = {};
   const nextInvalidWarned = {};
+  const nextWatchErrors = {};
   const updates = [];
   const configWarnings = [];
+  const fetchErrorAlerts = [];
 
   for (const { watch, target } of active) {
     const invalidEvents = findInvalidEvents(watch);
@@ -407,22 +452,42 @@ export async function run(ctx, deps = {}) {
       }
     }
 
-    const pr = await fetchPr(target.repo, target.number, ctx.signal);
-    let requiredChecks = Array.isArray(watch.requiredChecks) ? watch.requiredChecks : null;
-    if (requiredChecks === null && pr.baseRefName) {
-      const cacheKey = `${target.repo}:${pr.baseRefName}`;
-      const cached = rulesCache[cacheKey];
-      if (cached && Array.isArray(cached.checks) && nowMs - Number(cached.fetchedAtMs || 0) < RULES_CACHE_TTL_MS) {
-        requiredChecks = cached.checks;
-      } else {
-        requiredChecks = await fetchRequiredChecks(target.repo, pr.baseRefName, ctx.signal);
-        rulesCache[cacheKey] = { checks: requiredChecks, fetchedAtMs: nowMs };
-      }
-    }
-    const curr = buildSnapshot(pr, requiredChecks || []);
     const prev = prevSnapshots[target.id] && typeof prevSnapshots[target.id] === "object"
       ? prevSnapshots[target.id]
       : null;
+
+    let pr;
+    let requiredChecks;
+    try {
+      pr = await fetchPr(target.repo, target.number, ctx.signal);
+      requiredChecks = Array.isArray(watch.requiredChecks) ? watch.requiredChecks : null;
+      if (requiredChecks === null && pr.baseRefName) {
+        const cacheKey = `${target.repo}:${pr.baseRefName}`;
+        const cached = rulesCache[cacheKey];
+        if (cached && Array.isArray(cached.checks) && nowMs - Number(cached.fetchedAtMs || 0) < RULES_CACHE_TTL_MS) {
+          requiredChecks = cached.checks;
+        } else {
+          requiredChecks = await fetchRequiredChecks(target.repo, pr.baseRefName, ctx.signal);
+          rulesCache[cacheKey] = { checks: requiredChecks, fetchedAtMs: nowMs };
+        }
+      }
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      if (prev) nextSnapshots[target.id] = prev;
+      const prevErr = prevWatchErrors[target.id];
+      const count = Number(prevErr?.count || 0) + 1;
+      const alreadyAlerted = Boolean(prevErr?.alerted);
+      const shouldAlert = count >= errorAlertThreshold && !alreadyAlerted;
+      nextWatchErrors[target.id] = { count, lastError: message, alerted: alreadyAlerted || shouldAlert };
+      if (shouldAlert) {
+        fetchErrorAlerts.push(
+          `- PR "${target.id}" (${target.url}): failed ${count} consecutive error(s) — ${message}. Fix or remove in ${watchesFile}.`,
+        );
+      }
+      continue;
+    }
+    const curr = buildSnapshot(pr, requiredChecks || []);
 
     const events = detectEvents(prev, curr);
     const autoUnsubEvents = Array.isArray(watch.autoUnsubscribeOn)
@@ -496,11 +561,21 @@ export async function run(ctx, deps = {}) {
   await ctx.saveState({
     snapshots: nextSnapshots,
     invalidWarned: nextInvalidWarned,
+    schemaErrors: nextSchemaErrors,
+    watchErrors: nextWatchErrors,
     rulesCache,
     checkedAt: new Date(nowMs).toISOString(),
   });
 
   const sections = [];
+
+  if (schemaWarnings.length > 0) {
+    sections.push(`Invalid PR watch entry(s) in ${watchesFile}:\n${schemaWarnings.join("\n")}`);
+  }
+
+  if (fetchErrorAlerts.length > 0) {
+    sections.push(`PR watch poll error(s) (isolated — sibling PRs still polled):\n${fetchErrorAlerts.join("\n")}`);
+  }
 
   if (configWarnings.length > 0) {
     sections.push(

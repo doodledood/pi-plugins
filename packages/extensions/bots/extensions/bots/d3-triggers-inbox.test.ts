@@ -338,7 +338,13 @@ test(".mjs trigger: zero-token MCP call + origin:script policy + spill file + mt
       }
       const boomState = store.readTriggerState("errbot", "boom");
       assert.equal(boomState.pausedForErrors, true, "pauses after 5 consecutive errors");
-      assert.equal(h2.calls.length, 0, "throwing script aborts buffered emits");
+      await waitUntil(() => h2.calls.length === 1);
+      const errPrompts = () => h2.calls.map((c) => textOf((c.context.messages as any[]).at(-1)?.content));
+      assert.ok(
+        errPrompts().every((p) => !p.includes("unsent")),
+        "throwing script aborts buffered emits",
+      );
+      assert.match(errPrompts()[0] ?? "", /Trigger "boom" entered error backoff/, "entering pausedForErrors wakes the bot once");
       assert.ok(h2.desktopAlerts.some((a) => a.title.includes("trigger paused")));
       assert.equal(h2.statuses.get("pi-bots"), "bot:ErrBot · 1 paused", "status badge flags paused trigger count");
 
@@ -347,10 +353,10 @@ test(".mjs trigger: zero-token MCP call + origin:script policy + spill file + mt
       writeFileSync(join(errBp.triggersDir, "boom.mjs"), `export default async function(ctx) { ctx.emit("RECOVERED"); }\n`, "utf8");
       const recRes = await errSched!.runNow("boom");
       assert.equal(recRes.outcome, "woke");
-      await waitUntil(() => h2.calls.length >= 1);
+      await waitUntil(() => errPrompts().filter((p) => p.includes("RECOVERED")).length === 1);
       errClock += 600;
       await errSched!.tick();
-      await waitUntil(() => h2.calls.length >= 2, 3000);
+      await waitUntil(() => errPrompts().filter((p) => p.includes("RECOVERED")).length === 2, 3000);
     } finally {
       await h2.dispose();
     }
@@ -1444,6 +1450,11 @@ export default async function(ctx) {
     const entered = store.readTriggerState("sleeper", "flaky");
     assert.equal(entered.backoffAttempt, 1);
     assert.ok(Date.parse(entered.nextRetryAt!) - clock >= 14 * 60_000, "waiting ~15m before sleep");
+    // Wait for the one-time backoff wake turn to settle before sampling callsBeforeSleep.
+    await waitUntil(() =>
+      h.calls.some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes('Trigger "flaky" entered error backoff')),
+    );
+    await h.session().waitForIdle();
 
     const callsBeforeSleep = h.calls.length;
     // Laptop sleeps 2 minutes (> 60s sleepJumpMs), STILL 13 minutes before the 15m nextRetryAt!
@@ -1611,6 +1622,7 @@ export default async function(ctx) {
           store.readTriggerState("ops", "shared-poll").errorStreak >= i,
       );
     }
+    await h.session().waitForIdle();
 
     // 1. bot_trigger list (both bot AND shared scopes!) MUST honestly show [backoff: ...] / [paused: ...] — NEVER plain [enabled]!
     await h.prompt("List triggers");
@@ -1778,6 +1790,118 @@ export default async function(ctx) {
     clock += 500;
     await scheduler!.tick();
     await waitUntil(() => h.calls.some((c) => textOf((c.context.messages as any[]).at(-1)?.content).includes("CLEAN_AFTER_RESET")));
+  } finally {
+    await h.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pausedForErrors false->true wakes the bot once with trigger id, error count, last error, and backoff schedule; stays quiet on failed probes; wakes fresh after recovery", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-backoff-wake-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "selfhealer", name: "SelfHealer", role: "Diagnoses broken triggers", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "selfhealer");
+
+  const modeFile = join(root, "mode.txt");
+  writeFileSync(modeFile, "fail:bad schema payload", "utf8");
+  writeFileSync(
+    join(bp.triggersDir, "flaky-wake.mjs"),
+    `import { readFileSync } from "node:fs";
+export default async function() {
+  const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+  if (mode.startsWith("fail:")) throw new Error(mode.slice(5));
+}
+`,
+    "utf8",
+  );
+
+  const cfg = store.requireConfig("selfhealer");
+  cfg.triggers.push({
+    id: "flaky-wake",
+    kind: "script",
+    enabled: true,
+    intervalMs: 500,
+    scriptPath: "flaky-wake.mjs",
+    pauseAfterErrors: 2,
+  });
+  store.saveBotConfig(cfg);
+
+  let clock = 2_500_000_000_000;
+  let scheduler: TriggerScheduler | undefined;
+  const h = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: bp.session,
+    overrides: {
+      now: () => clock,
+      triggerTickMs: 60_000,
+      triggerSleepJumpMs: 24 * 60 * 60_000,
+      errorBackoffStepsMs: [15 * 60_000, 30 * 60_000, 60 * 60_000],
+      onScheduler: (s) => {
+        scheduler = s;
+      },
+    },
+  });
+
+  const backoffWakes = () =>
+    h.calls
+      .map((c) => textOf((c.context.messages as any[]).at(-1)?.content))
+      .filter((t) => t.includes('Trigger "flaky-wake"') && /backoff|pausedForErrors/i.test(t));
+
+  try {
+    assert.ok(scheduler);
+
+    // Error #1 (below pauseAfterErrors=2): no wake yet.
+    clock += 500;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("selfhealer", "flaky-wake").errorStreak === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(backoffWakes().length, 0, "single error below pauseAfterErrors must not wake the bot");
+
+    // Error #2 (pausedForErrors: false -> true): wakes the bot ONCE with full diagnostic context!
+    clock += 500;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("selfhealer", "flaky-wake").pausedForErrors === true);
+    await waitUntil(() => backoffWakes().length === 1, 2000);
+    const wake1 = backoffWakes()[0]!;
+    assert.match(wake1, /flaky-wake/);
+    assert.match(wake1, /2 consecutive error/);
+    assert.match(wake1, /bad schema payload/);
+    assert.match(wake1, /15m -> 30m -> 60m/);
+
+    // Subsequent failed backoff probes (attempt 2 & 3) MUST NOT repeat wakes!
+    clock += 15 * 60_000;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("selfhealer", "flaky-wake").errorStreak === 3);
+    clock += 30 * 60_000;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("selfhealer", "flaky-wake").errorStreak === 4);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(backoffWakes().length, 1, "subsequent failed backoff probes must not spam repeat wakes");
+
+    // Healthy probe recovers (pausedForErrors: true -> false) without waking.
+    writeFileSync(modeFile, "ok", "utf8");
+    clock += 60 * 60_000;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("selfhealer", "flaky-wake").pausedForErrors === false);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(backoffWakes().length, 1);
+
+    // Fresh failure streak after recovery wakes ONCE again with the new error!
+    writeFileSync(modeFile, "fail:second outage reason", "utf8");
+    clock += 500;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("selfhealer", "flaky-wake").errorStreak === 1);
+    clock += 500;
+    await scheduler!.tick();
+    await waitUntil(() => store.readTriggerState("selfhealer", "flaky-wake").pausedForErrors === true);
+    await waitUntil(() => backoffWakes().length === 2, 2000);
+    assert.match(backoffWakes()[1]!, /second outage reason/);
   } finally {
     await h.dispose();
     rmSync(root, { recursive: true, force: true });
