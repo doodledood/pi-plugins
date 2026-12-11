@@ -1830,13 +1830,27 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
       const content = readFileSync(f, "utf8");
       assert.equal(PLACEHOLDER_LEFTOVER_RE.test(content), false, `unresolved placeholder remained in ${f}`);
     }
+    const sharedInstr = readFileSync(join(sharedDir, "INSTRUCTIONS.md"), "utf8");
+    assert.match(sharedInstr, /cheap to build ≠ cheap to own[\s\S]*permanent code\/UI\/test surface area[\s\S]*multi-round token churn/);
     assert.match(
-      readFileSync(join(sharedDir, "INSTRUCTIONS.md"), "utf8"),
-      /Force convergence toward real value in iterative\/bot-to-bot loops: fix genuine correctness, security, or usability defects and push back to defer cosmetic nit churn rather than spinning endless polish rounds\./,
+      sharedInstr,
+      /Force convergence by milestone bar in iterative\/bot-to-bot loops: once agreed technical checks pass[\s\S]*reopen implementation only for a failing agreed check, live outage\/broken core path, material security\/integrity risk, an explicit owner ask, or a human domain owner explicitly holding sign-off on that item after seeing its cost\. Batch real-but-non-blocking findings and new UX additions onto the tracking ticket instead of opening another PR; push back to defer cosmetic nit churn\./,
     );
     assert.match(
-      readFileSync(join(sharedDir, "INSTRUCTIONS.md"), "utf8"),
+      sharedInstr,
+      /split \*\*what\*\*[\s\S]*from \*\*when\*\*[\s\S]*Treat colleague-bot audit bundles as candidate findings, never an automatic scope expansion mid-freeze\./,
+    );
+    assert.match(
+      sharedInstr,
       /\*\*Act as an orchestrator\*\*[\s\S]*trivial config\/memory\/watch JSON tweaks or 1–2 line edits[\s\S]*Delegate any non-trivial code, script, test, or repo edit/,
+    );
+    assert.match(
+      readFileSync(join(sharedDir, "memory", "fleet-ops.md"), "utf8"),
+      /Never bind open-ended code execution \(`cleanup\/polish`\) to a human sign-off `until`: once the named technical gate passes, narrow `scope` to verification and ticket-logging only/,
+    );
+    assert.match(
+      readFileSync(join(BOT_TEMPLATES_DIR, "README.md"), "utf8"),
+      /never bind open-ended code execution \(`cleanup\/polish`\) to a human sign-off `until`; narrow watch `scope` to verification and ticket-logging once the named technical gate passes/,
     );
 
     // Verify all concrete cold pointers in _shared/MEMORY.md exist on disk (skipping pattern paths like <slug>.md)

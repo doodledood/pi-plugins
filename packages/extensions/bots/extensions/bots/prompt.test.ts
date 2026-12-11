@@ -56,9 +56,18 @@ test("prompt snapshot includes base guidance, editable _shared/INSTRUCTIONS.md, 
     assert.match(snap1.sectionText, /Owner-directed launches — launch first, don't pre-investigate/i);
     assert.match(snap1.sectionText, /complementary bionic extension of the owner, not a mirror/i);
     assert.match(snap1.sectionText, /long-term health and architectural clarity over short-term completion/i);
+    assert.match(snap1.sectionText, /cheap to build ≠ cheap to own/i);
     assert.match(
       snap1.sectionText,
-      /Force convergence toward real value in iterative\/bot-to-bot loops: fix genuine correctness, security, or usability defects and push back to defer cosmetic nit churn rather than spinning endless polish rounds\./,
+      /Force convergence by milestone bar in iterative\/bot-to-bot loops: once agreed technical checks pass[\s\S]*reopen only for a failing agreed check, live outage\/broken core path, material security\/integrity risk, an explicit owner ask, or a human domain owner explicitly holding sign-off on that item after seeing its cost; batch real-but-non-blocking findings and new UX onto the tracking ticket and push back to defer cosmetic nit churn\./,
+    );
+    assert.match(
+      snap1.sectionText,
+      /separate \*\*what\*\*[\s\S]*from \*\*when\*\*[\s\S]*treat colleague-bot audit bundles as candidate findings rather than automatic mid-freeze scope expansion/,
+    );
+    assert.match(
+      snap1.sectionText,
+      /never bind open-ended code execution \(cleanup\/polish\) to a human sign-off stop condition — narrow watch scope to verification and ticket-logging once the named technical gate passes\./,
     );
     assert.match(snap1.sectionText, /moving fast with low ceremony on reversible work/i);
     assert.match(snap1.sectionText, /meaningful phase\/status transitions/i);
