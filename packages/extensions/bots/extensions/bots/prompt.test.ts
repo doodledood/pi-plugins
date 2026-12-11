@@ -63,6 +63,10 @@ test("prompt snapshot includes base guidance, editable _shared/INSTRUCTIONS.md, 
     );
     assert.match(
       snap1.sectionText,
+      /never bake test\/QA modes into production domains, and treat stacked defensive guards or error codes on one flag as a signal to delete or relocate it — raising prior ADRs — rather than adding another guard/,
+    );
+    assert.match(
+      snap1.sectionText,
       /separate \*\*what\*\*[\s\S]*from \*\*when\*\*[\s\S]*treat colleague-bot audit bundles as candidate findings rather than automatic mid-freeze scope expansion/,
     );
     assert.match(

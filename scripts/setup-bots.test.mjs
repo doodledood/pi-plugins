@@ -1846,6 +1846,10 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
     );
     assert.match(
       sharedInstr,
+      /plan approvals, and merge reviews — never rubber-stamp green CI or existing ADRs when a change puts test\/QA modes in production or stacks defensive guards\/error codes onto a wrong-layer flag \(push back to delete or move the concept and raise the ADR instead\)\./,
+    );
+    assert.match(
+      sharedInstr,
       /\*\*Act as an orchestrator\*\*[\s\S]*trivial config\/memory\/watch JSON tweaks or 1–2 line edits[\s\S]*Delegate any non-trivial code, script, test, or repo edit/,
     );
     assert.match(
@@ -1855,6 +1859,10 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
     assert.match(
       readFileSync(join(BOT_TEMPLATES_DIR, "README.md"), "utf8"),
       /never bind open-ended code execution \(`cleanup\/polish`\) to a human sign-off `until`; narrow watch `scope` to verification and ticket-logging once the named technical gate passes/,
+    );
+    assert.match(
+      readFileSync(join(BOT_TEMPLATES_DIR, "README.md"), "utf8"),
+      /Add both private `#<name>-bot-pings` and `#<name>-bot-log` channel IDs to `~\/\.pi\/agent\/bots\/_shared\/slack-muted\.json`[\s\S]*0 tokens/,
     );
 
     // Verify all concrete cold pointers in _shared/MEMORY.md exist on disk (skipping pattern paths like <slug>.md)
