@@ -65,7 +65,11 @@ import {
   run as runInbox,
   triageWithFlash,
 } from "../packages/extensions/bots/templates/slack-inbox.mjs";
-import { run as runSelfDm } from "../packages/extensions/bots/templates/slack-self-dm.mjs";
+import {
+  findBotWhoSentSlackMessage,
+  resolveBotPostOwner,
+  run as runSelfDm,
+} from "../packages/extensions/bots/templates/slack-self-dm.mjs";
 import {
   activateTakeover,
   buildTakeoverPrompt,
@@ -4031,6 +4035,316 @@ Text:
       .map((l) => JSON.parse(l));
     assert.ok(logRows.some((r) => r.channelId === "C103" && r.stage2Status === "queued"));
     assert.ok(logRows.some((r) => r.channelId === "C106" && r.stage2Status === "skipped_watched"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("slack-self-dm: attributes untagged specialist bot_post via session.jsonl (and worker sidecars) without false-matching ?thread_ts= and routes top-level replies cleanly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-selfdm-toplevel-"));
+  try {
+    mkdirSync(join(dir, "_shared"), { recursive: true });
+    mkdirSync(join(dir, "chief-of-staff"), { recursive: true });
+    mkdirSync(join(dir, "billing-ops", "session", "workers"), { recursive: true });
+    mkdirSync(join(dir, "frontend-ops"), { recursive: true });
+
+    writeFileSync(join(dir, "chief-of-staff", "bot.json"), JSON.stringify({ id: "chief-of-staff", name: "Chief of Staff", role: "General" }));
+    writeFileSync(join(dir, "billing-ops", "bot.json"), JSON.stringify({ id: "billing-ops", name: "Billing Ops", role: "Billing" }));
+    writeFileSync(join(dir, "billing-ops", ".lock"), JSON.stringify({ pid: process.pid }));
+    writeFileSync(join(dir, "frontend-ops", "bot.json"), JSON.stringify({ id: "frontend-ops", name: "Frontend Ops", role: "UI" }));
+    writeFileSync(join(dir, "frontend-ops", ".lock"), JSON.stringify({ pid: process.pid }));
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "U111",
+        ownerName: "Owner",
+        workspaceUrl: "https://example.slack.com",
+        selfDmChannelId: "D111",
+        selfDmMinPollIntervalMs: 0,
+        defaultBotId: "chief-of-staff",
+        triage: { enabled: false },
+      }),
+    );
+
+    const botPostTs = "1796989057.281449";
+    const workerPostTs = "1796995000.000001";
+    writeFileSync(
+      join(dir, "billing-ops", "session.jsonl"),
+      `${JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: "slack_send_message",
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                message_link: "https://example.slack.com/archives/D111/p1796989057281449",
+                message_context: { message_ts: botPostTs, channel_id: "D111" },
+              }),
+            },
+          ],
+          details: { server: "slack", tool: "slack_send_message" },
+          isError: false,
+        },
+      })}\n`,
+    );
+    writeFileSync(
+      join(dir, "billing-ops", "session", "workers", "w-1.jsonl"),
+      `${JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: "mcp",
+          details: { mode: "call", server: "slack", tool: "slack_send_message", canonicalTool: "slack_send_message" },
+          content: [{ type: "text", text: JSON.stringify({ message_link: `https://example.slack.com/archives/D111/p${workerPostTs.replace(".", "")}` }) }],
+          isError: false,
+        },
+      })}\n`,
+    );
+    // Decoy in frontend-ops: a thread reply with ?thread_ts=<botPostTs> and an errored send must never match!
+    writeFileSync(
+      join(dir, "frontend-ops", "session.jsonl"),
+      [
+        JSON.stringify({
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolName: "slack_send_message",
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  message_link: `https://example.slack.com/archives/D111/p1796989090000001?thread_ts=${botPostTs}&cid=D111`,
+                  message_context: { message_ts: "1796989090.000001", channel_id: "D111" },
+                }),
+              },
+            ],
+            isError: false,
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolName: "slack_send_message",
+            content: [{ type: "text", text: JSON.stringify({ message_ts: botPostTs, channel_id: "D111" }) }],
+            isError: true,
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const fleet = [
+      { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+      { id: "frontend-ops", dir: join(dir, "frontend-ops") },
+      { id: "billing-ops", dir: join(dir, "billing-ops") },
+    ];
+    assert.equal(findBotWhoSentSlackMessage(dir, fleet, { channelId: "D111", messageTs: botPostTs }), "billing-ops");
+    assert.equal(findBotWhoSentSlackMessage(dir, fleet, { channelId: "D111", messageTs: workerPostTs }), "billing-ops");
+    assert.deepEqual(
+      resolveBotPostOwner({ text: "🤖 [frontend-ops] Status", channelId: "D111", messageTs: botPostTs, botsRoot: dir, bots: fleet, defaultBotId: "chief-of-staff" }),
+      { botId: "frontend-ops", attributed: true, source: "tag" },
+    );
+
+    const emitted = [];
+    const sentSlack = [];
+    let channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)\n\n=== Message from Owner (U111) at 12:00 ===\nMessage TS: 1796985000.000001\n> baseline`,
+    });
+    let threadRaw = "";
+    let threadForTs = "";
+    const makeCtx = (nowMs) => ({
+      botsRoot: dir,
+      manual: true,
+      now: () => nowMs,
+      bot: { id: "chief-of-staff", name: "Chief of Staff", dir: join(dir, "chief-of-staff") },
+      state: {},
+      saveState: async () => {},
+      emit: (m) => emitted.push(m),
+      mcp: {
+        call: async (tool, args) => {
+          if (tool === "slack_send_message") {
+            sentSlack.push(args);
+            return JSON.stringify({ message_link: "https://example.slack.com/archives/D111/p1796999999000001" });
+          }
+          if (tool === "slack_read_channel") return channelRaw;
+          if (tool === "slack_read_thread") return args.message_ts === threadForTs ? threadRaw : "";
+          return "";
+        },
+      },
+    });
+
+    await runSelfDm(makeCtx(1796989000 * 1000));
+
+    // 1. Untagged billing-ops bot_post attributes to billing-ops
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)
+
+=== Message from Owner (U111) at 13:37 ===
+Message TS: ${botPostTs}
+> :robot_face: *Decision needed:* Option A, B, or C?
+> *Sent using* <@U_MCP|Slack MCP>`,
+    });
+    await runSelfDm(makeCtx(1796989070 * 1000));
+    const statePath = join(dir, "_shared", "state", "slack-self-dm-state.json");
+    const st1 = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.equal(st1.activeThreads[botPostTs]?.botId, "billing-ops");
+    assert.equal(st1.activeThreads[botPostTs]?.attributed, true);
+
+    // 2. Top-level reply 28m later without 'hey bot' routes straight to billing-ops with bot post context
+    const replyTs = "1796990728.987749";
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)
+
+=== Message from Owner (U111) at 14:05 ===
+Message TS: ${replyTs}
+> Let's do C and check the shared UI kit
+
+=== Message from Owner (U111) at 13:37 ===
+Message TS: ${botPostTs}
+> :robot_face: *Decision needed:* Option A, B, or C?`,
+    });
+    await runSelfDm(makeCtx(1796990740 * 1000));
+    const billingInbox = join(dir, "billing-ops", "inbox");
+    assert.equal(emitted.length, 0);
+    assert.equal(readdirSync(billingInbox).length, 1);
+    const env1 = JSON.parse(readFileSync(join(billingInbox, readdirSync(billingInbox)[0]), "utf8"));
+    assert.match(env1.message, /top-level reply to recent bot post/);
+    assert.match(env1.message, /Let's do C and check the shared UI kit/);
+    assert.match(env1.message, /Decision needed:/);
+    assert.match(env1.message, /unrelated personal scratchpad note/i);
+
+    // 3. Cross-poll continuation 20s later routes into same thread; note 10m later is ignored ($0)
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)
+
+=== Message from Owner (U111) at 14:05:48 ===
+Message TS: 1796990748.000001
+> also check staging logs
+
+=== Message from Owner (U111) at 14:05 ===
+Message TS: ${replyTs}
+> Let's do C and check the shared UI kit
+
+=== Message from Owner (U111) at 13:37 ===
+Message TS: ${botPostTs}
+> :robot_face: *Decision needed:* Option A, B, or C?`,
+    });
+    await runSelfDm(makeCtx(1796990760 * 1000));
+    assert.equal(readdirSync(billingInbox).length, 2);
+
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)
+
+=== Message from Owner (U111) at 14:15 ===
+Message TS: 1796991348.000001
+> buy coffee filters
+
+=== Message from Owner (U111) at 14:05:48 ===
+Message TS: 1796990748.000001
+> also check staging logs`,
+    });
+    await runSelfDm(makeCtx(1796991360 * 1000));
+    assert.equal(readdirSync(billingInbox).length, 2, "personal note >2m after reply must stay ignored");
+    assert.equal(emitted.length, 0);
+
+    // 4. Bare URL pasted 3h after an unanswered bot_post (> 2h window) is ignored ($0)
+    const oldPostTs = "1796992000.000001";
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)\n\n=== Message from Owner (U111) at 14:26 ===\nMessage TS: ${oldPostTs}\n> :robot_face: Build is ready`,
+    });
+    await runSelfDm(makeCtx(1796992010 * 1000));
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)
+
+=== Message from Owner (U111) at 17:26 ===
+Message TS: 1797002800.000001
+> https://example.com/article-bookmark
+
+=== Message from Owner (U111) at 14:26 ===
+Message TS: ${oldPostTs}
+> :robot_face: Build is ready`,
+    });
+    await runSelfDm(makeCtx(1797002810 * 1000));
+    assert.equal(emitted.length, 0, "bookmark pasted >2h after bot_post must be ignored");
+
+    // 5. Self-healing attribution on in-thread reply when session.jsonl flushes after initial poll
+    const lateFlushTs = "1797003000.000001";
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)\n\n=== Message from Owner (U111) at 17:30 ===\nMessage TS: ${lateFlushTs}\n> :robot_face: Ready to ship UI fix?`,
+    });
+    await runSelfDm(makeCtx(1797003010 * 1000));
+    writeFileSync(
+      join(dir, "frontend-ops", "session.jsonl"),
+      `${JSON.stringify({
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolName: "slack_send_message",
+          content: [{ type: "text", text: JSON.stringify({ ok: true, ts: lateFlushTs, channel: "D111" }) }],
+          isError: false,
+        },
+      })}\n`,
+    );
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)\n\n=== Message from Owner (U111) at 17:30 ===\nMessage TS: ${lateFlushTs}\n> :robot_face: Ready to ship UI fix?\nThread: 1 reply (latest: 17:32)`,
+    });
+    threadForTs = lateFlushTs;
+    threadRaw = JSON.stringify({
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: 17:30\nMessage TS: ${lateFlushTs}\n> :robot_face: Ready to ship UI fix?\n\n=== THREAD REPLIES (1 total) ===\n--- Reply 1 of 1 ---\nFrom: Owner (U111)\nTime: 17:32\nMessage TS: 1797003120.000001\n> yes go ahead`,
+    });
+    await runSelfDm(makeCtx(1797003130 * 1000));
+    assert.equal(readdirSync(join(dir, "frontend-ops", "inbox")).length, 1, "in-thread reply must self-heal attribution to frontend-ops");
+    assert.equal(emitted.length, 0);
+
+    // 6. Top-level 'stop' after a linkedTarget takeover bot_post revokes takeover deterministically
+    writeFileSync(
+      join(dir, "billing-ops", "rules.json"),
+      JSON.stringify({ schemaVersion: 1, rules: [{ id: "slack-auto-C555-1796201446_670349", tool: "*slack_send_message", effect: "allow" }] }),
+    );
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)
+
+=== Message from Owner (U111) at 17:41 ===
+Message TS: 1797003660.000001
+> stop
+
+=== Message from Owner (U111) at 17:40 ===
+Message TS: 1797003600.000001
+> :robot_face: [billing-ops] Took over https://example.slack.com/archives/C555/p1796660223858719?thread_ts=1796201446.670349 (autonomous Q&A active 24h).`,
+    });
+    await runSelfDm(makeCtx(1797003670 * 1000));
+    assert.equal(JSON.parse(readFileSync(join(dir, "billing-ops", "rules.json"), "utf8")).rules.length, 0);
+    assert.equal(sentSlack.length, 1);
+
+    // 7. selfDmTopLevelReplyMaxAgeHours: 0 disables implicit top-level replies cleanly
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "U111",
+        ownerName: "Owner",
+        workspaceUrl: "https://example.slack.com",
+        selfDmChannelId: "D111",
+        selfDmMinPollIntervalMs: 0,
+        selfDmTopLevelReplyMaxAgeHours: 0,
+        defaultBotId: "chief-of-staff",
+        triage: { enabled: false },
+      }),
+    );
+    channelRaw = JSON.stringify({
+      messages: `Channel: DM (D111)
+
+=== Message from Owner (U111) at 17:51 ===
+Message TS: 1797004260.000001
+> sounds good
+
+=== Message from Owner (U111) at 17:50 ===
+Message TS: 1797004200.000001
+> :robot_face: Quick question?`,
+    });
+    await runSelfDm(makeCtx(1797004270 * 1000));
+    assert.equal(emitted.length, 0, "selfDmTopLevelReplyMaxAgeHours: 0 must disable top-level implicit replies");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
