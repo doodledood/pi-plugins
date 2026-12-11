@@ -31,6 +31,7 @@ const DEFAULT_THRESHOLD_PRS = 12;
 const DEFAULT_COOLDOWN_HOURS = 72;
 const MAX_LISTED_CHANGES = 25;
 const MAX_TITLE_CHARS = 140;
+const ERROR_ALERT_THRESHOLD = 2;
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
@@ -49,6 +50,14 @@ const TEST_OR_LOCK_FILE_PATTERNS = [
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function invalidEntryDescriptor(entry, idx) {
+  const id = isPlainObject(entry) && typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : "";
+  const rawSig = JSON.stringify(entry);
+  const key = id ? `id:${id}` : `idx:${idx}:${rawSig.slice(0, 120)}`;
+  const label = id ? `"${id}" (index ${idx})` : `index ${idx}`;
+  return { key, label, signature: rawSig };
 }
 
 function writeJsonAtomic(filePath, data) {
@@ -514,14 +523,24 @@ export async function run(ctx, deps = {}) {
 
   const prevRepos =
     isPlainObject(ctx.state) && isPlainObject(ctx.state.repos) ? ctx.state.repos : {};
+  const prevSchemaErrors =
+    isPlainObject(ctx.state) && isPlainObject(ctx.state.schemaErrors) ? ctx.state.schemaErrors : {};
+  const prevWatchErrors =
+    isPlainObject(ctx.state) && isPlainObject(ctx.state.watchErrors) ? ctx.state.watchErrors : {};
 
   if (rawWatches.length === 0) {
-    if (Object.keys(prevRepos).length > 0) {
-      await ctx.saveState({ repos: {}, checkedAt: nowIso });
+    if (
+      Object.keys(prevRepos).length > 0 ||
+      Object.keys(prevSchemaErrors).length > 0 ||
+      Object.keys(prevWatchErrors).length > 0
+    ) {
+      await ctx.saveState({ repos: {}, schemaErrors: {}, watchErrors: {}, checkedAt: nowIso });
     }
     return;
   }
 
+  const errorAlertThreshold =
+    typeof deps.errorAlertThreshold === "number" ? deps.errorAlertThreshold : ERROR_ALERT_THRESHOLD;
   const hasMockedFetch = Boolean(deps.fetchHeadCommit || deps.fetchCompare || deps.fetchMergedPrs);
   const fetchDefaultBranch =
     deps.fetchDefaultBranch || (hasMockedFetch ? async () => DEFAULT_BRANCH_FALLBACK : defaultFetchDefaultBranch);
@@ -529,7 +548,24 @@ export async function run(ctx, deps = {}) {
   const fetchCompare = deps.fetchCompare || defaultFetchCompare;
   const fetchMergedPrs = deps.fetchMergedPrs || defaultFetchMergedPrs;
 
-  const watches = rawWatches.map((w) => parseWatchEntry(w));
+  const watches = [];
+  const nextSchemaErrors = {};
+  const schemaWarnings = [];
+
+  for (let idx = 0; idx < rawWatches.length; idx++) {
+    const raw = rawWatches[idx];
+    try {
+      watches.push(parseWatchEntry(raw));
+    } catch (err) {
+      const desc = invalidEntryDescriptor(raw, idx);
+      const reason = err instanceof Error ? err.message : String(err);
+      nextSchemaErrors[desc.key] = desc.signature;
+      if (prevSchemaErrors[desc.key] !== desc.signature) {
+        schemaWarnings.push(`- Entry ${desc.label}: ${reason} Fix or remove in ${watchesFile}.`);
+      }
+    }
+  }
+
   const seenWatchIds = new Set();
   for (const w of watches) {
     if (seenWatchIds.has(w.id)) {
@@ -538,6 +574,8 @@ export async function run(ctx, deps = {}) {
     seenWatchIds.add(w.id);
   }
   const nextRepos = {};
+  const nextWatchErrors = {};
+  const fetchErrorAlerts = [];
   const pendingByTarget = new Map(); // targetBotId -> [{ watch, prompt, headSha }]
   const scriptPath = deps.scriptPath || fileURLToPath(import.meta.url);
   const currentBotId = ctx.bot?.id || DEFAULT_BOT_ID;
@@ -546,131 +584,155 @@ export async function run(ctx, deps = {}) {
   for (const watch of watches) {
     const rawPrev = isPlainObject(prevRepos[watch.id]) ? prevRepos[watch.id] : null;
     const prev = rawPrev && (!rawPrev.repo || rawPrev.repo === watch.repo) ? rawPrev : null;
-    const branch = watch.branch || prev?.branch || (await fetchDefaultBranch(watch.repo, ctx.signal));
 
-    // Cold start: silently seed lastAuditedSha from current HEAD without waking.
-    if (!prev || typeof prev.lastAuditedSha !== "string" || !SHA_RE.test(prev.lastAuditedSha)) {
-      const head = await fetchHeadCommit(watch.repo, branch, ctx.signal);
-      nextRepos[watch.id] = {
+    try {
+      const branch = watch.branch || prev?.branch || (await fetchDefaultBranch(watch.repo, ctx.signal));
+
+      // Cold start: silently seed lastAuditedSha from current HEAD without waking.
+      if (!prev || typeof prev.lastAuditedSha !== "string" || !SHA_RE.test(prev.lastAuditedSha)) {
+        const head = await fetchHeadCommit(watch.repo, branch, ctx.signal);
+        nextRepos[watch.id] = {
+          repo: watch.repo,
+          branch,
+          lastAuditedSha: head.sha,
+          seededAt: nowIso,
+          lastAuditedAt: head.date || nowIso,
+          lastObservedHeadSha: head.sha,
+          lastMergedCount: 0,
+          lastCheckedAt: nowIso,
+        };
+        continue;
+      }
+
+      const lastAuditedSha = prev.lastAuditedSha;
+      let mergedCount = 0;
+      let items = [];
+      let headSha = lastAuditedSha;
+      let nonTestLoc = null;
+      let usedFallback = false;
+      let fallbackReason = "";
+
+      let compareData = null;
+      let compareError = null;
+      try {
+        compareData = await fetchCompare(watch.repo, lastAuditedSha, branch, ctx.signal);
+      } catch (err) {
+        if (ctx.signal?.aborted) throw err;
+        compareError = err instanceof Error ? err.message : String(err);
+      }
+
+      const compareStatus = String(compareData?.status || "").toLowerCase();
+      const needsFallback = Boolean(compareError) || compareStatus === "diverged" || compareStatus === "behind";
+
+      if (!needsFallback && compareData) {
+        if (compareStatus === "identical" || Number(compareData.ahead_by) === 0) {
+          mergedCount = 0;
+          items = [];
+          headSha = lastAuditedSha;
+          nonTestLoc = 0;
+        } else {
+          const summary = summarizeCompareChanges(compareData);
+          mergedCount = summary.mergedCount;
+          items = summary.items;
+          nonTestLoc = summary.nonTestLoc;
+          if (summary.truncated || !SHA_RE.test(summary.latestCommitSha)) {
+            const head = await fetchHeadCommit(watch.repo, branch, ctx.signal);
+            headSha = head.sha;
+          } else {
+            headSha = summary.latestCommitSha;
+          }
+        }
+      } else {
+        usedFallback = true;
+        fallbackReason = compareError || `compare status=${compareStatus}`;
+        const head = await fetchHeadCommit(watch.repo, branch, ctx.signal);
+        headSha = head.sha;
+        const limit = Math.max(30, watch.thresholdPrs * 2);
+        const prs = await fetchMergedPrs(watch.repo, branch, limit, ctx.signal);
+        const fallbackSummary = summarizeMergedPrsFallback(prs, {
+          lastAuditedSha,
+          baselineAtIso: prev.lastAuditedAt || prev.seededAt || "",
+        });
+        mergedCount = fallbackSummary.mergedCount;
+        items = fallbackSummary.items;
+        nonTestLoc = fallbackSummary.nonTestLoc;
+      }
+
+      const nextEntry = {
+        ...prev,
         repo: watch.repo,
         branch,
-        lastAuditedSha: head.sha,
-        seededAt: nowIso,
-        lastAuditedAt: head.date || nowIso,
-        lastObservedHeadSha: head.sha,
-        lastMergedCount: 0,
-        lastCheckedAt: nowIso,
-      };
-      continue;
-    }
-
-    const lastAuditedSha = prev.lastAuditedSha;
-    let mergedCount = 0;
-    let items = [];
-    let headSha = lastAuditedSha;
-    let nonTestLoc = null;
-    let usedFallback = false;
-    let fallbackReason = "";
-
-    let compareData = null;
-    let compareError = null;
-    try {
-      compareData = await fetchCompare(watch.repo, lastAuditedSha, branch, ctx.signal);
-    } catch (err) {
-      compareError = err instanceof Error ? err.message : String(err);
-    }
-
-    const compareStatus = String(compareData?.status || "").toLowerCase();
-    const needsFallback = Boolean(compareError) || compareStatus === "diverged" || compareStatus === "behind";
-
-    if (!needsFallback && compareData) {
-      if (compareStatus === "identical" || Number(compareData.ahead_by) === 0) {
-        mergedCount = 0;
-        items = [];
-        headSha = lastAuditedSha;
-        nonTestLoc = 0;
-      } else {
-        const summary = summarizeCompareChanges(compareData);
-        mergedCount = summary.mergedCount;
-        items = summary.items;
-        nonTestLoc = summary.nonTestLoc;
-        if (summary.truncated || !SHA_RE.test(summary.latestCommitSha)) {
-          const head = await fetchHeadCommit(watch.repo, branch, ctx.signal);
-          headSha = head.sha;
-        } else {
-          headSha = summary.latestCommitSha;
-        }
-      }
-    } else {
-      usedFallback = true;
-      fallbackReason = compareError || `compare status=${compareStatus}`;
-      const head = await fetchHeadCommit(watch.repo, branch, ctx.signal);
-      headSha = head.sha;
-      const limit = Math.max(30, watch.thresholdPrs * 2);
-      const prs = await fetchMergedPrs(watch.repo, branch, limit, ctx.signal);
-      const fallbackSummary = summarizeMergedPrsFallback(prs, {
         lastAuditedSha,
-        baselineAtIso: prev.lastAuditedAt || prev.seededAt || "",
+        lastObservedHeadSha: headSha,
+        lastMergedCount: mergedCount,
+        lastCheckedAt: nowIso,
+        ...(typeof nonTestLoc === "number" ? { lastNonTestLoc: nonTestLoc } : {}),
+      };
+      nextRepos[watch.id] = nextEntry;
+
+      const meetsPrThreshold = mergedCount >= watch.thresholdPrs;
+      const meetsLocThreshold =
+        watch.minNonTestLoc <= 0 || nonTestLoc === null || nonTestLoc >= watch.minNonTestLoc;
+
+      if (!meetsPrThreshold || !meetsLocThreshold) continue;
+
+      const cooldownMs = watch.cooldownHours * 3600_000;
+      const lastAlertMs = typeof prev.lastAlertedAt === "string" ? Date.parse(prev.lastAlertedAt) : Number.NaN;
+      if (cooldownMs > 0 && Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < cooldownMs) {
+        continue;
+      }
+
+      const advanceParts = [
+        "node",
+        quoteShellArg(scriptPath),
+        "--advance",
+        quoteShellArg(watch.id),
+        headSha,
+        "--bot",
+        quoteShellArg(currentBotId),
+        ...(triggerId !== DEFAULT_TRIGGER_ID ? ["--trigger-id", quoteShellArg(triggerId)] : []),
+      ];
+      const prompt = buildAuditWakePrompt({
+        watch,
+        branch,
+        lastAuditedSha,
+        headSha,
+        mergedCount,
+        nonTestLoc,
+        items,
+        usedFallback,
+        fallbackReason,
+        advanceCommand: advanceParts.join(" "),
       });
-      mergedCount = fallbackSummary.mergedCount;
-      items = fallbackSummary.items;
-      nonTestLoc = fallbackSummary.nonTestLoc;
+
+      const targetBot = watch.ownerBot || currentBotId;
+      const bucket = pendingByTarget.get(targetBot) || [];
+      bucket.push({ watch, prompt, headSha });
+      pendingByTarget.set(targetBot, bucket);
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      if (prev) nextRepos[watch.id] = prev;
+      const prevErr = prevWatchErrors[watch.id];
+      const count = Number(prevErr?.count || 0) + 1;
+      const alreadyAlerted = Boolean(prevErr?.alerted);
+      const shouldAlert = count >= errorAlertThreshold && !alreadyAlerted;
+      nextWatchErrors[watch.id] = { count, lastError: message, alerted: alreadyAlerted || shouldAlert };
+      if (shouldAlert) {
+        fetchErrorAlerts.push(
+          `- Repo audit watch "${watch.id}" (${watch.repo}): failed ${count} consecutive error(s) — ${message}. Fix or remove in ${watchesFile}.`,
+        );
+      }
     }
-
-    const nextEntry = {
-      ...prev,
-      repo: watch.repo,
-      branch,
-      lastAuditedSha,
-      lastObservedHeadSha: headSha,
-      lastMergedCount: mergedCount,
-      lastCheckedAt: nowIso,
-      ...(typeof nonTestLoc === "number" ? { lastNonTestLoc: nonTestLoc } : {}),
-    };
-    nextRepos[watch.id] = nextEntry;
-
-    const meetsPrThreshold = mergedCount >= watch.thresholdPrs;
-    const meetsLocThreshold =
-      watch.minNonTestLoc <= 0 || nonTestLoc === null || nonTestLoc >= watch.minNonTestLoc;
-
-    if (!meetsPrThreshold || !meetsLocThreshold) continue;
-
-    const cooldownMs = watch.cooldownHours * 3600_000;
-    const lastAlertMs = typeof prev.lastAlertedAt === "string" ? Date.parse(prev.lastAlertedAt) : Number.NaN;
-    if (cooldownMs > 0 && Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < cooldownMs) {
-      continue;
-    }
-
-    const advanceParts = [
-      "node",
-      quoteShellArg(scriptPath),
-      "--advance",
-      quoteShellArg(watch.id),
-      headSha,
-      "--bot",
-      quoteShellArg(currentBotId),
-      ...(triggerId !== DEFAULT_TRIGGER_ID ? ["--trigger-id", quoteShellArg(triggerId)] : []),
-    ];
-    const prompt = buildAuditWakePrompt({
-      watch,
-      branch,
-      lastAuditedSha,
-      headSha,
-      mergedCount,
-      nonTestLoc,
-      items,
-      usedFallback,
-      fallbackReason,
-      advanceCommand: advanceParts.join(" "),
-    });
-
-    const targetBot = watch.ownerBot || currentBotId;
-    const bucket = pendingByTarget.get(targetBot) || [];
-    bucket.push({ watch, prompt, headSha });
-    pendingByTarget.set(targetBot, bucket);
   }
 
   const selfPrompts = [];
+  if (schemaWarnings.length > 0) {
+    selfPrompts.push(`Invalid repo-audit watch entry(s) in ${watchesFile}:\n${schemaWarnings.join("\n")}`);
+  }
+  if (fetchErrorAlerts.length > 0) {
+    selfPrompts.push(`Repo-audit watch poll error(s) (isolated — sibling repos still polled):\n${fetchErrorAlerts.join("\n")}`);
+  }
   for (const [targetBot, entries] of pendingByTarget.entries()) {
     const combinedPrompt = entries.map((e) => e.prompt).join("\n\n=====\n\n");
     if (targetBot !== currentBotId && typeof ctx.sendToBot === "function") {
@@ -701,6 +763,8 @@ export async function run(ctx, deps = {}) {
 
   await ctx.saveState({
     repos: nextRepos,
+    schemaErrors: nextSchemaErrors,
+    watchErrors: nextWatchErrors,
     checkedAt: nowIso,
   });
 

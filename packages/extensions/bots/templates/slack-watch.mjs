@@ -30,8 +30,18 @@ const {
 const MESSAGE_TS_LINE_RE = /^Message TS:\s*(\d{10}\.\d{6})\b/gm;
 const ANY_TS_RE = /\b(\d{10}\.\d{6})\b/g;
 const MAX_RECENT_SKIPS = 20;
+const ERROR_ALERT_THRESHOLD = 2;
 
 const fmtList = (v) => (Array.isArray(v) ? v.filter(Boolean).join("; ") : typeof v === "string" ? v.trim() : "");
+
+function invalidEntryDescriptor(entry, idx) {
+  const isObj = Boolean(entry && typeof entry === "object" && !Array.isArray(entry));
+  const id = isObj && typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : "";
+  const rawSig = JSON.stringify(entry);
+  const key = id ? `id:${id}` : `idx:${idx}:${rawSig.slice(0, 120)}`;
+  const label = id ? `"${id}" (index ${idx})` : `index ${idx}`;
+  return { key, label, signature: rawSig };
+}
 
 export function parseSlackTarget(watch) {
   let channelId = typeof watch.channel_id === "string" ? watch.channel_id.trim() : "";
@@ -196,29 +206,70 @@ export async function run(ctx, deps = {}) {
     throw new Error(`Invalid JSON in ${watchesFile}: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  if (!Array.isArray(watches) || watches.length === 0) {
-    if (ctx.state?.cursors && Object.keys(ctx.state.cursors).length > 0) {
-      await ctx.saveState({ ...(ctx.state ?? {}), cursors: {} });
+  if (!Array.isArray(watches)) {
+    throw new Error(`Expected JSON array in ${watchesFile}`);
+  }
+
+  if (watches.length === 0) {
+    const hasStaleState =
+      (ctx.state?.cursors && Object.keys(ctx.state.cursors).length > 0) ||
+      (ctx.state?.schemaErrors && Object.keys(ctx.state.schemaErrors).length > 0) ||
+      (ctx.state?.watchErrors && Object.keys(ctx.state.watchErrors).length > 0);
+    if (hasStaleState) {
+      await ctx.saveState({ ...(ctx.state ?? {}), cursors: {}, schemaErrors: {}, watchErrors: {} });
     }
     return;
   }
 
   const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
+  const errorAlertThreshold =
+    typeof deps.errorAlertThreshold === "number" ? deps.errorAlertThreshold : ERROR_ALERT_THRESHOLD;
+  const prevSchemaErrors =
+    ctx.state && typeof ctx.state.schemaErrors === "object" && ctx.state.schemaErrors !== null
+      ? ctx.state.schemaErrors
+      : {};
+  const prevWatchErrors =
+    ctx.state && typeof ctx.state.watchErrors === "object" && ctx.state.watchErrors !== null
+      ? ctx.state.watchErrors
+      : {};
+  const nextSchemaErrors = {};
+  const nextWatchErrors = {};
+  const schemaWarnings = [];
+  const fetchErrorAlerts = [];
+
   const active = [];
+  const keptOnDisk = [];
   const expired = [];
 
-  for (const w of watches) {
-    if (!w || typeof w !== "object") continue;
+  for (let idx = 0; idx < watches.length; idx++) {
+    const w = watches[idx];
+    let target;
+    try {
+      if (!w || typeof w !== "object" || Array.isArray(w)) {
+        throw new Error("entry must be a JSON object with channel_id or a Slack /archives/<CHANNEL>/ link.");
+      }
+      target = parseSlackTarget(w);
+    } catch (err) {
+      const desc = invalidEntryDescriptor(w, idx);
+      const reason = err instanceof Error ? err.message : String(err);
+      nextSchemaErrors[desc.key] = desc.signature;
+      if (prevSchemaErrors[desc.key] !== desc.signature) {
+        schemaWarnings.push(`- Entry ${desc.label}: ${reason} Fix or remove in ${watchesFile}.`);
+      }
+      keptOnDisk.push(w);
+      continue;
+    }
     const expMs = typeof w.expiresAt === "string" ? Date.parse(w.expiresAt) : Number.NaN;
     if (Number.isFinite(expMs) && expMs <= nowMs) {
       expired.push(w);
     } else {
-      active.push(w);
+      active.push({ watch: w, target });
+      keptOnDisk.push(w);
     }
   }
 
   if (expired.length > 0) {
-    writeJsonAtomic(watchesFile, active);
+    writeJsonAtomic(watchesFile, keptOnDisk);
   }
 
   const botsRoot = resolveBotsRoot(ctx);
@@ -234,9 +285,8 @@ export async function run(ctx, deps = {}) {
   const nextCursors = {};
   const updates = [];
 
-  for (const w of active) {
+  for (const { watch: w, target } of active) {
     const id = String(w.id || w.link || w.channel_id || "watch");
-    const target = parseSlackTarget(w);
     const prev = typeof prevCursors[id] === "string" ? prevCursors[id] : "";
 
     // Always request "detailed" format so Slack MCP includes `Message TS:` for every message
@@ -258,7 +308,25 @@ export async function run(ctx, deps = {}) {
           };
 
     const toolName = target.kind === "thread" ? "slack_read_thread" : "slack_read_channel";
-    const raw = await ctx.mcp.call(toolName, args, "slack");
+    let raw;
+    try {
+      raw = await ctx.mcp.call(toolName, args, "slack");
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      if (prev) nextCursors[id] = prev;
+      const prevErr = prevWatchErrors[id];
+      const count = Number(prevErr?.count || 0) + 1;
+      const alreadyAlerted = Boolean(prevErr?.alerted);
+      const shouldAlert = count >= errorAlertThreshold && !alreadyAlerted;
+      nextWatchErrors[id] = { count, lastError: message, alerted: alreadyAlerted || shouldAlert };
+      if (shouldAlert) {
+        fetchErrorAlerts.push(
+          `- Watch "${id}" (${target.kind} ${target.channelId}${target.threadTs ? ` / ${target.threadTs}` : ""}): failed ${count} consecutive error(s) — ${message}. Fix or remove in ${watchesFile}.`,
+        );
+      }
+      continue;
+    }
     const { text, parsed, newest } = extractWatchMessages(raw, target.kind);
 
     if (!prev) {
@@ -358,11 +426,21 @@ export async function run(ctx, deps = {}) {
 
   await ctx.saveState({
     cursors: nextCursors,
+    schemaErrors: nextSchemaErrors,
+    watchErrors: nextWatchErrors,
     checkedAt: nowIso,
     ...(recentSkips.length > 0 ? { recentSkips } : {}),
   });
 
   const sections = [];
+
+  if (schemaWarnings.length > 0) {
+    sections.push(`Invalid Slack watch entry(s) in ${watchesFile}:\n${schemaWarnings.join("\n")}`);
+  }
+
+  if (fetchErrorAlerts.length > 0) {
+    sections.push(`Slack watch poll error(s) (isolated — sibling watches still polled):\n${fetchErrorAlerts.join("\n")}`);
+  }
 
   if (wakeUpdates.length > 0) {
     const blocks = wakeUpdates.map(({ watch, id, target, newest, body }) => {

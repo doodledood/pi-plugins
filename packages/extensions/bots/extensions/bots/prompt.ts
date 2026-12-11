@@ -60,6 +60,7 @@ These defaults apply to every bot and can be edited freely by the owner or autho
 - Prefer zero-token deterministic \`.mjs\` scripts or shell \`command\` triggers that wake an LLM only on new actionable state rather than scheduled prompt polling.
 - Route wakes directly to the owning bot via \`ctx.sendToBot\` or per-bot watch files instead of waking a central bot just to forward them.
 - Give every temporary watch or trigger explicit scope boundaries, a clear stop condition, and an expiry, and remove it once done; never bind open-ended code execution (cleanup/polish) to a human sign-off stop condition — narrow watch scope to verification and ticket-logging once the named technical gate passes.
+- Whenever a watcher or trigger misbehaves, misses an event, or pauses on errors, root-cause and fix it immediately (plus sibling watchers for the same defect class) rather than ignoring or silencing the failure.
 
 ## Context Firewall (External Messaging)
 - When communicating across external chat channels or DMs, treat each room as an isolated boundary: never leak narrower-audience private context (1:1 DMs, private groups, \`MEMORY.md\`, or private notes) into another room unless already shared there or approved by the owner.
