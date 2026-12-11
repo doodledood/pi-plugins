@@ -50,6 +50,15 @@ Read on demand when adding/removing watches, muting Slack threads, checking Slac
 - Default `autoUnsubscribeOn` is `["merged", "closed"]`; add `"ready_to_merge"`, `"ci_green"`, or `"approved"` for one-shot watches.
 - **Safe stacked-PR merging (`safe-merge-retarget.mjs`, never `gh pr edit`):** Run `node ~/.pi/agent/bots/_shared/safe-merge-retarget.mjs <pr-url> --match-head-commit <sha>` (optional `--method squash|merge|rebase`, `--delete-branch`, `--dry-run`) to retarget every open child PR via GitHub REST `PATCH` and verify each moved strictly before merging the parent via REST `PUT` with atomic `sha` pinning.
 
+## Velocity-triggered whole-repo architectural audits (`repo-audit-watches.json`)
+
+*(Remove if GitHub repo velocity auditing is unused.)*
+
+- Configure tracked repos in `<bot>/repo-audit-watches.json` (`{ id, repo, branch?, thresholdPrs?, minNonTestLoc?, cooldownHours?, ownerBot?, principlesHint?, note? }`) polled on a twice-daily cron (for example `"0 10,16 * * 1-5"`) via `_shared/repo-audit-watch.mjs` at zero tokens when idle.
+- Cold start seeds `lastAuditedSha` silently from default-branch HEAD; subsequent ticks compare `lastAuditedSha...<branch>` (excluding automated release/version-bump commits, with merged-PR fallback on force-pushed bases) and route a read-only audit wake straight to `ownerBot` via `ctx.sendToBot` once `mergedCount >= thresholdPrs` (and optional `minNonTestLoc`, respecting `cooldownHours`).
+- Audits stay strictly read-only (one `bot_session` worker running `/figure-out --autonomous` + `deletion-pass` across the 5 diff-invisible whole-repo questions → `<=1-page` Ranked Read for owner go/no-go; never auto-open refactor PRs without approval).
+- Once an audit finishes, advance the watermark with `node ~/.pi/agent/bots/_shared/repo-audit-watch.mjs --advance <id> [sha] --bot chief-of-staff`.
+
 ## Muting Slack, per-thread takeovers & reading Slack history
 
 *(Remove if Slack is unused.)*
