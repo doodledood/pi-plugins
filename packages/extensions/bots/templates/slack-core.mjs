@@ -725,6 +725,14 @@ async function invokePiOnce({
   return { text, usage, model, serviceTier: tier || "standard" };
 }
 
+const MIN_FAIR_SHARE_MS = 8_000;
+
+function isTimeoutError(err) {
+  if (err && typeof err === "object" && (err.code === "ETIMEDOUT" || err.name === "TimeoutError")) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\b(?:timed?\s*out|timeout|etimedout)\b/i.test(msg);
+}
+
 export async function runPiFlashJson({
   sysPrompt,
   userPrompt,
@@ -747,23 +755,41 @@ export async function runPiFlashJson({
     .map(expandPath)
     .filter((p) => p && existsSync(p));
 
-  const attempts = buildTriageAttempts(t);
+  const queue = buildTriageAttempts(t);
   const errors = [];
-  for (const attempt of attempts) {
+  while (queue.length > 0) {
     if (signal?.aborted) throw new Error("aborted");
+    const remainingAttempts = queue.length;
+    const attempt = queue.shift();
     let timeoutMs = effectivePerAttemptMs;
     if (deadlineMs > 0) {
-      const remainingMs = deadlineMs - now();
+      const remainingMs = Math.floor(deadlineMs - now());
       if (remainingMs < 1_000) {
         errors.push("budget exhausted");
         break;
       }
-      timeoutMs = Math.min(effectivePerAttemptMs, remainingMs);
+      const fairShareMs = Math.max(MIN_FAIR_SHARE_MS, Math.floor(remainingMs / remainingAttempts));
+      timeoutMs = Math.min(effectivePerAttemptMs, remainingMs, fairShareMs);
     }
     try {
       return await invoke({ sysPrompt, userPrompt, ...attempt, extraExts, timeoutMs, signal });
     } catch (err) {
       errors.push(`${attempt.model || "default"}(${attempt.serviceTier || "std"}): ${err instanceof Error ? err.message : String(err)}`);
+      // When a timed-out attempt still has same-model retries queued ahead of other distinct models
+      // (e.g. flex -> standard on a hung provider), defer the same-model retries behind the distinct
+      // fallbacks so cross-provider failover happens immediately instead of timing out twice.
+      if (isTimeoutError(err) && queue.length > 1) {
+        const otherModels = [];
+        const sameModel = [];
+        for (const next of queue) {
+          if (next.model === attempt.model) sameModel.push(next);
+          else otherModels.push(next);
+        }
+        if (otherModels.length > 0 && sameModel.length > 0) {
+          queue.length = 0;
+          queue.push(...otherModels, ...sameModel);
+        }
+      }
     }
   }
   throw new Error(errors.join(" -> "));
