@@ -4728,3 +4728,135 @@ test("watcher templates (pr-watch, slack-watch, repo-audit-watch): loud deduped 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover prevent cross-provider starvation", async () => {
+  const fourAttemptConfig = {
+    triage: {
+      model: "openai/gpt-5-mini",
+      thinking: "low",
+      serviceTier: "flex",
+      timeoutMs: 45_000,
+      fallbackModels: [
+        { model: "openai/gpt-5-mini", thinking: "low" },
+        { model: "anthropic/claude-haiku-4-5", thinking: "low" },
+        { model: "google/gemini-2.5-flash", thinking: "low" },
+      ],
+    },
+  };
+
+  // 1. All 4 attempts time out under totalBudgetMs: 35_000, perAttemptMaxMs: 20_000:
+  //    fair-share slices evenly (8750ms each) and tries both cross-provider fallbacks before retrying primary(std)
+  {
+    let fakeNow = 100_000;
+    const calls = [];
+    await assert.rejects(
+      runPiFlashJson({
+        sysPrompt: "s",
+        userPrompt: "u",
+        config: fourAttemptConfig,
+        totalBudgetMs: 35_000,
+        perAttemptMaxMs: 20_000,
+        now: () => fakeNow,
+        invoke: async ({ model, serviceTier, timeoutMs }) => {
+          calls.push({ model, tier: serviceTier || "std", timeoutMs });
+          fakeNow += timeoutMs;
+          throw new Error(`timed out after ${timeoutMs}ms`);
+        },
+      }),
+      (err) => {
+        assert.doesNotMatch(err.message, /budget exhausted/);
+        return true;
+      },
+    );
+    assert.deepEqual(calls, [
+      { model: "openai/gpt-5-mini", tier: "flex", timeoutMs: 8_750 },
+      { model: "anthropic/claude-haiku-4-5", tier: "std", timeoutMs: 8_750 },
+      { model: "google/gemini-2.5-flash", tier: "std", timeoutMs: 8_750 },
+      { model: "openai/gpt-5-mini", tier: "std", timeoutMs: 8_750 },
+    ]);
+  }
+
+  // 2. When primary(flex) times out, cross-provider fallback runs BEFORE primary(std) and succeeds
+  {
+    let fakeNow = 200_000;
+    const tried = [];
+    const res = await runPiFlashJson({
+      sysPrompt: "s",
+      userPrompt: "u",
+      config: fourAttemptConfig,
+      totalBudgetMs: 35_000,
+      perAttemptMaxMs: 20_000,
+      now: () => fakeNow,
+      invoke: async ({ model, serviceTier, timeoutMs }) => {
+        tried.push(`${model}(${serviceTier || "std"})@${timeoutMs}`);
+        if (model === "openai/gpt-5-mini") {
+          fakeNow += timeoutMs;
+          throw new Error(`timed out after ${timeoutMs}ms`);
+        }
+        fakeNow += 1_800;
+        return { text: '{"decisions":[]}', usage: null, model, serviceTier: "standard" };
+      },
+    });
+    assert.equal(res.model, "anthropic/claude-haiku-4-5");
+    assert.deepEqual(tried, [
+      "openai/gpt-5-mini(flex)@8750",
+      "anthropic/claude-haiku-4-5(std)@8750",
+    ]);
+  }
+
+  // 3. When primary(flex) fails fast with a non-timeout error, primary(std) STILL runs immediately next and reclaims unused budget
+  {
+    let fakeNow = 300_000;
+    const tried = [];
+    const res = await runPiFlashJson({
+      sysPrompt: "s",
+      userPrompt: "u",
+      config: fourAttemptConfig,
+      totalBudgetMs: 35_000,
+      perAttemptMaxMs: 20_000,
+      now: () => fakeNow,
+      invoke: async ({ model, serviceTier, timeoutMs }) => {
+        tried.push(`${model}(${serviceTier || "std"})@${timeoutMs}`);
+        if (serviceTier === "flex") {
+          fakeNow += 500;
+          throw new Error("400 service_tier not supported");
+        }
+        fakeNow += 1_500;
+        return { text: '{"decisions":[]}', usage: null, model, serviceTier: "standard" };
+      },
+    });
+    assert.equal(res.model, "openai/gpt-5-mini");
+    assert.equal(res.serviceTier, "standard");
+    assert.deepEqual(tried, [
+      "openai/gpt-5-mini(flex)@8750",
+      "openai/gpt-5-mini(std)@11500",
+    ]);
+  }
+
+  // 4. Single-model flex ladder (no distinct fallback models) still retries primary(std) after timeout
+  {
+    let fakeNow = 400_000;
+    const tried = [];
+    const res = await runPiFlashJson({
+      sysPrompt: "s",
+      userPrompt: "u",
+      config: { triage: { model: "openai/gpt-5-mini", serviceTier: "flex", fallbackModels: [], timeoutMs: 45_000 } },
+      totalBudgetMs: 35_000,
+      perAttemptMaxMs: 20_000,
+      now: () => fakeNow,
+      invoke: async ({ model, serviceTier, timeoutMs }) => {
+        tried.push(`${model}(${serviceTier || "std"})@${timeoutMs}`);
+        if (serviceTier === "flex") {
+          fakeNow += timeoutMs;
+          throw new Error(`timed out after ${timeoutMs}ms`);
+        }
+        return { text: '{"decisions":[]}', usage: null, model, serviceTier: "standard" };
+      },
+    });
+    assert.equal(res.model, "openai/gpt-5-mini");
+    assert.deepEqual(tried, [
+      "openai/gpt-5-mini(flex)@17500",
+      "openai/gpt-5-mini(std)@17500",
+    ]);
+  }
+});

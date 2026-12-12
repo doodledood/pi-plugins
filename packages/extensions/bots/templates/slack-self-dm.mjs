@@ -272,6 +272,8 @@ export async function routeWithFlash(promptText, bots, config, signal) {
       config,
       signal,
       maxTimeoutMs: 25_000,
+      totalBudgetMs: 30_000,
+      perAttemptMaxMs: 15_000,
     });
     const m = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").match(/\{[\s\S]*\}/);
     if (m) {
