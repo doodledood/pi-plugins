@@ -26,8 +26,8 @@ const expectedSetupSkills = ["deletion-pass", "telegram"];
 const expectedEnabledModels = [
   "anthropic/claude-opus-5-5:high",
   "anthropic/claude-opus-5-5-full:high",
-  "openai/gpt-6.2-astra:medium",
-  "openai/gpt-6.2-sol:high",
+  "openai/gpt-6.3-astra-300k:max",
+  "openai/gpt-6.3-astra:max",
   "anthropic/claude-fable-5-2:max",
   "google/gemini-4-neon-300k:high",
   "google/gemini-4-neon:high",
@@ -178,8 +178,8 @@ if (setupGoalController) {
 }
 const setupAdvisor = readJson(join(root, "setup", "configs", "advisor-consult.json"));
 if (setupAdvisor) {
-  if (setupAdvisor.defaultModel !== "openai/gpt-6.2-astra") {
-    errors.push("setup/configs/advisor-consult.json: defaultModel must be openai/gpt-6.2-astra");
+  if (setupAdvisor.defaultModel !== "openai/gpt-6.3-astra") {
+    errors.push("setup/configs/advisor-consult.json: defaultModel must be openai/gpt-6.3-astra");
   }
   if (setupAdvisor.defaultThinking !== "max") {
     errors.push("setup/configs/advisor-consult.json: defaultThinking must be max");
@@ -193,12 +193,14 @@ if (setupAdvisor) {
 // The full profile's operating boundaries live here rather than in models.json, so this is
 // the one place they are stated: an exact id set (no stale aliases) with each window pair.
 // Opus 5.5 is a plan/execute pair: claude-opus-5-5 is the 300K execution window and claude-opus-5-5-full
-// the unrestricted planning window. Gemini 4 Neon pairs the direct 1,048,576-token model with
-// gemini-4-neon-300k for a 300K execution window. Fable 5.2 is unrestricted. claude-fable-5-1-full is the
-// retired Fable 5.1 slot, kept only because Pi continues a session whose model id has vanished on the default model.
+// the unrestricted planning window. GPT-6.3 Astra pairs gpt-6.3-astra-300k (300K execution window)
+// with gpt-6.3-astra (unrestricted 1.05M planning window, overriding the catalog's 272K default).
+// Gemini 4 Neon pairs the direct 1,048,576-token model with gemini-4-neon-300k for a 300K execution
+// window. Fable 5.2 is unrestricted. claude-fable-5-1-full is the retired Fable 5.1 slot, kept only
+// because Pi continues a session whose model id has vanished on the default model.
 const expectedSetupAliases = new Map([
-  ["gpt-6.2-astra", { contextWindow: 272000, targetContextWindow: 1050000 }],
-  ["gpt-6.2-sol", { contextWindow: 272000, targetContextWindow: 1050000 }],
+  ["gpt-6.3-astra-300k", { contextWindow: 300000, targetContextWindow: 1050000 }],
+  ["gpt-6.3-astra", { contextWindow: 1050000, targetContextWindow: 1050000 }],
   ["gpt-5.6-luna", { contextWindow: 270000, targetContextWindow: 1050000 }],
   ["gpt-6-luna", { contextWindow: 270000, targetContextWindow: 1050000 }],
   ["claude-opus-5-5", { contextWindow: 300000, targetContextWindow: 1000000 }],
