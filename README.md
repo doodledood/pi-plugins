@@ -20,7 +20,8 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
 ### Guided agent workflow
 
 1. **Inspect before asking or editing**
-   - Read this README, `setup/README.md`, `setup/settings.example.json`, and the repo-root `AGENTS.md`. Inspect the available filenames under `setup/configs/`, `setup/agents/`, and `setup/skills/`; after scope is chosen, read the selected files. Read `setup/AGENTS.md` and `setup/CODING_CONVENTIONS.md` before explaining the agent-behavior option.
+   - Read this README, `setup/README.md`, `setup/settings.example.json`, and the repo-root `AGENTS.md`. Inspect the available filenames under `setup/configs/`, `setup/agents/`, and `setup/skills/`. After choosing the scope, read the selected files.
+   - Before explaining the agent-behavior option, read `setup/AGENTS.md`, `setup/CODING_CONVENTIONS.md`, and `setup/CLOUD_PLATFORM.md`. Check for existing instructions in `~/.agents/` and at the three symlink paths below.
    - Check `node --version`, `npm --version`, `git --version`, and `pi --version`. If Pi is missing, ask before installing it with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`.
    - Detect existing target files under `~/.pi/agent/` and `~/.pi/`. Inspect ordinary JSON and instruction files as needed. **Do not use raw file reads, `cat`, `grep`, or similar content-printing commands on `auth.json`, `mcp-adapter.json` (or a legacy `mcp.json`), or `web-search.json`.** Inspect only structural key paths with a targeted script such as the one below.
    - Discover whether this is fresh or existing setup; do not ask questions the filesystem already answers.
@@ -63,7 +64,7 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
    - **Change strategy:** merge and preserve existing values (recommended when config exists), replace selected files after timestamped backups, or dry run only.
    - **Sync scope:** full portable sync (default), or choose parts. In a full sync, ask what to opt out of rather than forcing the user to select every item.
    - **Existing conflicts:** for each selected part whose target differs, apply the owner's portable default, preserve the current value, or customize it.
-   - **Agent behavior:** apply `setup/AGENTS.md` with its `CODING_CONVENTIONS.md` companion and the Luna-backed `Explore` override; preserve current behavior; or choose these individually.
+   - **Agent behavior:** choose the shared instructions (`AGENTS.md` with `CODING_CONVENTIONS.md` and `CLOUD_PLATFORM.md`) and the Luna-backed `Explore` override independently. Choose neither to keep current behavior.
    - **Optional integrations:** configure web search, MCP servers, browser tools, image generation, or none. Preserve working local integrations by default.
 
    When the user chooses parts, explain and offer these independently:
@@ -71,7 +72,7 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
    - **Pi defaults** — default provider/model, thinking level, enabled model cycle, theme, telemetry, and message delivery behavior.
    - **Packages and resources** — the installed helper packages plus this repo's extensions and its `graphite` and `deep-focus-pi` themes.
    - **Extension tuning** — non-secret settings such as subagent concurrency, rendering mode, GPT fast mode, aliases, and MCP tool-catalog behavior.
-   - **Agent behavior** — global operating instructions, appended system guidance, and the read-only Explore agent on GPT-5.6 Luna with medium thinking.
+   - **Agent behavior** — shared instructions and the read-only Explore agent on GPT-5.6 Luna with medium thinking.
    - **Integrations** — web search, MCP/browser connections, and image generation; these may require target-local paths, login, or secrets.
 
    If the user chooses a category rather than full sync, continue to the individual items in that category and use the descriptions under [Resources included](#resources-included) to explain their purpose. Do not force all extensions or configs in a selected category.
@@ -103,7 +104,8 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
 | `packages/extensions/bots/templates/*` | `~/.pi/agent/bots/_shared/` (and optional `<coordinator>/`) | `@doodledood/pi-bots` fleet setup is selected; run `/setup_bots` inside Pi (or follow [`packages/extensions/bots/templates/README.md`](packages/extensions/bots/templates/README.md)) for the interactive onboarding interview, template setup, and custom trigger suggestions |
 | `setup/install-external-skills.sh` | Shared global skills for Claude Code, Codex, and Pi | The upstream design skill selection is wanted |
 | `setup/AGENTS.md` | `~/.agents/AGENTS.md`, with `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` as symlinks onto it | The owner's operating posture is selected; an existing file at a symlink path is backed up first |
-| `setup/CODING_CONVENTIONS.md` | `~/.agents/CODING_CONVENTIONS.md` | Always, whenever `AGENTS.md` is copied — it references this file by name |
+| `setup/CODING_CONVENTIONS.md` | `~/.agents/CODING_CONVENTIONS.md` | With every install or merge of `AGENTS.md`. Agents read it for coding tasks. |
+| `setup/CLOUD_PLATFORM.md` | `~/.agents/CLOUD_PLATFORM.md` | With every install or merge of `AGENTS.md`. Agents read it for cloud coding sessions, notifications, messaging, and scheduled tasks. |
 | `setup/auth.example.json` | `~/.pi/agent/auth.json` | API-key-via-environment auth is selected and no auth file should be preserved |
 | `setup/mcp-adapter.example.json` | `~/.pi/agent/mcp-adapter.json` | MCP/browser integration is selected; fill placeholders locally |
 | `setup/web-search.example.json` | `~/.pi/web-search.json` | Web search is selected; fill the provider secret locally |
@@ -175,15 +177,26 @@ The setup installs these package sources:
 
 ## Reference recipe: fresh full profile
 
-Use this recipe only after the user selects the full profile and inspection confirms there is no Pi setup to preserve. HTTPS cloning is the portable default; use SSH only when the target already has GitHub SSH access.
+Use this recipe only when the user wants everything it copies and there is no Pi setup or shared agent configuration to preserve. For any opt-out, follow the [guided workflow](#guided-agent-workflow) even on a fresh machine. Use HTTPS unless the target already has GitHub SSH access.
 
 ```bash
 set -euo pipefail
 command -v pi >/dev/null || { echo "Pi is not installed; return to the prerequisite step." >&2; exit 1; }
-if { [ -d "$HOME/.pi/agent" ] && [ -n "$(find "$HOME/.pi/agent" -mindepth 1 -maxdepth 2 -type f -print -quit 2>/dev/null)" ]; } || [ -e "$HOME/.pi/web-search.json" ]; then
-  echo "Existing Pi state detected; stop and use the merge recipe." >&2
-  exit 1
-fi
+agent_links=(~/.pi/agent/AGENTS.md ~/.claude/CLAUDE.md ~/.codex/AGENTS.md)
+for f in ~/.agents/{AGENTS,CODING_CONVENTIONS,CLOUD_PLATFORM}.md "${agent_links[@]}" ~/.pi/web-search.json; do
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    echo "Existing configuration detected. Use the merge recipe." >&2
+    exit 1
+  fi
+done
+for dir in ~/.pi/agent ~/.agents/skills; do
+  [ -d "$dir" ] || continue
+  existing=$(find -H "$dir" -mindepth 1 -maxdepth 2 \( -type f -o -type l \) -print -quit)
+  if [ -n "$existing" ]; then
+    echo "Existing Pi setup or shared skills detected. Use the merge recipe." >&2
+    exit 1
+  fi
+done
 
 git clone https://github.com/doodledood/pi-plugins.git
 cd pi-plugins
@@ -195,9 +208,9 @@ cp setup/agents/*.md ~/.pi/agent/agents/
 cp -R setup/skills/* ~/.agents/skills/
 cp setup/AGENTS.md ~/.agents/AGENTS.md
 cp setup/CODING_CONVENTIONS.md ~/.agents/CODING_CONVENTIONS.md
-for f in ~/.pi/agent/AGENTS.md ~/.claude/CLAUDE.md ~/.codex/AGENTS.md; do
-  [ -e "$f" ] && [ ! -L "$f" ] && mv "$f" "$f.bak.$(date +%Y%m%d%H%M%S)"
-  ln -sfn ~/.agents/AGENTS.md "$f"
+cp setup/CLOUD_PLATFORM.md ~/.agents/CLOUD_PLATFORM.md
+for f in "${agent_links[@]}"; do
+  ln -s ~/.agents/AGENTS.md "$f"
 done
 ```
 
@@ -237,8 +250,11 @@ Merge is the default when target configuration exists. Do not run the fresh-prof
 2. Merge selected settings structurally. Preserve unknown keys and current defaults that the user chose to keep; union the package list without duplicate npm package names, Git repository identities, or local paths. Remove obsolete `models.json` context-window overrides for Sol or Luna when adopting the full profile; the selected `model-aliases.json` config now owns their dual-window behavior.
 3. Install only missing selected packages. `pi install` updates the package entry while preserving unrelated settings.
 4. Compare each selected `setup/configs/*.json` file with its target and merge extension settings intentionally. When MCP server names differ, update the matching `prior` keys in `mcp-tool-loadout.json`.
-5. Copy the Explore definition only if the user selected the Luna-backed override. Copy selected global skills from `setup/skills/` to `~/.agents/skills/` as whole skill directories, backing up any same-named skill first. Merge `AGENTS.md` by concept rather than blindly appending duplicate rules, into `~/.agents/AGENTS.md`, and copy `CODING_CONVENTIONS.md` alongside it so its reference resolves. Then make `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` symlinks onto that file: if any of them is a real file with local rules, merge those rules into `~/.agents/AGENTS.md` first, back the file up with the shared timestamp, and replace it with the symlink — one file, read by Pi, Claude Code and Codex alike. If the target machine still has a `~/.pi/agent/APPEND_SYSTEM.md` from an earlier sync, fold anything it still carries into `AGENTS.md` and remove it — the posture now lives in one file.
-6. Preserve existing auth and private integration files. If a selected integration is absent, create its local file from the example and leave unresolved private values for the user to fill locally.
+5. Copy the Explore definition only if the user selected the Luna-backed override. Copy selected global skills from `setup/skills/` to `~/.agents/skills/` as whole skill directories, backing up any same-named skill first.
+6. If the user selected shared instructions, merge `setup/AGENTS.md` into `~/.agents/AGENTS.md` without duplicating rules. Install `CODING_CONVENTIONS.md` and `CLOUD_PLATFORM.md` beside it so both references resolve. Merge existing files with their `setup/` templates and copy missing ones.
+   - Merge local rules from `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.codex/AGENTS.md` before replacing those files with symlinks to `~/.agents/AGENTS.md`. Keep the timestamped backups from step 1.
+   - If `~/.pi/agent/APPEND_SYSTEM.md` remains from an earlier sync, fold its rules into `AGENTS.md` before removing it.
+7. Preserve existing auth and private integration files. If a selected integration is absent, create its local file from the example and leave unresolved private values for the user to fill locally.
 
 The full-profile defaults available for an explicit merge are:
 

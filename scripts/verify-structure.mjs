@@ -243,16 +243,20 @@ for (const name of expectedSetupSkills) {
 }
 mustExist(join(root, "setup", "skills", "telegram", "scripts", "telegram.py"));
 
-// The coding conventions were split out of setup/AGENTS.md, which now names the
-// new file. Copy one without the other and the reference dangles silently — no
-// install step fails, the rules are just gone. Checked here so it cannot.
+// A missing companion leaves a dangling reference even when every copy succeeds.
+const agentCompanions = ["CODING_CONVENTIONS.md", "CLOUD_PLATFORM.md"];
 const setupAgentsFile = join(root, "setup", "AGENTS.md");
 // Holds docs/adr/20260820-split-coding-conventions-from-setup-agents.md.
 const setupConventions = join(root, "setup", "CODING_CONVENTIONS.md");
 mustExist(setupAgentsFile);
-mustExist(setupConventions);
-if (existsSync(setupAgentsFile) && !readFileSync(setupAgentsFile, "utf8").includes("CODING_CONVENTIONS.md")) {
-  errors.push("setup/AGENTS.md: must reference CODING_CONVENTIONS.md by name — the conventions live there now");
+const setupAgents = existsSync(setupAgentsFile) ? readFileSync(setupAgentsFile, "utf8") : "";
+const setupGuide = readFileSync(join(root, "setup", "README.md"), "utf8");
+const syncSkill = readFileSync(join(root, ".agents", "skills", "sync-pi-setup", "SKILL.md"), "utf8");
+for (const file of agentCompanions) {
+  mustExist(join(root, "setup", file));
+  if (!setupAgents.includes(`~/.agents/${file}`)) errors.push(`setup/AGENTS.md: missing reference to ~/.agents/${file}`);
+  if (!setupGuide.includes(file)) errors.push(`setup/README.md: missing companion ${file}`);
+  if (!syncSkill.includes(file)) errors.push(`sync-pi-setup: missing companion ${file}`);
 }
 if (existsSync(setupConventions) && !readFileSync(setupConventions, "utf8").startsWith("# Coding Conventions\n")) {
   errors.push("setup/CODING_CONVENTIONS.md: must open with '# Coding Conventions' — repo syncs anchor on that title");
@@ -275,7 +279,6 @@ const replicationSources = [
   "setup/skills/*",
   "packages/extensions/bots/templates/*",
   "setup/AGENTS.md",
-  "setup/CODING_CONVENTIONS.md",
   "setup/auth.example.json",
   "setup/mcp-adapter.example.json",
   "setup/web-search.example.json",
@@ -288,6 +291,17 @@ if (!replicationSection.includes("full portable sync (default)")) errors.push("R
 if (!replicationSection.includes("individual items in that category")) errors.push("README.md: partial sync must support individual resource selection");
 for (const source of replicationSources) {
   if (!replicationSection.includes(source)) errors.push(`README.md: replication runbook missing ${source}`);
+}
+const freshProfile = readme.match(/## Reference recipe: fresh full profile\n([\s\S]*?)(?=\n## |$)/)?.[1] ?? "";
+const freshCommands = freshProfile.match(/```bash\n([\s\S]*?)\n```/)?.[1].split("\n") ?? [];
+const mergeProfile = readme.match(/## Reference recipe: merge into an existing setup\n([\s\S]*?)(?=\n## |$)/)?.[1] ?? "";
+const mergeInstructions = mergeProfile.split(/\n\d+\. /).find((step) => step.includes("~/.agents/AGENTS.md")) ?? "";
+for (const file of agentCompanions) {
+  const source = `setup/${file}`;
+  const target = `~/.agents/${file}`;
+  if (!replicationSection.includes(`| \`${source}\` | \`${target}\` |`)) errors.push(`README.md: missing mapping from ${source} to ${target}`);
+  if (!freshCommands.includes(`cp ${source} ${target}`)) errors.push(`README.md: fresh profile must copy ${source} to ${target}`);
+  if (!mergeInstructions.includes(file)) errors.push(`README.md: merge instructions missing ${file}`);
 }
 const agentsSection = readme.match(/### Agents\n\n([\s\S]*?)(?=\n### |\n## |$)/)?.[1] ?? "";
 for (const name of expectedSetupAgents) {
