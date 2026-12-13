@@ -15,7 +15,8 @@ resource, or a local clone.
 
 ### structure
 Run: `node scripts/verify-structure.mjs`
-Proves: the install examples name resource paths that exist.
+Proves: the install examples name resource paths that exist. The agent setup table maps both
+companions to their targets, the fresh profile copies them and the merge recipe names them.
 
 ## Gotchas
 

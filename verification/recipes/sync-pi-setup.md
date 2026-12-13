@@ -13,5 +13,11 @@ The project skill that copies the owner's local Pi setup back into the portable 
 
 ## Scenarios
 
-None yet: a scenario would start an agent session against a local install, and the first change
-to the skill that needs it adds one, marked ask-first.
+### structure
+Run: `node scripts/verify-structure.mjs`
+Proves: the skill names both companion files referenced by the portable agent instructions.
+
+## Gotchas
+
+- This checks the published instructions only. Running a sync against a local install needs
+  a separate, ask-first agent session.
