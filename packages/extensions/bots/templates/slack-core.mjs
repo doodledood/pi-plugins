@@ -608,6 +608,7 @@ export function buildHeadlessPiArgs({ sysPrompt, userPrompt, model = "", thinkin
     "--no-tools",
     "--no-skills",
     "--no-prompt-templates",
+    "--no-themes",
     "--no-context-files",
     "--no-extensions",
     ...extraExts.flatMap((e) => ["-e", e]),
@@ -666,11 +667,15 @@ export function extractAssistantFromPiJsonLines(stdout) {
       if (evt?.type === "message_end" && evt?.message?.role === "assistant") {
         if (evt.message.stopReason === "error") {
           errorMessage = evt.message.errorMessage || "provider returned stopReason=error";
+        } else {
+          const blocks = (evt.message.content || [])
+            .filter((c) => c?.type === "text" && typeof c.text === "string")
+            .map((c) => c.text);
+          if (blocks.length > 0) {
+            text = blocks.join("\n");
+            errorMessage = "";
+          }
         }
-        const blocks = (evt.message.content || [])
-          .filter((c) => c?.type === "text" && typeof c.text === "string")
-          .map((c) => c.text);
-        if (blocks.length > 0) text = blocks.join("\n");
         if (evt.message.usage) usage = evt.message.usage;
       }
     } catch {}
@@ -680,7 +685,7 @@ export function extractAssistantFromPiJsonLines(stdout) {
   return { text, usage };
 }
 
-async function invokePiOnce({
+export async function invokePiOnce({
   sysPrompt,
   userPrompt,
   model,
@@ -689,6 +694,7 @@ async function invokePiOnce({
   extraExts = [],
   timeoutMs,
   signal,
+  failFastOnAutoRetry = false,
   piBin = "pi",
 }) {
   const tier = String(serviceTier || "").trim();
@@ -697,11 +703,23 @@ async function invokePiOnce({
     ...(tier && existsSync(SERVICE_TIER_EXT) && !extraExts.includes(SERVICE_TIER_EXT) ? [SERVICE_TIER_EXT] : []),
   ];
   const args = buildHeadlessPiArgs({ sysPrompt, userPrompt, model, thinking, extraExts: effectiveExts });
-  const env = { ...process.env, PI_SERVICE_TIER: tier };
+  const env = {
+    ...process.env,
+    PI_OFFLINE: "1",
+    PI_SKIP_VERSION_CHECK: "1",
+    PI_SERVICE_TIER: tier,
+  };
   const stdout = await new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) return rejectPromise(new Error("aborted"));
     const child = spawn(piBin, args, { stdio: ["ignore", "pipe", "pipe"], env });
-    let out = "", err = "", settled = false;
+    let out = "", err = "", lineBuf = "", lastObservedError = "", settled = false, exited = false;
+    let forceKillTimer = null;
+    const clearForceKill = () => {
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
+    };
     const done = (fn, val) => {
       if (settled) return;
       settled = true;
@@ -709,23 +727,82 @@ async function invokePiOnce({
       signal?.removeEventListener("abort", onAbort);
       fn(val);
     };
-    const kill = () => { try { child.kill("SIGTERM"); } catch {} };
-    const timer = setTimeout(() => { kill(); done(rejectPromise, new Error(`timed out after ${timeoutMs}ms`)); }, timeoutMs);
+    const kill = () => {
+      if (exited) return;
+      try { child.kill("SIGTERM"); } catch {}
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          forceKillTimer = null;
+          if (!exited) {
+            try { child.kill("SIGKILL"); } catch {}
+          }
+        }, 1_500);
+        forceKillTimer.unref?.();
+      }
+    };
+    const timer = setTimeout(() => {
+      kill();
+      const stderrErrors = err
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l && !/^Warning:/i.test(l))
+        .join(" ")
+        .slice(0, 200);
+      const detail = (lastObservedError || stderrErrors).replace(/\s+/g, " ").trim().slice(0, 200);
+      done(
+        rejectPromise,
+        new Error(detail ? `timed out after ${timeoutMs}ms (${detail})` : `timed out after ${timeoutMs}ms`),
+      );
+    }, timeoutMs);
     timer.unref?.();
     const onAbort = () => { kill(); done(rejectPromise, new Error("aborted")); };
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    child.stdout.on("data", (d) => { out += d.toString("utf8"); });
+    child.stdout.on("data", (d) => {
+      const chunk = d.toString("utf8");
+      out += chunk;
+      lineBuf += chunk;
+      let nl;
+      while ((nl = lineBuf.indexOf("\n")) !== -1) {
+        const line = lineBuf.slice(0, nl).trim();
+        lineBuf = lineBuf.slice(nl + 1);
+        if (!line.startsWith("{")) continue;
+        try {
+          const evt = JSON.parse(line);
+          if (evt?.type === "message_end" && evt?.message?.role === "assistant") {
+            if (evt.message.stopReason === "error") {
+              lastObservedError = evt.message.errorMessage || "provider returned stopReason=error";
+            } else if ((evt.message.content || []).some((c) => c?.type === "text" && typeof c.text === "string" && c.text.trim())) {
+              lastObservedError = "";
+            }
+          } else if (evt?.type === "auto_retry_start") {
+            const retryErr = evt.errorMessage || lastObservedError || "provider retryable error";
+            lastObservedError = retryErr;
+            if (failFastOnAutoRetry) {
+              kill();
+              done(rejectPromise, new Error(retryErr));
+              return;
+            }
+          }
+        } catch {}
+      }
+    });
     child.stderr.on("data", (d) => { err += d.toString("utf8"); });
-    child.on("error", (e) => done(rejectPromise, e));
-    child.on("close", (code) => done(code === 0 ? resolvePromise : rejectPromise, code === 0 ? out : new Error(`pi exited ${code}: ${err.trim().slice(0, 200)}`)));
+    child.on("error", (e) => { exited = true; clearForceKill(); done(rejectPromise, e); });
+    child.on("close", (code) => {
+      exited = true;
+      clearForceKill();
+      done(code === 0 ? resolvePromise : rejectPromise, code === 0 ? out : new Error(`pi exited ${code}: ${err.trim().slice(0, 200)}`));
+    });
   });
 
   const { text, usage } = extractAssistantFromPiJsonLines(stdout);
   return { text, usage, model, serviceTier: tier || "standard" };
 }
 
-const MIN_FAIR_SHARE_MS = 8_000;
+const MIN_FAIR_SHARE_MS = 15_000;
+const TRANSPORT_UNREACHABLE_RE =
+  /\b(?:UND_ERR_CONNECT_TIMEOUT|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN)\b|Connect Timeout Error/i;
 
 function isTimeoutError(err) {
   if (err && typeof err === "object" && (err.code === "ETIMEDOUT" || err.name === "TimeoutError")) return true;
@@ -733,12 +810,27 @@ function isTimeoutError(err) {
   return /\b(?:timed?\s*out|timeout|etimedout)\b/i.test(msg);
 }
 
+function isTransportUnreachableError(err) {
+  if (err && typeof err === "object") {
+    const code = String(err.code || err.cause?.code || "");
+    if (TRANSPORT_UNREACHABLE_RE.test(code)) return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return TRANSPORT_UNREACHABLE_RE.test(msg);
+}
+
+function extractModelProvider(model) {
+  const s = String(model || "").trim();
+  const slash = s.indexOf("/");
+  return slash > 0 ? s.slice(0, slash).toLowerCase() : "";
+}
+
 export async function runPiFlashJson({
   sysPrompt,
   userPrompt,
   config,
   signal,
-  maxTimeoutMs = 45_000,
+  maxTimeoutMs = 50_000,
   totalBudgetMs = 0,
   perAttemptMaxMs = 0,
   invoke = invokePiOnce,
@@ -772,13 +864,36 @@ export async function runPiFlashJson({
       timeoutMs = Math.min(effectivePerAttemptMs, remainingMs, fairShareMs);
     }
     try {
-      return await invoke({ sysPrompt, userPrompt, ...attempt, extraExts, timeoutMs, signal });
+      return await invoke({
+        sysPrompt,
+        userPrompt,
+        ...attempt,
+        extraExts,
+        timeoutMs,
+        signal,
+        failFastOnAutoRetry: remainingAttempts > 1,
+      });
     } catch (err) {
       errors.push(`${attempt.model || "default"}(${attempt.serviceTier || "std"}): ${err instanceof Error ? err.message : String(err)}`);
-      // When a timed-out attempt still has same-model retries queued ahead of other distinct models
-      // (e.g. flex -> standard on a hung provider), defer the same-model retries behind the distinct
-      // fallbacks so cross-provider failover happens immediately instead of timing out twice.
-      if (isTimeoutError(err) && queue.length > 1) {
+      const provider = extractModelProvider(attempt.model);
+      // A TCP/DNS connect failure (e.g. UND_ERR_CONNECT_TIMEOUT, ECONNREFUSED, ENOTFOUND) means
+      // the provider's gateway itself is unreachable — skip remaining attempts on that same provider
+      // so distinct-provider fallbacks run immediately (or fail fast instead of burning the whole tick).
+      if (provider && isTransportUnreachableError(err) && queue.length > 0) {
+        let skipped = 0;
+        for (let i = queue.length - 1; i >= 0; i--) {
+          if (extractModelProvider(queue[i].model) === provider) {
+            queue.splice(i, 1);
+            skipped++;
+          }
+        }
+        if (skipped > 0) {
+          errors.push(`skipped ${skipped} remaining ${provider}/* attempt(s) (provider unreachable)`);
+        }
+      } else if (isTimeoutError(err) && queue.length > 1) {
+        // When a timed-out attempt still has same-model retries queued ahead of other distinct models
+        // (e.g. flex -> standard on a hung provider), defer the same-model retries behind the distinct
+        // fallbacks so cross-provider failover happens immediately instead of timing out twice.
         const otherModels = [];
         const sameModel = [];
         for (const next of queue) {
