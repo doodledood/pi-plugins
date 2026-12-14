@@ -271,9 +271,9 @@ export async function routeWithFlash(promptText, bots, config, signal) {
       userPrompt: `Bots:\n${rosterLines.join("\n")}\n\nRequest:\n${promptText.slice(0, 1200)}`,
       config,
       signal,
-      maxTimeoutMs: 25_000,
-      totalBudgetMs: 30_000,
-      perAttemptMaxMs: 15_000,
+      maxTimeoutMs: 35_000,
+      totalBudgetMs: 35_000,
+      perAttemptMaxMs: 18_000,
     });
     const m = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").match(/\{[\s\S]*\}/);
     if (m) {
@@ -350,7 +350,7 @@ export async function run(ctx) {
   const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
   const isManual = Boolean(ctx.force || ctx.manual);
 
-  if (!acquirePollLease(lockPath, ctx.bot.id, nowMs, 60_000)) return;
+  if (!acquirePollLease(lockPath, ctx.bot.id, nowMs, 90_000)) return;
   try {
     const state = {
       initialized: false,

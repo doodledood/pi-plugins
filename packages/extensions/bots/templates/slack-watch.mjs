@@ -165,11 +165,15 @@ export async function preFilterWatchUpdates(updates, config, signal, deps = {}) 
     usedFlash: false,
     ...(error ? { error } : {}),
   });
+  const totalBudgetMs = deps.totalBudgetMs ?? 35_000;
   const hasConfiguredModel =
     Boolean(String(config.triage?.model || "").trim()) ||
     (Array.isArray(config.triage?.fallbackModels) && config.triage.fallbackModels.length > 0);
   if (!updates.length || config.triage?.enabled === false || (!hasConfiguredModel && typeof deps.invoke !== "function")) {
     return failOpen(config.triage?.enabled === false ? "prefilter disabled" : "prefilter unconfigured (no triage.model)");
+  }
+  if (totalBudgetMs < 5_000) {
+    return failOpen("prefilter skipped: tick budget exhausted (fail-open)");
   }
   const { sysPrompt, userPrompt } = buildWatchPreFilterPrompt(updates, config);
   try {
@@ -178,8 +182,8 @@ export async function preFilterWatchUpdates(updates, config, signal, deps = {}) 
       userPrompt,
       config,
       signal,
-      maxTimeoutMs: 32_000,
-      totalBudgetMs: deps.totalBudgetMs ?? 32_000,
+      maxTimeoutMs: 35_000,
+      totalBudgetMs,
       perAttemptMaxMs: deps.perAttemptMaxMs ?? 18_000,
       ...(typeof deps.invoke === "function" ? { invoke: deps.invoke } : {}),
     });
@@ -195,6 +199,7 @@ export async function preFilterWatchUpdates(updates, config, signal, deps = {}) 
 }
 
 export async function run(ctx, deps = {}) {
+  const tickDeadlineMs = Date.now() + 55_000;
   const watchesFile = join(ctx.bot.dir, "slack-watches.json");
   if (!existsSync(watchesFile)) return;
 
@@ -372,7 +377,11 @@ export async function run(ctx, deps = {}) {
   if (updates.length > 0 && config.triage?.enabled !== false) {
     const candidates = updates.filter((u) => u.watch?.preFilter !== false);
     if (candidates.length > 0) {
-      const pre = await preFilterWatchUpdates(candidates, config, ctx.signal, deps);
+      const preFilterBudgetMs = deps.totalBudgetMs ?? Math.max(0, Math.min(35_000, tickDeadlineMs - Date.now()));
+      const pre = await preFilterWatchUpdates(candidates, config, ctx.signal, {
+        ...deps,
+        totalBudgetMs: preFilterBudgetMs,
+      });
       wakeUpdates = [];
       for (const u of updates) {
         if (u.watch?.preFilter === false) {

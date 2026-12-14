@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -53,6 +53,7 @@ import {
   eventMatchesTargetSet,
   extractAssistantFromPiJsonLines,
   extractSlackMessageLink,
+  invokePiOnce,
   isBotSlackWatchHealthy,
   isWithinWorkHours,
   loadActiveSlackWatches,
@@ -4729,7 +4730,25 @@ test("watcher templates (pr-watch, slack-watch, repo-audit-watch): loud deduped 
   }
 });
 
-test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover prevent cross-provider starvation", async () => {
+test("slack-core: runPiFlashJson fair-share floor (>=15s), timeout failover, transport-unreachable provider skip, and invokePiOnce retry handling", async () => {
+  const args = buildHeadlessPiArgs({ sysPrompt: "s", userPrompt: "u", model: "openai/gpt-5-mini", thinking: "off" });
+  assert.ok(args.includes("--no-extensions"));
+  assert.ok(args.includes("--no-themes"), "headless triage must pass --no-themes");
+
+  // extractAssistantFromPiJsonLines clears an earlier retryable error when a later retry succeeds
+  const recovered = extractAssistantFromPiJsonLines([
+    JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "error", errorMessage: "429 rate limited", content: [] },
+    }),
+    JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: "429 rate limited" }),
+    JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"decisions":[]}' }], usage: { totalTokens: 12 } },
+    }),
+  ].join("\n"));
+  assert.equal(recovered.text, '{"decisions":[]}');
+
   const fourAttemptConfig = {
     triage: {
       model: "openai/gpt-5-mini",
@@ -4744,8 +4763,9 @@ test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover 
     },
   };
 
-  // 1. All 4 attempts time out under totalBudgetMs: 35_000, perAttemptMaxMs: 20_000:
-  //    fair-share slices evenly (8750ms each) and tries both cross-provider fallbacks before retrying primary(std)
+  // 1. All 4 attempts time out under totalBudgetMs: 55_000, perAttemptMaxMs: 20_000:
+  //    never slices below the 15s floor (giving all 3 distinct providers a full 15s and 10s to the 4th),
+  //    tries cross-provider fallbacks before retrying primary(std), and sets failFastOnAutoRetry only while fallbacks remain.
   {
     let fakeNow = 100_000;
     const calls = [];
@@ -4754,11 +4774,11 @@ test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover 
         sysPrompt: "s",
         userPrompt: "u",
         config: fourAttemptConfig,
-        totalBudgetMs: 35_000,
+        totalBudgetMs: 55_000,
         perAttemptMaxMs: 20_000,
         now: () => fakeNow,
-        invoke: async ({ model, serviceTier, timeoutMs }) => {
-          calls.push({ model, tier: serviceTier || "std", timeoutMs });
+        invoke: async ({ model, serviceTier, timeoutMs, failFastOnAutoRetry }) => {
+          calls.push({ model, tier: serviceTier || "std", timeoutMs, failFastOnAutoRetry });
           fakeNow += timeoutMs;
           throw new Error(`timed out after ${timeoutMs}ms`);
         },
@@ -4769,14 +4789,15 @@ test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover 
       },
     );
     assert.deepEqual(calls, [
-      { model: "openai/gpt-5-mini", tier: "flex", timeoutMs: 8_750 },
-      { model: "anthropic/claude-haiku-4-5", tier: "std", timeoutMs: 8_750 },
-      { model: "google/gemini-2.5-flash", tier: "std", timeoutMs: 8_750 },
-      { model: "openai/gpt-5-mini", tier: "std", timeoutMs: 8_750 },
+      { model: "openai/gpt-5-mini", tier: "flex", timeoutMs: 15_000, failFastOnAutoRetry: true },
+      { model: "anthropic/claude-haiku-4-5", tier: "std", timeoutMs: 15_000, failFastOnAutoRetry: true },
+      { model: "google/gemini-2.5-flash", tier: "std", timeoutMs: 15_000, failFastOnAutoRetry: true },
+      { model: "openai/gpt-5-mini", tier: "std", timeoutMs: 10_000, failFastOnAutoRetry: false },
     ]);
   }
 
-  // 2. When primary(flex) times out, cross-provider fallback runs BEFORE primary(std) and succeeds
+  // 2. Under tighter 35s budget (digest/self-DM/watch), primary & first fallback still get a full 15s
+  //    and cross-provider fallback runs BEFORE primary(std) and succeeds
   {
     let fakeNow = 200_000;
     const tried = [];
@@ -4785,7 +4806,7 @@ test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover 
       userPrompt: "u",
       config: fourAttemptConfig,
       totalBudgetMs: 35_000,
-      perAttemptMaxMs: 20_000,
+      perAttemptMaxMs: 18_000,
       now: () => fakeNow,
       invoke: async ({ model, serviceTier, timeoutMs }) => {
         tried.push(`${model}(${serviceTier || "std"})@${timeoutMs}`);
@@ -4799,12 +4820,12 @@ test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover 
     });
     assert.equal(res.model, "anthropic/claude-haiku-4-5");
     assert.deepEqual(tried, [
-      "openai/gpt-5-mini(flex)@8750",
-      "anthropic/claude-haiku-4-5(std)@8750",
+      "openai/gpt-5-mini(flex)@15000",
+      "anthropic/claude-haiku-4-5(std)@15000",
     ]);
   }
 
-  // 3. When primary(flex) fails fast with a non-timeout error, primary(std) STILL runs immediately next and reclaims unused budget
+  // 3. When primary(flex) fails fast with a non-timeout error, primary(std) STILL runs immediately next
   {
     let fakeNow = 300_000;
     const tried = [];
@@ -4813,7 +4834,7 @@ test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover 
       userPrompt: "u",
       config: fourAttemptConfig,
       totalBudgetMs: 35_000,
-      perAttemptMaxMs: 20_000,
+      perAttemptMaxMs: 18_000,
       now: () => fakeNow,
       invoke: async ({ model, serviceTier, timeoutMs }) => {
         tried.push(`${model}(${serviceTier || "std"})@${timeoutMs}`);
@@ -4828,14 +4849,77 @@ test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover 
     assert.equal(res.model, "openai/gpt-5-mini");
     assert.equal(res.serviceTier, "standard");
     assert.deepEqual(tried, [
-      "openai/gpt-5-mini(flex)@8750",
-      "openai/gpt-5-mini(std)@11500",
+      "openai/gpt-5-mini(flex)@15000",
+      "openai/gpt-5-mini(std)@15000",
     ]);
   }
 
-  // 4. Single-model flex ladder (no distinct fallback models) still retries primary(std) after timeout
+  // 4. Transport-unreachable error skips remaining same-provider attempts immediately:
+  //    (a) all-same-provider gateway ladder fails fast in 1 attempt instead of burning the whole budget
   {
     let fakeNow = 400_000;
+    const tried = [];
+    await assert.rejects(
+      runPiFlashJson({
+        sysPrompt: "s",
+        userPrompt: "u",
+        config: {
+          triage: {
+            model: "gateway/openai/gpt-5-mini",
+            serviceTier: "flex",
+            fallbackModels: ["gateway/anthropic/claude-haiku-4-5", "gateway/google/gemini-2.5-flash"],
+            timeoutMs: 45_000,
+          },
+        },
+        totalBudgetMs: 50_000,
+        perAttemptMaxMs: 20_000,
+        now: () => fakeNow,
+        invoke: async ({ model, serviceTier }) => {
+          tried.push(`${model}(${serviceTier || "std"})`);
+          fakeNow += 10_500;
+          throw new Error("Request timed out.: Connect Timeout Error (timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)");
+        },
+      }),
+      /UND_ERR_CONNECT_TIMEOUT.*skipped 3 remaining gateway\/\* attempt\(s\) \(provider unreachable\)/,
+    );
+    assert.deepEqual(tried, ["gateway/openai/gpt-5-mini(flex)"]);
+  }
+
+  //    (b) mixed-provider ladder skips dead provider's remaining attempts and jumps directly to the reachable provider
+  {
+    let fakeNow = 450_000;
+    const tried = [];
+    const res = await runPiFlashJson({
+      sysPrompt: "s",
+      userPrompt: "u",
+      config: {
+        triage: {
+          model: "gateway/openai/gpt-5-mini",
+          serviceTier: "flex",
+          fallbackModels: ["gateway/anthropic/claude-haiku-4-5", "google/gemini-2.5-flash"],
+          timeoutMs: 45_000,
+        },
+      },
+      totalBudgetMs: 50_000,
+      perAttemptMaxMs: 20_000,
+      now: () => fakeNow,
+      invoke: async ({ model, serviceTier }) => {
+        tried.push(`${model}(${serviceTier || "std"})`);
+        if (model.startsWith("gateway/")) {
+          fakeNow += 10_500;
+          throw new Error("Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)");
+        }
+        fakeNow += 1_500;
+        return { text: '{"decisions":[]}', usage: null, model, serviceTier: "standard" };
+      },
+    });
+    assert.equal(res.model, "google/gemini-2.5-flash");
+    assert.deepEqual(tried, ["gateway/openai/gpt-5-mini(flex)", "google/gemini-2.5-flash(std)"]);
+  }
+
+  // 5. Single-model flex ladder (no distinct fallback models) still retries primary(std) after generation timeout
+  {
+    let fakeNow = 500_000;
     const tried = [];
     const res = await runPiFlashJson({
       sysPrompt: "s",
@@ -4858,5 +4942,142 @@ test("slack-core: runPiFlashJson fair-share budget slicing and timeout failover 
       "openai/gpt-5-mini(flex)@17500",
       "openai/gpt-5-mini(std)@17500",
     ]);
+  }
+
+  // 6. Real-subprocess invokePiOnce: PI_OFFLINE=1, fail-fast on auto_retry_start, final-attempt recovery, and timeout diagnostics
+  const dir = mkdtempSync(join(tmpdir(), "pi-invoke-once-"));
+  const fakePi = join(dir, "fake-pi.mjs");
+  writeFileSync(
+    fakePi,
+    `#!/usr/bin/env node
+const mode = process.env.FAKE_PI_MODE || "ok";
+if (mode === "env_check") {
+  const payload = {
+    offline: process.env.PI_OFFLINE,
+    skipVer: process.env.PI_SKIP_VERSION_CHECK,
+    hasNoThemes: process.argv.includes("--no-themes"),
+    hasNoExtensions: process.argv.includes("--no-extensions"),
+  };
+  console.log(JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: JSON.stringify(payload) }] },
+  }));
+  process.exit(0);
+}
+if (mode === "retry_hang") {
+  console.error('Warning: No models match pattern "ignored-warning"');
+  console.log(JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: "Request timed out.: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)", content: [] },
+  }));
+  console.log(JSON.stringify({
+    type: "auto_retry_start",
+    attempt: 1,
+    maxAttempts: 3,
+    delayMs: 2000,
+    errorMessage: "Request timed out.: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)",
+  }));
+  setTimeout(() => {}, 30_000);
+}
+if (mode === "retry_recover") {
+  console.log(JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: "429 overloaded", content: [] },
+  }));
+  console.log(JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 50, errorMessage: "429 overloaded" }));
+  setTimeout(() => {
+    console.log(JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"ok":true}' }] },
+    }));
+    process.exit(0);
+  }, 50);
+}
+if (mode === "slow_warn_only") {
+  console.error('Warning: No models match pattern "ignored-warning"');
+  setTimeout(() => {}, 30_000);
+}
+`,
+    "utf8",
+  );
+  chmodSync(fakePi, 0o755);
+
+  const prevMode = process.env.FAKE_PI_MODE;
+  try {
+    process.env.FAKE_PI_MODE = "env_check";
+    const envRes = await invokePiOnce({
+      sysPrompt: "s",
+      userPrompt: "u",
+      model: "openai/gpt-5-mini",
+      thinking: "off",
+      timeoutMs: 5_000,
+      piBin: fakePi,
+    });
+    assert.deepEqual(JSON.parse(envRes.text), {
+      offline: "1",
+      skipVer: "1",
+      hasNoThemes: true,
+      hasNoExtensions: true,
+    });
+
+    process.env.FAKE_PI_MODE = "retry_hang";
+    const t0 = Date.now();
+    await assert.rejects(
+      invokePiOnce({
+        sysPrompt: "s",
+        userPrompt: "u",
+        model: "openai/gpt-5-mini",
+        thinking: "off",
+        timeoutMs: 10_000,
+        failFastOnAutoRetry: true,
+        piBin: fakePi,
+      }),
+      /UND_ERR_CONNECT_TIMEOUT/,
+    );
+    assert.ok(Date.now() - t0 < 3_000, `Expected fail-fast <3000ms, took ${Date.now() - t0}ms`);
+
+    process.env.FAKE_PI_MODE = "retry_recover";
+    const rec = await invokePiOnce({
+      sysPrompt: "s",
+      userPrompt: "u",
+      model: "openai/gpt-5-mini",
+      thinking: "off",
+      timeoutMs: 5_000,
+      failFastOnAutoRetry: false,
+      piBin: fakePi,
+    });
+    assert.equal(rec.text, '{"ok":true}');
+
+    process.env.FAKE_PI_MODE = "retry_hang";
+    await assert.rejects(
+      invokePiOnce({
+        sysPrompt: "s",
+        userPrompt: "u",
+        model: "openai/gpt-5-mini",
+        thinking: "off",
+        timeoutMs: 350,
+        failFastOnAutoRetry: false,
+        piBin: fakePi,
+      }),
+      /timed out after 350ms \(Request timed out\.: Connect Timeout Error \(UND_ERR_CONNECT_TIMEOUT\)\)/,
+    );
+
+    process.env.FAKE_PI_MODE = "slow_warn_only";
+    await assert.rejects(
+      invokePiOnce({
+        sysPrompt: "s",
+        userPrompt: "u",
+        model: "openai/gpt-5-mini",
+        thinking: "off",
+        timeoutMs: 250,
+        failFastOnAutoRetry: false,
+        piBin: fakePi,
+      }),
+      /^Error: timed out after 250ms$|^timed out after 250ms$/,
+    );
+  } finally {
+    if (prevMode === undefined) delete process.env.FAKE_PI_MODE;
+    else process.env.FAKE_PI_MODE = prevMode;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

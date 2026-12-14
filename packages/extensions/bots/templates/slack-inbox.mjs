@@ -246,7 +246,7 @@ export function buildTriagePrompt(bursts, bots, config) {
 export async function triageWithFlash(bursts, bots, config, signal, deps = {}) {
   const defaultBotId = config.defaultBotId || "chief-of-staff";
   const validBotIds = new Set([...bots.map((b) => b.id), defaultBotId]);
-  const totalBudgetMs = deps.totalBudgetMs ?? 45_000;
+  const totalBudgetMs = deps.totalBudgetMs ?? 50_000;
   const hasConfiguredModel =
     Boolean(String(config.triage?.model || "").trim()) ||
     (Array.isArray(config.triage?.fallbackModels) && config.triage.fallbackModels.length > 0);
@@ -266,7 +266,7 @@ export async function triageWithFlash(bursts, bots, config, signal, deps = {}) {
       userPrompt,
       config,
       signal,
-      maxTimeoutMs: 45_000,
+      maxTimeoutMs: 50_000,
       totalBudgetMs,
       perAttemptMaxMs: deps.perAttemptMaxMs ?? 20_000,
       ...(typeof deps.invoke === "function" ? { invoke: deps.invoke } : {}),
@@ -431,7 +431,7 @@ export async function summarizeAndRenderDigest(items, config, signal, deps = {})
   let summaryMap = null;
   let usedFlash = false;
   let error = "";
-  const totalBudgetMs = deps.totalBudgetMs ?? 25_000;
+  const totalBudgetMs = deps.totalBudgetMs ?? 35_000;
   const hasConfiguredModel =
     Boolean(String(config.triage?.model || "").trim()) ||
     (Array.isArray(config.triage?.fallbackModels) && config.triage.fallbackModels.length > 0);
@@ -443,9 +443,9 @@ export async function summarizeAndRenderDigest(items, config, signal, deps = {})
         userPrompt,
         config,
         signal,
-        maxTimeoutMs: 25_000,
+        maxTimeoutMs: 35_000,
         totalBudgetMs,
-        perAttemptMaxMs: deps.perAttemptMaxMs ?? 15_000,
+        perAttemptMaxMs: deps.perAttemptMaxMs ?? 18_000,
         ...(typeof deps.invoke === "function" ? { invoke: deps.invoke } : {}),
       });
       summaryMap = parseDigestSummaryOutput(text);
@@ -628,7 +628,7 @@ async function flushPendingDigest({ botsRoot, state, statePath, config, ctx, dep
   }
   if (surviving.length === 0) return;
 
-  const remainingBudgetMs = Math.max(0, Math.min(25_000, tickDeadlineMs - Date.now()));
+  const remainingBudgetMs = Math.max(0, Math.min(35_000, tickDeadlineMs - Date.now()));
   const digest = await summarizeAndRenderDigest(surviving, config, ctx.signal, {
     ...deps,
     totalBudgetMs: remainingBudgetMs,
@@ -683,7 +683,7 @@ export async function run(ctx, deps = {}) {
   const replyPolicyMode = resolveReplyPolicyMode(config.replyPolicyMode);
   const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
   const nowSec = Math.floor(nowMs / 1000);
-  const tickDeadlineMs = Date.now() + 65_000;
+  const tickDeadlineMs = Date.now() + 70_000;
   const isManual = Boolean(ctx.force || ctx.manual);
 
   if (!acquirePollLease(lockPath, ctx.bot.id, nowMs)) return;
@@ -802,7 +802,7 @@ export async function run(ctx, deps = {}) {
       } else {
         let targetBotId = wake.explicitBotId;
         if (!targetBotId) {
-          const takeoverBudgetMs = Math.max(0, Math.min(30_000, tickDeadlineMs - Date.now()));
+          const takeoverBudgetMs = Math.max(0, Math.min(35_000, tickDeadlineMs - Date.now()));
           const r = await triageWithFlash([{ convKey, channelName: item.channelName, isDm: item.isDm, botParticipated: false, hasHumanMessage: true, messages: [{ source: "owner_in_channel", senderName: ownerName, isBot: false, text: wake.body || item.text }] }], bots, config, ctx.signal, { ...deps, totalBudgetMs: takeoverBudgetMs });
           targetBotId = r.decisions?.[0]?.targetBot || config.defaultBotId || "chief-of-staff";
         }
@@ -978,7 +978,7 @@ export async function run(ctx, deps = {}) {
       }
 
       if (burstsToTriage.length > 0) {
-        const triageBudgetMs = Math.max(0, Math.min(45_000, tickDeadlineMs - Date.now()));
+        const triageBudgetMs = Math.max(0, Math.min(50_000, tickDeadlineMs - Date.now()));
         const triage = await triageWithFlash(burstsToTriage, bots, config, ctx.signal, {
           ...deps,
           totalBudgetMs: triageBudgetMs,
