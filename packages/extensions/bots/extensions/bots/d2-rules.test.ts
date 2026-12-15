@@ -504,3 +504,210 @@ test('Always allow ("for this bot" and "for all bots") allows unguarded targets 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Always allow requires explicit confirmation naming shadowed unscoped ask guardrails, while defaultEffect="ask" stays frictionless', async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d2-guardrail-confirm-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "ops", name: "Ops", role: "Ops bot", cwd: workspace });
+  store.writeSharedRules({
+    schemaVersion: 1,
+    defaultEffect: "ask",
+    allowSelfRuleEdit: false,
+    rules: [
+      { id: "allow-self-dm", tool: "*slack_send_message", match: '*"channel_id":"D_SELF"*', effect: "allow" },
+      { id: "ask-announce", tool: "*slack_send_message*", match: '*"channel_id":"C_ANN"*', effect: "ask", note: "Confirm announcements" },
+      { id: "ask-send-others", tool: "*slack_send_message*", effect: "ask", note: "Confirm messaging others" },
+      { id: "ask-draft", tool: "*slack_send_message_draft*", effect: "ask", note: "Confirm drafts" },
+      { id: "deny-rm", tool: "bash", match: "*rm -rf*", effect: "deny", note: "No destructive rm" },
+    ],
+  });
+
+  // 1. Triggering on explicit shared unscoped ask ("ask-send-others"):
+  //    - Selecting "Always allow for all bots" and declining confirm MUST NOT save any shared allow rule and MUST NOT run the call.
+  //    - Selecting "Always allow for this bot" and declining confirm MUST NOT save any bot allow rule and MUST NOT run the call.
+  //    - Even when triggered via match-scoped "ask-announce", declining confirm MUST protect "ask-send-others" below it.
+  const executed: string[] = [];
+  const brokerDecisions: unknown[] = [];
+  let step = 0;
+  let selectIdx = 0;
+  const declineHarness = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "ops").session,
+    extraExtensions: [makeFakeMcpAdapter(executed, brokerDecisions)],
+    ui: {
+      onSelect: (_title, options) => {
+        selectIdx++;
+        if (selectIdx === 1) return options.find((o) => o === "Always allow for all bots");
+        if (selectIdx === 2) return options.find((o) => o === "Always allow for this bot");
+        if (selectIdx === 3) return options.find((o) => o === "Always allow for this bot");
+        return options.find((o) => o === "Deny");
+      },
+      onConfirm: () => false,
+    },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_TEAM", text: "1" } } };
+      if (step === 2) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_TEAM", text: "2" } } };
+      if (step === 3) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_ANN", text: "3" } } };
+      return { kind: "text", text: "done" };
+    },
+  });
+
+  try {
+    await declineHarness.prompt("Try Always allow on explicit shared ask guardrails and decline override");
+    assert.deepEqual(executed, [], "declining guardrail override confirmation must fail closed and not execute the tool");
+    assert.equal(declineHarness.selectCalls.length, 3);
+    assert.match(declineHarness.selectCalls[0]!.title, /ask-send-others/, "approval modal surfaces triggering rule id");
+    assert.equal(declineHarness.confirmCalls.length, 3, "every Always allow shadowing ask-send-others requires explicit confirmation");
+    assert.match(declineHarness.confirmCalls[0]!.title, /ask-send-others/);
+    assert.match(declineHarness.confirmCalls[0]!.message, /ALL bots/);
+    assert.match(declineHarness.confirmCalls[0]!.message, /Confirm messaging others/);
+    assert.match(declineHarness.confirmCalls[1]!.title, /ask-send-others/);
+    assert.match(declineHarness.confirmCalls[1]!.message, /this bot/);
+    assert.match(declineHarness.confirmCalls[2]!.title, /ask-send-others/, "match-scoped trigger still confirms shadowing of unscoped ask fallback");
+
+    assert.equal(
+      store.readSharedRules().rules.some((r) => r.effect === "allow" && !r.match),
+      false,
+      "declined override must never write an unscoped allow to _shared/rules.json",
+    );
+    assert.equal(
+      store.readBotRules("ops").rules.length,
+      0,
+      "declined override must never write an unscoped allow to bot rules.json",
+    );
+  } finally {
+    await declineHarness.dispose();
+  }
+
+  // 2. Confirming the override explicitly allows persisting the rule and running subsequent calls.
+  executed.length = 0;
+  brokerDecisions.length = 0;
+  step = 0;
+  const confirmHarness = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "ops").session,
+    extraExtensions: [makeFakeMcpAdapter(executed, brokerDecisions)],
+    ui: {
+      onSelect: (_title, options) => options.find((o) => o === "Always allow for all bots"),
+      onConfirm: () => true,
+    },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message_draft", args: { channel_id: "C_TEAM", text: "draft1" } } };
+      if (step === 2) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message_draft", args: { channel_id: "C_TEAM", text: "draft2" } } };
+      return { kind: "text", text: "done" };
+    },
+  });
+  try {
+    await confirmHarness.prompt("Confirm overriding ask-draft");
+    assert.deepEqual(executed, ["slack/slack_send_message_draft", "slack/slack_send_message_draft"]);
+    assert.equal(confirmHarness.selectCalls.length, 1);
+    assert.equal(confirmHarness.confirmCalls.length, 1);
+    assert.match(confirmHarness.confirmCalls[0]!.message, /ask-draft/);
+    assert.ok(
+      store.readSharedRules().rules.some((r) => r.tool === "mcp:slack/slack_send_message_draft" && r.effect === "allow"),
+      "confirmed override persists unscoped shared allow",
+    );
+  } finally {
+    await confirmHarness.dispose();
+  }
+
+  // 3. Triggering on defaultEffect="ask" (no overlapping unscoped ask/deny rule):
+  //    "Always allow for this bot" and "Always allow for all bots" succeed with ZERO extra confirm prompt!
+  executed.length = 0;
+  brokerDecisions.length = 0;
+  step = 0;
+  selectIdx = 0;
+  const defaultAskHarness = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "ops").session,
+    extraExtensions: [makeFakeMcpAdapter(executed, brokerDecisions)],
+    ui: {
+      onSelect: (_title, options) => {
+        selectIdx++;
+        if (selectIdx === 1) return options.find((o) => o === "Always allow for this bot");
+        return options.find((o) => o === "Always allow for all bots");
+      },
+      onConfirm: () => {
+        throw new Error("defaultEffect=ask must not open an override confirmation dialog");
+      },
+    },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "bash", args: { command: "echo ok1" } };
+      if (step === 2) return { kind: "tool", name: "bash", args: { command: "echo ok2" } };
+      if (step === 3) return { kind: "tool", name: "read", args: { path: join(workspace, "missing-ok.txt") } };
+      return { kind: "text", text: "done" };
+    },
+  });
+  try {
+    await defaultAskHarness.prompt("Always allow bash (bot) and read (shared) under defaultEffect=ask");
+    assert.equal(defaultAskHarness.selectCalls.length, 2);
+    assert.equal(defaultAskHarness.confirmCalls.length, 0);
+    assert.ok(store.readBotRules("ops").rules.some((r) => r.tool === "bash" && r.effect === "allow"));
+    assert.ok(store.readSharedRules().rules.some((r) => r.tool === "read" && r.effect === "allow"));
+  } finally {
+    await defaultAskHarness.dispose();
+  }
+
+  // 4. Bot-level unscoped ask rule:
+  //    - "Always allow for this bot" requires confirming override of the bot rule.
+  //    - "Always allow for all bots" does not shadow any shared rule (0 confirmCalls), saves shared allow,
+  //      and informs the user that the bot-level ask rule still applies to this bot.
+  store.writeSharedRules({ schemaVersion: 1, defaultEffect: "allow", allowSelfRuleEdit: false, rules: [] });
+  store.writeBotRules("ops", {
+    schemaVersion: 1,
+    rules: [{ id: "ask-bot-bash", tool: "bash", effect: "ask", note: "Confirm ops shell" }],
+  });
+  step = 0;
+  selectIdx = 0;
+  const botRuleHarness = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "ops").session,
+    ui: {
+      onSelect: (_title, options) => {
+        selectIdx++;
+        if (selectIdx === 1) return options.find((o) => o === "Always allow for this bot");
+        return options.find((o) => o === "Always allow for all bots");
+      },
+      onConfirm: () => false,
+    },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "bash", args: { command: "echo first" } };
+      if (step === 2) return { kind: "tool", name: "bash", args: { command: "echo second" } };
+      return { kind: "text", text: "done" };
+    },
+  });
+  try {
+    await botRuleHarness.prompt("Exercise bot-level ask rule");
+    assert.equal(botRuleHarness.confirmCalls.length, 1, "only bot-scoped Always allow shadows ask-bot-bash");
+    assert.match(botRuleHarness.confirmCalls[0]!.title, /ask-bot-bash/);
+    assert.equal(
+      store.readBotRules("ops").rules.some((r) => r.effect === "allow"),
+      false,
+      "declined bot override leaves ask-bot-bash untouched",
+    );
+    assert.ok(
+      store.readSharedRules().rules.some((r) => r.tool === "bash" && r.effect === "allow"),
+      "shared Always allow still persisted for other bots",
+    );
+    assert.ok(
+      botRuleHarness.notices.some((n) => n.level === "info" && n.text.includes("ask-bot-bash") && n.text.includes("still applies")),
+      "informs user that bot rule still applies to this bot after saving shared allow",
+    );
+  } finally {
+    await botRuleHarness.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

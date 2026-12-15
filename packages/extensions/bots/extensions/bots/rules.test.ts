@@ -6,6 +6,7 @@ import test from "node:test";
 import {
   evaluatePolicy,
   findRuleInsertIndex,
+  findShadowedUnscopedGuardrails,
   formatMcpToolName,
   globMatch,
   globsOverlap,
@@ -484,6 +485,94 @@ test("isForkPolicyWidening detects shared detachment, self-edit escalation, loos
         sharedRules: shared,
       }),
       true,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("findShadowedUnscopedGuardrails detects overlapping unscoped ask/deny rules across scopes while ignoring match-scoped and expired rules", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-shadowed-"));
+  try {
+    const store = new BotStore(root);
+    store.createBot({ id: "ops", name: "Ops", role: "Ops", cwd: root });
+    const nowMs = Date.parse("2026-12-15T12:00:00Z");
+    store.writeSharedRules({
+      schemaVersion: 1,
+      defaultEffect: "ask",
+      allowSelfRuleEdit: false,
+      rules: [
+        { id: "allow-self-dm", tool: "*slack_send_message", match: '*"channel_id":"D_SELF"*', effect: "allow" },
+        { id: "ask-announce", tool: "*slack_send_message*", match: '*"channel_id":"C_ANN"*', effect: "ask" },
+        { id: "deny-ceo", tool: "*slack_send_message*", match: '*"channel_id":"D_CEO"*', effect: "deny" },
+        { id: "ask-send-others", tool: "*slack_send_message*", effect: "ask", note: "Confirm external sends" },
+        { id: "ask-star-match", tool: "mcp:slack/slack_send_message", match: "*", effect: "ask" },
+        { id: "ask-draft", tool: "*slack_send_message_draft*", effect: "ask" },
+        { id: "ask-expired", tool: "*slack_send_message*", effect: "ask", expiresAt: "2026-12-15T11:00:00Z" },
+      ],
+    });
+    store.writeBotRules("ops", {
+      schemaVersion: 1,
+      rules: [
+        { id: "ask-bot-slack", tool: "mcp:slack/*", effect: "ask" },
+        { id: "deny-rm", tool: "bash", match: "*rm -rf*", effect: "deny" },
+      ],
+    });
+
+    const policy = loadEffectivePolicy(store, "ops");
+
+    // Shared target: detects non-expired unscoped shared rules only (including match: "*"), ignores match-scoped & unrelated & expired.
+    assert.deepEqual(
+      findShadowedUnscopedGuardrails(policy, "shared", "mcp:slack/slack_send_message", nowMs).map(
+        (s) => `${s.source}:${s.rule.id}`,
+      ),
+      ["shared:ask-send-others", "shared:ask-star-match"],
+    );
+
+    // Bot target (inheritSharedRules=true): detects both bot and shared unscoped stricter rules.
+    assert.deepEqual(
+      findShadowedUnscopedGuardrails(policy, "bot", "mcp:slack/slack_send_message", nowMs).map(
+        (s) => `${s.source}:${s.rule.id}`,
+      ),
+      ["bot:ask-bot-slack", "shared:ask-send-others", "shared:ask-star-match"],
+    );
+
+    // defaultEffect="ask" with only a match-scoped deny on bash: zero shadowed unscoped guardrails.
+    assert.deepEqual(findShadowedUnscopedGuardrails(policy, "bot", "bash", nowMs), []);
+    assert.deepEqual(findShadowedUnscopedGuardrails(policy, "shared", "bash", nowMs), []);
+
+    // When bot sets inheritSharedRules=false: bot target ignores shared rules, while shared target STILL protects shared rules!
+    store.updateBot("ops", { inheritSharedRules: false });
+    const isolatedPolicy = loadEffectivePolicy(store, "ops");
+    assert.deepEqual(
+      findShadowedUnscopedGuardrails(isolatedPolicy, "bot", "mcp:slack/slack_send_message", nowMs).map(
+        (s) => `${s.source}:${s.rule.id}`,
+      ),
+      ["bot:ask-bot-slack"],
+    );
+    assert.deepEqual(
+      findShadowedUnscopedGuardrails(isolatedPolicy, "shared", "mcp:slack/slack_send_message", nowMs).map(
+        (s) => `${s.source}:${s.rule.id}`,
+      ),
+      ["shared:ask-send-others", "shared:ask-star-match"],
+    );
+
+    // Candidate alias list also catches rules written against custom prefixedToolName forms.
+    store.writeSharedRules({
+      schemaVersion: 1,
+      defaultEffect: "allow",
+      allowSelfRuleEdit: false,
+      rules: [{ id: "ask-prefixed", tool: "slack_slack_send_message", effect: "ask" }],
+    });
+    const prefixedPolicy = loadEffectivePolicy(store, "ops");
+    assert.deepEqual(
+      findShadowedUnscopedGuardrails(
+        prefixedPolicy,
+        "shared",
+        mcpToolCandidates("slack", "slack_send_message", "slack_slack_send_message"),
+        nowMs,
+      ).map((s) => `${s.source}:${s.rule.id}`),
+      ["shared:ask-prefixed"],
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
