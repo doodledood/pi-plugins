@@ -32,6 +32,54 @@ const DEFAULT_COOLDOWN_HOURS = 72;
 const MAX_LISTED_CHANGES = 25;
 const MAX_TITLE_CHARS = 140;
 const ERROR_ALERT_THRESHOLD = 2;
+const REPO_AUDIT_CONCURRENCY = 6;
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  let fatal = null;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!fatal) {
+        const idx = nextIdx++;
+        if (idx >= items.length) return;
+        try {
+          results[idx] = await fn(items[idx], idx);
+        } catch (err) {
+          fatal ??= err;
+          return;
+        }
+      }
+    }),
+  );
+  if (fatal) throw fatal;
+  return results;
+}
+
+export function formatExecError(cmdLabel, err, timeoutMs, signal) {
+  if (!err || typeof err !== "object") return new Error(`${cmdLabel} failed: ${String(err)}`);
+  const parts = [];
+  if (signal?.aborted || err.name === "AbortError" || err.code === "ABORT_ERR") {
+    parts.push("aborted");
+  } else if (err.killed && (err.signal || timeoutMs)) {
+    parts.push(`timed out after ${timeoutMs}ms${err.signal ? ` (${err.signal})` : ""}`);
+  } else if (err.code !== undefined && err.code !== null && err.code !== "") {
+    parts.push(`exit ${err.code}`);
+  } else if (err.signal) {
+    parts.push(`signal ${err.signal}`);
+  }
+  const stderr = typeof err.stderr === "string" ? err.stderr.replace(/\s+/g, " ").trim().slice(0, 300) : "";
+  const fallback = typeof err.message === "string" ? err.message.replace(/\s+/g, " ").trim().slice(0, 300) : String(err);
+  const detail = stderr || fallback;
+  const prefix = parts.length > 0 ? `${cmdLabel} failed (${parts.join(", ")})` : `${cmdLabel} failed`;
+  const formatted = new Error(detail ? `${prefix}: ${detail}` : prefix, { cause: err });
+  if (err.code !== undefined) formatted.code = err.code;
+  if (err.killed !== undefined) formatted.killed = err.killed;
+  if (err.signal !== undefined) formatted.signal = err.signal;
+  return formatted;
+}
 
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_RE = /^[0-9a-f]{7,40}$/i;
@@ -291,21 +339,31 @@ export function summarizeMergedPrsFallback(prs, { lastAuditedSha = "", baselineA
 }
 
 export async function defaultFetchDefaultBranch(repo, signal) {
-  const { stdout } = await execFileAsync("gh", ["api", `repos/${repo}`, "--jq", ".default_branch"], {
-    timeout: 15_000,
-    maxBuffer: 1024 * 1024,
-    signal,
-  });
+  let stdout;
+  try {
+    ({ stdout } = await execFileAsync("gh", ["api", `repos/${repo}`, "--jq", ".default_branch"], {
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+      signal,
+    }));
+  } catch (err) {
+    throw formatExecError(`gh api repos/${repo}`, err, 15_000, signal);
+  }
   const branch = String(stdout || "").trim();
   return branch || DEFAULT_BRANCH_FALLBACK;
 }
 
 export async function defaultFetchHeadCommit(repo, branch, signal) {
-  const { stdout } = await execFileAsync(
-    "gh",
-    ["api", `repos/${repo}/commits/${encodeURIComponent(branch)}`],
-    { timeout: 20_000, maxBuffer: 2 * 1024 * 1024, signal },
-  );
+  let stdout;
+  try {
+    ({ stdout } = await execFileAsync(
+      "gh",
+      ["api", `repos/${repo}/commits/${encodeURIComponent(branch)}`],
+      { timeout: 20_000, maxBuffer: 2 * 1024 * 1024, signal },
+    ));
+  } catch (err) {
+    throw formatExecError(`gh api repos/${repo}/commits/${branch}`, err, 20_000, signal);
+  }
   const data = JSON.parse(stdout || "{}");
   const sha = typeof data?.sha === "string" ? data.sha.trim() : "";
   if (!SHA_RE.test(sha)) {
@@ -316,33 +374,43 @@ export async function defaultFetchHeadCommit(repo, branch, signal) {
 }
 
 export async function defaultFetchCompare(repo, baseSha, branch, signal) {
-  const { stdout } = await execFileAsync(
-    "gh",
-    ["api", `repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(branch)}`],
-    { timeout: 25_000, maxBuffer: 8 * 1024 * 1024, signal },
-  );
+  let stdout;
+  try {
+    ({ stdout } = await execFileAsync(
+      "gh",
+      ["api", `repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(branch)}`],
+      { timeout: 25_000, maxBuffer: 8 * 1024 * 1024, signal },
+    ));
+  } catch (err) {
+    throw formatExecError(`gh api repos/${repo}/compare/${baseSha.slice(0, 9)}...${branch}`, err, 25_000, signal);
+  }
   return JSON.parse(stdout || "{}");
 }
 
 export async function defaultFetchMergedPrs(repo, branch, limit, signal) {
-  const { stdout } = await execFileAsync(
-    "gh",
-    [
-      "pr",
-      "list",
-      "--repo",
-      repo,
-      "--state",
-      "merged",
-      "--base",
-      branch,
-      "--limit",
-      String(limit),
-      "--json",
-      "number,mergedAt,title,mergeCommit",
-    ],
-    { timeout: 25_000, maxBuffer: 4 * 1024 * 1024, signal },
-  );
+  let stdout;
+  try {
+    ({ stdout } = await execFileAsync(
+      "gh",
+      [
+        "pr",
+        "list",
+        "--repo",
+        repo,
+        "--state",
+        "merged",
+        "--base",
+        branch,
+        "--limit",
+        String(limit),
+        "--json",
+        "number,mergedAt,title,mergeCommit",
+      ],
+      { timeout: 25_000, maxBuffer: 4 * 1024 * 1024, signal },
+    ));
+  } catch (err) {
+    throw formatExecError(`gh pr list ${repo}@${branch}`, err, 25_000, signal);
+  }
   const parsed = JSON.parse(stdout || "[]");
   return Array.isArray(parsed) ? parsed : [];
 }
@@ -581,7 +649,8 @@ export async function run(ctx, deps = {}) {
   const currentBotId = ctx.bot?.id || DEFAULT_BOT_ID;
   const triggerId = ctx.trigger?.id || DEFAULT_TRIGGER_ID;
 
-  for (const watch of watches) {
+  const pollConcurrency = typeof deps.concurrency === "number" ? deps.concurrency : REPO_AUDIT_CONCURRENCY;
+  const watchResults = await mapWithConcurrency(watches, pollConcurrency, async (watch) => {
     const rawPrev = isPlainObject(prevRepos[watch.id]) ? prevRepos[watch.id] : null;
     const prev = rawPrev && (!rawPrev.repo || rawPrev.repo === watch.repo) ? rawPrev : null;
 
@@ -591,17 +660,22 @@ export async function run(ctx, deps = {}) {
       // Cold start: silently seed lastAuditedSha from current HEAD without waking.
       if (!prev || typeof prev.lastAuditedSha !== "string" || !SHA_RE.test(prev.lastAuditedSha)) {
         const head = await fetchHeadCommit(watch.repo, branch, ctx.signal);
-        nextRepos[watch.id] = {
-          repo: watch.repo,
-          branch,
-          lastAuditedSha: head.sha,
-          seededAt: nowIso,
-          lastAuditedAt: head.date || nowIso,
-          lastObservedHeadSha: head.sha,
-          lastMergedCount: 0,
-          lastCheckedAt: nowIso,
+        return {
+          ok: true,
+          seeded: true,
+          watch,
+          prev,
+          nextEntry: {
+            repo: watch.repo,
+            branch,
+            lastAuditedSha: head.sha,
+            seededAt: nowIso,
+            lastAuditedAt: head.date || nowIso,
+            lastObservedHeadSha: head.sha,
+            lastMergedCount: 0,
+            lastCheckedAt: nowIso,
+          },
         };
-        continue;
       }
 
       const lastAuditedSha = prev.lastAuditedSha;
@@ -668,32 +742,11 @@ export async function run(ctx, deps = {}) {
         lastCheckedAt: nowIso,
         ...(typeof nonTestLoc === "number" ? { lastNonTestLoc: nonTestLoc } : {}),
       };
-      nextRepos[watch.id] = nextEntry;
-
-      const meetsPrThreshold = mergedCount >= watch.thresholdPrs;
-      const meetsLocThreshold =
-        watch.minNonTestLoc <= 0 || nonTestLoc === null || nonTestLoc >= watch.minNonTestLoc;
-
-      if (!meetsPrThreshold || !meetsLocThreshold) continue;
-
-      const cooldownMs = watch.cooldownHours * 3600_000;
-      const lastAlertMs = typeof prev.lastAlertedAt === "string" ? Date.parse(prev.lastAlertedAt) : Number.NaN;
-      if (cooldownMs > 0 && Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < cooldownMs) {
-        continue;
-      }
-
-      const advanceParts = [
-        "node",
-        quoteShellArg(scriptPath),
-        "--advance",
-        quoteShellArg(watch.id),
-        headSha,
-        "--bot",
-        quoteShellArg(currentBotId),
-        ...(triggerId !== DEFAULT_TRIGGER_ID ? ["--trigger-id", quoteShellArg(triggerId)] : []),
-      ];
-      const prompt = buildAuditWakePrompt({
+      return {
+        ok: true,
+        seeded: false,
         watch,
+        prev,
         branch,
         lastAuditedSha,
         headSha,
@@ -702,16 +755,18 @@ export async function run(ctx, deps = {}) {
         items,
         usedFallback,
         fallbackReason,
-        advanceCommand: advanceParts.join(" "),
-      });
-
-      const targetBot = watch.ownerBot || currentBotId;
-      const bucket = pendingByTarget.get(targetBot) || [];
-      bucket.push({ watch, prompt, headSha });
-      pendingByTarget.set(targetBot, bucket);
+        nextEntry,
+      };
     } catch (err) {
       if (ctx.signal?.aborted) throw err;
-      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false, watch, prev, err };
+    }
+  });
+
+  for (const res of watchResults) {
+    const { watch, prev } = res;
+    if (!res.ok) {
+      const message = res.err instanceof Error ? res.err.message : String(res.err);
       if (prev) nextRepos[watch.id] = prev;
       const prevErr = prevWatchErrors[watch.id];
       const count = Number(prevErr?.count || 0) + 1;
@@ -723,7 +778,52 @@ export async function run(ctx, deps = {}) {
           `- Repo audit watch "${watch.id}" (${watch.repo}): failed ${count} consecutive error(s) — ${message}. Fix or remove in ${watchesFile}.`,
         );
       }
+      continue;
     }
+
+    nextRepos[watch.id] = res.nextEntry;
+    if (res.seeded) continue;
+
+    const { branch, lastAuditedSha, headSha, mergedCount, nonTestLoc, items, usedFallback, fallbackReason } = res;
+    const meetsPrThreshold = mergedCount >= watch.thresholdPrs;
+    const meetsLocThreshold =
+      watch.minNonTestLoc <= 0 || nonTestLoc === null || nonTestLoc >= watch.minNonTestLoc;
+
+    if (!meetsPrThreshold || !meetsLocThreshold) continue;
+
+    const cooldownMs = watch.cooldownHours * 3600_000;
+    const lastAlertMs = typeof prev.lastAlertedAt === "string" ? Date.parse(prev.lastAlertedAt) : Number.NaN;
+    if (cooldownMs > 0 && Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < cooldownMs) {
+      continue;
+    }
+
+    const advanceParts = [
+      "node",
+      quoteShellArg(scriptPath),
+      "--advance",
+      quoteShellArg(watch.id),
+      headSha,
+      "--bot",
+      quoteShellArg(currentBotId),
+      ...(triggerId !== DEFAULT_TRIGGER_ID ? ["--trigger-id", quoteShellArg(triggerId)] : []),
+    ];
+    const prompt = buildAuditWakePrompt({
+      watch,
+      branch,
+      lastAuditedSha,
+      headSha,
+      mergedCount,
+      nonTestLoc,
+      items,
+      usedFallback,
+      fallbackReason,
+      advanceCommand: advanceParts.join(" "),
+    });
+
+    const targetBot = watch.ownerBot || currentBotId;
+    const bucket = pendingByTarget.get(targetBot) || [];
+    bucket.push({ watch, prompt, headSha });
+    pendingByTarget.set(targetBot, bucket);
   }
 
   const selfPrompts = [];

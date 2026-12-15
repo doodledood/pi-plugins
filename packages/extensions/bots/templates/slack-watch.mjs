@@ -31,6 +31,38 @@ const MESSAGE_TS_LINE_RE = /^Message TS:\s*(\d{10}\.\d{6})\b/gm;
 const ANY_TS_RE = /\b(\d{10}\.\d{6})\b/g;
 const MAX_RECENT_SKIPS = 20;
 const ERROR_ALERT_THRESHOLD = 2;
+const SLACK_POLL_CONCURRENCY = 5;
+const MCP_TRANSPORT_ERROR_RE =
+  /\b(?:call_failed|connect_failed|server_backoff|server_not_connected|auth_required|server_disabled|server_not_found)\b|MCP initialization is still in progress|MCP is not initialized|pi-mcp-adapter is not installed or not active/i;
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  let fatal = null;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!fatal) {
+        const idx = nextIdx++;
+        if (idx >= items.length) return;
+        try {
+          results[idx] = await fn(items[idx], idx);
+        } catch (err) {
+          fatal ??= err;
+          return;
+        }
+      }
+    }),
+  );
+  if (fatal) throw fatal;
+  return results;
+}
+
+export function isMcpTransportError(err) {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return MCP_TRANSPORT_ERROR_RE.test(msg);
+}
 
 const fmtList = (v) => (Array.isArray(v) ? v.filter(Boolean).join("; ") : typeof v === "string" ? v.trim() : "");
 
@@ -199,7 +231,7 @@ export async function preFilterWatchUpdates(updates, config, signal, deps = {}) 
 }
 
 export async function run(ctx, deps = {}) {
-  const tickDeadlineMs = Date.now() + 55_000;
+  const tickDeadlineMs = Date.now() + 70_000;
   const watchesFile = join(ctx.bot.dir, "slack-watches.json");
   if (!existsSync(watchesFile)) return;
 
@@ -273,10 +305,6 @@ export async function run(ctx, deps = {}) {
     }
   }
 
-  if (expired.length > 0) {
-    writeJsonAtomic(watchesFile, keptOnDisk);
-  }
-
   const botsRoot = resolveBotsRoot(ctx);
   const config = loadSlackConfig(botsRoot);
   const ownerUserId = config.ownerUserId || "";
@@ -289,8 +317,12 @@ export async function run(ctx, deps = {}) {
       : {};
   const nextCursors = {};
   const updates = [];
+  let succeededCount = 0;
+  let failedCount = 0;
+  let firstFetchError = null;
 
-  for (const { watch: w, target } of active) {
+  const pollConcurrency = typeof deps.concurrency === "number" ? deps.concurrency : SLACK_POLL_CONCURRENCY;
+  const pollOneWatch = async ({ watch: w, target }) => {
     const id = String(w.id || w.link || w.channel_id || "watch");
     const prev = typeof prevCursors[id] === "string" ? prevCursors[id] : "";
 
@@ -313,12 +345,30 @@ export async function run(ctx, deps = {}) {
           };
 
     const toolName = target.kind === "thread" ? "slack_read_thread" : "slack_read_channel";
-    let raw;
     try {
-      raw = await ctx.mcp.call(toolName, args, "slack");
+      const raw = await ctx.mcp.call(toolName, args, "slack");
+      return { ok: true, watch: w, target, id, prev, raw };
     } catch (err) {
-      if (ctx.signal?.aborted) throw err;
-      const message = err instanceof Error ? err.message : String(err);
+      if (ctx.signal?.aborted || isMcpTransportError(err)) throw err;
+      return { ok: false, watch: w, target, id, prev, err };
+    }
+  };
+
+  // Probe the first watch before fanning out so a dead Slack MCP transport short-circuits in 1 call.
+  const polled = [];
+  if (active.length > 0) {
+    polled.push(await pollOneWatch(active[0]));
+    if (active.length > 1) {
+      polled.push(...(await mapWithConcurrency(active.slice(1), pollConcurrency, pollOneWatch)));
+    }
+  }
+
+  for (const item of polled) {
+    const { watch: w, target, id, prev } = item;
+    if (!item.ok) {
+      failedCount++;
+      if (!firstFetchError) firstFetchError = item.err;
+      const message = item.err instanceof Error ? item.err.message : String(item.err);
       if (prev) nextCursors[id] = prev;
       const prevErr = prevWatchErrors[id];
       const count = Number(prevErr?.count || 0) + 1;
@@ -332,7 +382,8 @@ export async function run(ctx, deps = {}) {
       }
       continue;
     }
-    const { text, parsed, newest } = extractWatchMessages(raw, target.kind);
+    succeededCount++;
+    const { text, parsed, newest } = extractWatchMessages(item.raw, target.kind);
 
     if (!prev) {
       // Cold baseline: record latest existing ts without replaying history unless emitExisting is true.
@@ -366,6 +417,18 @@ export async function run(ctx, deps = {}) {
     } else {
       nextCursors[id] = prev;
     }
+  }
+
+  // If every active watch failed in the same tick, rethrow so the trigger scheduler's
+  // self-healing backoff handles the outage rather than emitting bogus isolated-watch alerts.
+  if (active.length > 0 && succeededCount === 0 && failedCount === active.length) {
+    throw firstFetchError instanceof Error
+      ? firstFetchError
+      : new Error(`All ${active.length} active Slack watch(es) failed: ${String(firstFetchError ?? "unknown error")}`);
+  }
+
+  if (expired.length > 0) {
+    writeJsonAtomic(watchesFile, keptOnDisk);
   }
 
   // Batched read-only small-model pre-filter (fail-open on error, disabled triage, or preFilter: false)
