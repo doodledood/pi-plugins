@@ -319,6 +319,7 @@ export type BotsPanelAction =
   | { kind: "stop_worker"; botId: string; workerId: string }
   | { kind: "unlink_worker"; botId: string; workerId: string }
   | { kind: "create_bot" }
+  | { kind: "fork_bot"; botId: string }
   | { kind: "setup_bots" }
   | { kind: "edit_bot"; botId: string }
   | { kind: "delete_bot"; botId: string }
@@ -773,6 +774,10 @@ export class BotsPanel implements Component {
         this.run({ kind: "edit_bot", botId: bot.config.id });
         return;
       }
+      if (data === "f") {
+        this.run({ kind: "fork_bot", botId: bot.config.id });
+        return;
+      }
       if (data === "d") {
         this.returnMode = "detail";
         this.mode = "confirm-delete";
@@ -899,6 +904,10 @@ export class BotsPanel implements Component {
       this.detailItemIdx = 0;
       this.inlineFeedback = undefined;
       this.requestRender();
+      return;
+    }
+    if (data === "f") {
+      this.run({ kind: "fork_bot", botId: bot.config.id });
       return;
     }
     if (data === "d") {
@@ -1045,6 +1054,10 @@ export class BotsPanel implements Component {
       else if (bot.active) stateParts.push({ raw: "online", styled: this.paint.fg("success", "online") });
       else stateParts.push({ raw: "offline", styled: this.paint.fg("muted", "offline") });
 
+      if (bot.config.forkedFrom) {
+        const s = `fork:${bot.config.forkedFrom}`;
+        stateParts.push({ raw: s, styled: this.paint.fg("dim", s) });
+      }
       if (bot.inboxCount > 0) {
         const s = `${bot.inboxCount} inbox`;
         stateParts.push({ raw: s, styled: this.paint.fg("muted", s) });
@@ -1127,7 +1140,7 @@ export class BotsPanel implements Component {
     return {
       header,
       blocks,
-      footer: wrapKeyHints(["enter resume", "i inspect", "w workers", "g setup", "n new", "s shared", "d delete", "esc close"], width).map((l) =>
+      footer: wrapKeyHints(["enter resume", "i inspect", "w workers", "f fork", "g setup", "n new", "s shared", "d delete", "esc close"], width).map((l) =>
         this.paint.fg("dim", l),
       ),
     };
@@ -1148,9 +1161,10 @@ export class BotsPanel implements Component {
         ? this.paint.fg("success", stateRaw)
         : this.paint.fg("muted", stateRaw);
 
+    const forkRaw = bot.config.forkedFrom ? ` · fork:${bot.config.forkedFrom}` : "";
     const inboxRaw = bot.inboxCount > 0 ? ` · ${bot.inboxCount} inbox` : "";
-    const statusPrefixRaw = `${stateRaw}${inboxRaw} · `;
-    const statusPrefixStyled = `${stateStyled}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}${this.paint.fg("dim", " · ")}`;
+    const statusPrefixRaw = `${stateRaw}${forkRaw}${inboxRaw} · `;
+    const statusPrefixStyled = `${stateStyled}${forkRaw ? this.paint.fg("dim", forkRaw) : ""}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}${this.paint.fg("dim", " · ")}`;
     const roleRoom = Math.max(10, width - visibleWidth(statusPrefixRaw));
 
     const nameIdRaw = `${bot.config.name} (${bot.config.id})`;
@@ -1188,7 +1202,7 @@ export class BotsPanel implements Component {
     const baseHeader = compactDetail
       ? [
           titleLines[0]!,
-          `${stateStyled}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}`,
+          `${stateStyled}${forkRaw ? this.paint.fg("dim", forkRaw) : ""}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}`,
           this.paint.fg("borderMuted", "─".repeat(width)),
           tabsRow,
         ]
@@ -1196,7 +1210,7 @@ export class BotsPanel implements Component {
           ...titleLines,
           visibleWidth(statusPrefixRaw) + 12 <= width
             ? `${statusPrefixStyled}${this.paint.fg("muted", cut(bot.config.role, roleRoom))}`
-            : `${stateStyled}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}`,
+            : `${stateStyled}${forkRaw ? this.paint.fg("dim", forkRaw) : ""}${inboxRaw ? this.paint.fg("muted", inboxRaw) : ""}`,
           ...(visibleWidth(statusPrefixRaw) + 12 > width ? [this.paint.fg("muted", cut(bot.config.role, width))] : []),
           this.paint.fg("dim", cut(`cwd: ${bot.config.cwd}`, width)),
           ...metaLines,
@@ -1215,7 +1229,7 @@ export class BotsPanel implements Component {
         return {
           header: triggersHeader,
           staticBody: [this.paint.fg("muted", cut("No triggers configured. Add via bot_trigger.", width))],
-          footer: wrapKeyHints(["tab switch", "i inherit", "s shared", ...resumeHint, "e edit", "d delete", "esc back"], width).map((l) =>
+          footer: wrapKeyHints(["tab switch", "i inherit", "s shared", ...resumeHint, "f fork", "e edit", "d delete", "esc back"], width).map((l) =>
             this.paint.fg("dim", l),
           ),
         };
@@ -1289,11 +1303,12 @@ export class BotsPanel implements Component {
         return { lines: rowLines, selected, essentialLines };
       });
       const toggleHint = selectedShared ? (selectedPaused ? ["t unpause"] : []) : [selectedPaused ? "t unpause" : "t on/off"];
+      const forkHint = compactDetail ? [] : ["f fork"];
       return {
         header: triggersHeader,
         blocks,
         footer: wrapKeyHints(
-          ["tab switch", ...toggleHint, "r run now", "i inherit", "s shared", ...resumeHint, "e edit", "d delete", "esc back"],
+          ["tab switch", ...toggleHint, "r run now", "i inherit", "s shared", ...resumeHint, ...forkHint, "e edit", "d delete", "esc back"],
           width,
         ).map((l) => this.paint.fg("dim", l)),
       };
@@ -1306,7 +1321,7 @@ export class BotsPanel implements Component {
           staticBody: wrapPlain("No worker sessions yet. Bots spawn them with bot_session.", width).map((l) =>
             this.paint.fg("muted", l),
           ),
-          footer: wrapKeyHints(["tab switch", ...resumeHint, "e edit", "d delete", "esc back"], width).map((l) => this.paint.fg("dim", l)),
+          footer: wrapKeyHints(["tab switch", ...resumeHint, "f fork", "e edit", "d delete", "esc back"], width).map((l) => this.paint.fg("dim", l)),
         };
       }
       const ordered = sortWorkersActiveFirst(bot.workers);
@@ -1416,6 +1431,7 @@ export class BotsPanel implements Component {
             ...(canStop ? [stopHint] : []),
             ...(canUnlink ? ["u unlink"] : []),
             ...resumeHint,
+            "f fork",
             "e edit",
             "d delete",
             "esc back",
@@ -1479,6 +1495,7 @@ export class BotsPanel implements Component {
       "+ add",
       ...(canRemoveSelected ? ["x remove"] : []),
       ...resumeHint,
+      "f fork",
       "e edit",
       "d delete",
       "esc back",

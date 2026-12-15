@@ -1731,3 +1731,155 @@ test("/bots renders honest [backoff: N errors, retry in Xm] and [paused: N error
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Enforces docs/adr/20261215-fork-bots-as-regular-bots-with-safe-partial-cloning.md
+test("/bots renders fork:<source> provenance and f fork hint at 60/100/140 cols, dispatches fork_bot, and handles active vs non-bot panel forks", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-ui-fork-"));
+  try {
+    const agentDir = join(root, "agent");
+    const workspace = join(root, "proj");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+
+    const store = new BotStore(agentDir);
+    const locks = new BotLockManager({ pid: process.pid, instanceId: "ui-fork" });
+    store.createBot({ id: "ops", name: "Ops", role: "Operations", cwd: workspace });
+    const forked = store.forkBot({ source: "ops", id: "ops-audit", focus: "Billing audit" });
+
+    let activeBot: string | undefined;
+    const handle: BotCommandsHandle = {
+      store,
+      locks,
+      now: Date.now,
+      getActiveBotId: () => activeBot,
+      getTriggerScheduler: () => undefined,
+      getWorkerSupervisor: () => undefined,
+      notify: () => {},
+      refreshStatusBadge: () => {},
+    };
+
+    const actions: BotsPanelAction[] = [];
+    const panel = new BotsPanel(
+      () => buildPanelSnapshot(handle),
+      async (a) => {
+        actions.push(a);
+        return {};
+      },
+      () => {},
+      ansiPaint,
+      () => {},
+      24,
+    );
+
+    // List view shows `fork:ops` and `f fork` cleanly across 60/100/140 cols.
+    for (const width of [60, 100, 140]) {
+      const listLines = panel.render(width);
+      assertValidAnsiAndWidth(listLines, width, `fork-list@${width}`);
+      const plain = stripControlChars(listLines.join("\n"));
+      assert.match(plain, /fork:ops/, `list view shows fork:ops at ${width}`);
+      assert.match(plain, /f fork/, `list view shows f fork hint at ${width}`);
+    }
+
+    // Pressing `f` on list dispatches fork_bot for selected bot (`ops`).
+    panel.handleInput("f");
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(actions, [{ kind: "fork_bot", botId: "ops" }]);
+
+    // Detail view for `ops-audit` shows `fork:ops` in header and dispatches fork_bot on `f`.
+    panel.handleInput("j"); // select ops-audit
+    panel.handleInput("i"); // detail view
+    for (const width of [56, 60, 100, 140]) {
+      const detailLines = panel.render(width);
+      assertValidAnsiAndWidth(detailLines, width, `fork-detail@${width}`);
+      const plain = stripControlChars(detailLines.join("\n"));
+      assert.match(plain, /fork:ops/, `detail view shows fork:ops at ${width}`);
+      assert.match(plain, /f fork/, `detail view shows f fork hint at ${width}`);
+    }
+    panel.handleInput("f");
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(actions, [
+      { kind: "fork_bot", botId: "ops" },
+      { kind: "fork_bot", botId: forked.id },
+    ]);
+
+    // Worst-case long source id + long fork display name stay strictly within 56/60/100/140 cols.
+    store.createBot({
+      id: "very-long-production-orchestrator-bot",
+      name: "Very Long Production Orchestrator Bot",
+      role: "Coordinates multi-service production deploys",
+      cwd: workspace,
+    });
+    store.forkBot({
+      source: "very-long-production-orchestrator-bot",
+      focus: "Investigate high latency checkout retry migration rollback",
+    });
+    const worstPanel = new BotsPanel(() => buildPanelSnapshot(handle), async () => ({}), () => {}, ansiPaint, () => {}, 14);
+    for (const width of [56, 60, 100, 140]) {
+      const lines = worstPanel.render(width);
+      assertValidAnsiAndWidth(lines, width, `worst-fork-list@${width}x14`);
+      assert.ok(lines.length <= 14);
+    }
+
+    // executePanelAction("fork_bot") inside an ACTIVE bot tab keeps panel open (no switch) and returns /resume_bot hint.
+    activeBot = "ops";
+    const inputsActive = ["ops-panel-active", "Track migration"];
+    let inputIdx = 0;
+    const activeRes = await executePanelAction(
+      handle,
+      { kind: "fork_bot", botId: "ops" },
+      {
+        cwd: workspace,
+        hasUI: true,
+        ui: { input: async () => inputsActive[inputIdx++] },
+      } as any,
+      async (fn) => await fn(),
+    );
+    assert.equal(activeRes.close, undefined, "active-bot fork must not close & switch away from active bot");
+    assert.match(activeRes.feedback?.text ?? "", /\/resume_bot ops-panel-active/);
+    assert.equal(store.requireConfig("ops-panel-active").forkedFrom, "ops");
+
+    // executePanelAction("fork_bot") from a NON-BOT tab closes panel and switches straight into new fork via postClose.
+    activeBot = undefined;
+    const inputsNonBot = ["ops-panel-direct", "Investigate latency"];
+    inputIdx = 0;
+    let switchedPath: string | undefined;
+    let sentKickoff: string | undefined;
+    const nonBotRes = await executePanelAction(
+      handle,
+      { kind: "fork_bot", botId: "ops" },
+      {
+        cwd: workspace,
+        hasUI: true,
+        ui: { input: async () => inputsNonBot[inputIdx++] },
+        switchSession: async (p: string, opts?: any) => {
+          switchedPath = p;
+          await opts?.withSession?.({
+            hasUI: true,
+            ui: { notify: () => {} },
+            sendUserMessage: async (msg: string) => {
+              sentKickoff = msg;
+            },
+          });
+          return { cancelled: false };
+        },
+      } as any,
+      async (fn) => await fn(),
+    );
+    assert.equal(nonBotRes.close, true, "non-bot fork closes panel to switch into new fork");
+    assert.ok(nonBotRes.postClose);
+    await nonBotRes.postClose!();
+    assert.equal(switchedPath, getSingleBotPaths(agentDir, "ops-panel-direct").session);
+    assert.match(sentKickoff ?? "", /Investigate latency/);
+
+    // Escape in input prompt cancels cleanly without creating a bot.
+    const cancelRes = await executePanelAction(
+      handle,
+      { kind: "fork_bot", botId: "ops" },
+      { cwd: workspace, hasUI: true, ui: { input: async () => undefined } } as any,
+      async (fn) => await fn(),
+    );
+    assert.equal(cancelRes.feedback?.text, "Fork cancelled.");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

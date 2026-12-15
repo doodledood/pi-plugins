@@ -6,12 +6,21 @@ import { sendInboxMessage } from "./inbox.ts";
 import type { BotLockManager } from "./locks.ts";
 import { getOnboardingGuidePath } from "./onboarding.ts";
 import {
+  isForkPolicyWidening,
   isRuleMutationWidening,
   loadEffectivePolicy,
   policyTargetSnapshot,
   sharedPolicySnapshot,
 } from "./rules.ts";
-import { isRuleExpired, parsePolicyRule, parseTrigger, readOptionalText, type BotStore } from "./store.ts";
+import {
+  filterRulesForFork,
+  forkPolicyDigest,
+  isRuleExpired,
+  parsePolicyRule,
+  parseTrigger,
+  readOptionalText,
+  type BotStore,
+} from "./store.ts";
 import type { TriggerScheduler } from "./triggers.ts";
 import {
   assertRuleEffect,
@@ -124,19 +133,27 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
     name: "bot_manage",
     label: "bot_manage",
     description:
-      `Create, inspect, list, update, or delete local Pi bots under ~/.pi/agent/bots/. Enforces schemas, syncs session cwd, and protects live-locked bots from unsafe deletion. For first-time fleet setup, tailoring bots/triggers/crons to a user's workflow, or adding bundled templates, tell the user they can run /setup_bots or read the bundled onboarding guide at ${onboardingGuidePath}.`,
+      `Create, fork, inspect, list, update, or delete local Pi bots under ~/.pi/agent/bots/. Enforces schemas, syncs session cwd, safely clones bots without duplicating standing watches/triggers/expiring allow rules (or use /fork_bot interactively), and protects live-locked bots from unsafe deletion. For first-time fleet setup, tailoring bots/triggers/crons to a user's workflow, or adding bundled templates, tell the user they can run /setup_bots or read the bundled onboarding guide at ${onboardingGuidePath}.`,
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("list"),
         Type.Literal("get"),
         Type.Literal("create"),
+        Type.Literal("fork"),
         Type.Literal("update"),
         Type.Literal("delete"),
       ]),
-      id: Type.Optional(Type.String({ description: "Bot id (lowercase letters, digits, hyphens, underscores; unique case-insensitively across all bots' ids and names)." })),
-      name: Type.Optional(Type.String({ description: "Human-readable bot display name (unique case-insensitively across all bots' ids and names)." })),
-      role: Type.Optional(Type.String({ description: "Short description of the bot's responsibilities." })),
-      cwd: Type.Optional(Type.String({ description: "Working directory for the bot's session (defaults to current cwd on create)." })),
+      source: Type.Optional(Type.String({ description: 'Source bot id or exact name (required for action="fork").' })),
+      id: Type.Optional(Type.String({ description: "Bot id (lowercase letters, digits, hyphens, underscores; unique case-insensitively across all bots' ids and names; optional auto-derived on fork)." })),
+      name: Type.Optional(Type.String({ description: "Human-readable bot display name (unique case-insensitively across all bots' ids and names; optional auto-derived on fork)." })),
+      role: Type.Optional(Type.String({ description: "Short description of the bot's responsibilities (optional scoped default on fork)." })),
+      focus: Type.Optional(
+        Type.String({
+          description:
+            'Temporary task focus or requested tweaks when forking (action="fork"); scopes the default role and resets MEMORY.md ## Active.',
+        }),
+      ),
+      cwd: Type.Optional(Type.String({ description: "Working directory for the bot's session (defaults to current cwd on create, source cwd on fork)." })),
       model: Type.Optional(
         Type.Union([Type.String(), Type.Null()], { description: 'Model spec "provider/model-id", or null to clear on update.' }),
       ),
@@ -145,11 +162,16 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
           description: "Default thinking level, or null to clear on update.",
         }),
       ),
+      forkedFrom: Type.Optional(
+        Type.Union([Type.String(), Type.Null()], {
+          description: "Source bot provenance id, or null on update to promote a temporary fork into a standing bot.",
+        }),
+      ),
       instructions: Type.Optional(Type.String({ description: "Contents of INSTRUCTIONS.md." })),
       memory: Type.Optional(Type.String({ description: "Contents of MEMORY.md." })),
-      inheritSharedRules: Type.Optional(Type.Boolean({ description: "Whether the bot inherits _shared/rules.json (default true)." })),
+      inheritSharedRules: Type.Optional(Type.Boolean({ description: "Whether the bot inherits _shared/rules.json (default true on create; inherited from source on fork)." })),
       inheritSharedTriggers: Type.Optional(
-        Type.Boolean({ description: "Whether the bot inherits _shared/triggers.json (default true)." }),
+        Type.Boolean({ description: "Whether the bot inherits _shared/triggers.json (default true on create; inherited from source on fork)." }),
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<Record<string, unknown>>> {
@@ -164,6 +186,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
               name: s.config.name,
               role: s.config.role,
               cwd: s.config.cwd,
+              ...(s.config.forkedFrom ? { forkedFrom: s.config.forkedFrom } : {}),
               active: s.active,
               ...(s.lockPid ? { lockPid: s.lockPid } : {}),
               inboxCount: s.inboxCount,
@@ -175,7 +198,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
                 ? ["No bots configured yet."]
                 : data.map(
                     (b) =>
-                      `- ${b.id} (${b.name}) [${b.active ? `active pid=${b.lockPid}` : "offline"}] — ${b.role} (inbox: ${b.inboxCount}, triggers: ${b.triggerCount})`,
+                      `- ${b.id} (${b.name}) [${b.active ? `active pid=${b.lockPid}` : "offline"}${b.forkedFrom ? `, fork of ${b.forkedFrom}` : ""}] — ${b.role} (inbox: ${b.inboxCount}, triggers: ${b.triggerCount})`,
                   );
             if (corrupt.length > 0) {
               lines.push(
@@ -250,6 +273,77 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
             };
           }
 
+          case "fork": {
+            const sourceQuery = params.source?.trim();
+            if (!sourceQuery) {
+              throw new ValidationError('bot_manage "fork" requires `source` (source bot id or exact name).');
+            }
+            const resolvedSource = store.resolveBot(sourceQuery, { allowPartial: false });
+            if (resolvedSource.kind === "none") {
+              throw new ValidationError(`Source bot "${sourceQuery}" does not exist.`);
+            }
+            if (resolvedSource.kind === "ambiguous") {
+              throw new ValidationError(
+                `Source bot "${sourceQuery}" matches multiple bots (${resolvedSource.matches.map((m) => m.id).join(", ")}); pass an exact bot id.`,
+              );
+            }
+            const sourceBot = resolvedSource.bot;
+            let expectedPolicyDigest: string | undefined;
+            if (activeBotId) {
+              const callerPolicy = loadEffectivePolicy(store, activeBotId);
+              if (!callerPolicy.allowSelfRuleEdit) {
+                const nowMs = now();
+                const targetInheritSharedRules = params.inheritSharedRules ?? sourceBot.inheritSharedRules;
+                const filteredSourceRules = filterRulesForFork(store.readBotRules(sourceBot.id), nowMs);
+                const sharedRules = store.readSharedRules();
+                expectedPolicyDigest = forkPolicyDigest(targetInheritSharedRules, filteredSourceRules, sharedRules);
+                if (
+                  isForkPolicyWidening(
+                    callerPolicy,
+                    { inheritSharedRules: targetInheritSharedRules, botRules: filteredSourceRules, sharedRules },
+                    nowMs,
+                  )
+                ) {
+                  const ok = await handle.confirmWideningChange(
+                    activeBotId,
+                    `Fork bot "${sourceBot.id}" into "${params.id ?? `${sourceBot.id}-*`}" with wider effective permissions than "${activeBotId}".`,
+                    ctx,
+                  );
+                  if (!ok) {
+                    throw new ValidationError(
+                      `Owner denied forking bot "${sourceBot.id}" with wider effective permissions than "${activeBotId}".`,
+                    );
+                  }
+                }
+              }
+            }
+            const forked = store.forkBot({
+              source: sourceBot.id,
+              ...(params.id !== undefined ? { id: params.id } : {}),
+              ...(params.name !== undefined ? { name: params.name } : {}),
+              ...(params.role !== undefined ? { role: params.role } : {}),
+              ...(params.focus !== undefined ? { focus: params.focus } : {}),
+              ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
+              ...(typeof params.model === "string" ? { model: params.model } : {}),
+              ...(typeof params.thinking === "string" ? { thinking: params.thinking as BotThinkingLevel } : {}),
+              ...(params.instructions !== undefined ? { instructions: params.instructions } : {}),
+              ...(params.memory !== undefined ? { memory: params.memory } : {}),
+              ...(params.inheritSharedRules !== undefined ? { inheritSharedRules: params.inheritSharedRules } : {}),
+              ...(params.inheritSharedTriggers !== undefined ? { inheritSharedTriggers: params.inheritSharedTriggers } : {}),
+              ...(expectedPolicyDigest !== undefined ? { expectedPolicyDigest } : {}),
+            });
+            const bp = store.botPaths(forked.id);
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Forked "${sourceBot.name}" (${sourceBot.id}) -> "${forked.name}" (${forked.id}) in ${bp.dir}. Open it in a new Pi tab with /resume_bot ${forked.id}.`,
+                },
+              ],
+              details: { bot: forked, sourceId: sourceBot.id, dir: bp.dir, sessionFile: bp.session },
+            };
+          }
+
           case "update": {
             const targetId = params.id ?? activeBotId;
             if (!targetId) throw new ValidationError('bot_manage "update" requires `id` when not inside an active bot session.');
@@ -275,6 +369,7 @@ export function registerBotTools(pi: ExtensionAPI, handle: BotToolsHandle): void
                 ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
                 ...(params.model !== undefined ? { model: params.model } : {}),
                 ...(params.thinking !== undefined ? { thinking: params.thinking as BotThinkingLevel | null } : {}),
+                ...(params.forkedFrom !== undefined ? { forkedFrom: params.forkedFrom } : {}),
                 ...(params.instructions !== undefined ? { instructions: params.instructions } : {}),
                 ...(params.memory !== undefined ? { memory: params.memory } : {}),
                 ...(params.inheritSharedRules !== undefined ? { inheritSharedRules: params.inheritSharedRules } : {}),

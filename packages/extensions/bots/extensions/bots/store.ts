@@ -1,9 +1,11 @@
 // Owning filesystem store for ~/.pi/agent/bots/ (following PI_CODING_AGENT_DIR).
 // Every persisted write is atomic (temp file + rename). One owning site for bot paths,
 // strict schema validation, rule/policy mutations, session.jsonl header cwd sync, and bot resolution.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -369,6 +371,7 @@ export function parseBotConfig(raw: unknown): BotConfig {
   const cwd = assertNonEmptyString(raw.cwd, "cwd");
   const model = raw.model !== undefined && raw.model !== "" ? assertNonEmptyString(raw.model, "model") : undefined;
   const thinking = raw.thinking !== undefined && raw.thinking !== "" ? assertThinkingLevel(raw.thinking) : undefined;
+  const forkedFrom = raw.forkedFrom !== undefined && raw.forkedFrom !== "" ? assertValidBotId(raw.forkedFrom) : undefined;
   const inheritSharedRules = assertOptionalBoolean(raw.inheritSharedRules, "inheritSharedRules") ?? true;
   const inheritSharedTriggers = assertOptionalBoolean(raw.inheritSharedTriggers, "inheritSharedTriggers") ?? true;
   if (raw.triggers !== undefined && !Array.isArray(raw.triggers)) {
@@ -391,6 +394,7 @@ export function parseBotConfig(raw: unknown): BotConfig {
     cwd,
     ...(model !== undefined ? { model } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
+    ...(forkedFrom !== undefined ? { forkedFrom } : {}),
     inheritSharedRules,
     inheritSharedTriggers,
     triggers,
@@ -478,10 +482,282 @@ export interface UpdateBotInput {
   cwd?: string;
   model?: string | null;
   thinking?: BotThinkingLevel | null;
+  forkedFrom?: string | null;
   instructions?: string;
   memory?: string;
   inheritSharedRules?: boolean;
   inheritSharedTriggers?: boolean;
+}
+
+export interface ForkBotInput {
+  /** Source bot id or exact display name. */
+  source: string;
+  id?: string;
+  name?: string;
+  role?: string;
+  /** Optional short description of the temporary task or requested tweaks; scopes role and MEMORY.md ## Active. */
+  focus?: string;
+  cwd?: string;
+  model?: string;
+  thinking?: BotThinkingLevel;
+  instructions?: string;
+  memory?: string;
+  inheritSharedRules?: boolean;
+  inheritSharedTriggers?: boolean;
+  /**
+   * Optional SHA-256 digest of the effective policy approved before an async confirmation dialog;
+   * verified atomically inside the roster lock so concurrent rule edits fail closed.
+   */
+  expectedPolicyDigest?: string;
+}
+
+const MAX_FORK_MEMORY_DEPTH = 8;
+const MAX_FORK_MEMORY_FILES = 200;
+const MAX_FORK_ROLE_CHARS = 240;
+const MAX_FORK_ID_LEN = 64;
+
+function normalizeInlineText(text: string): string {
+  return stripControlChars(text).replace(/\s+/g, " ").trim();
+}
+
+function assertNotSymlink(filePath: string, label: string): void {
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch {
+    return;
+  }
+  if (st.isSymbolicLink()) {
+    throw new ValidationError(`Refusing to follow symlink for ${label}: ${filePath}`);
+  }
+}
+
+function pathExistsLstat(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Deterministic digest of the source/shared policy inputs checked before async fork approval. */
+export function forkPolicyDigest(
+  inheritSharedRules: boolean,
+  filteredBotRules: BotRulesFile,
+  sharedRules: SharedRulesFile,
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ inheritSharedRules, filteredBotRules, sharedRules }), "utf8")
+    .digest("hex");
+}
+
+/**
+ * Filters a source bot's `rules.json` for a forked bot: removes already-expired rules and drops
+ * temporary expiring (`expiresAt`) `allow` rules (such as per-thread Slack opt-ins) while keeping
+ * all standing rules and all non-expired `ask`/`deny` guards intact.
+ */
+export function filterRulesForFork(sourceRules: BotRulesFile, nowMs = Date.now()): BotRulesFile {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    ...(sourceRules.defaultEffect !== undefined ? { defaultEffect: sourceRules.defaultEffect } : {}),
+    ...(sourceRules.allowSelfRuleEdit !== undefined ? { allowSelfRuleEdit: sourceRules.allowSelfRuleEdit } : {}),
+    rules: sourceRules.rules.filter((r) => {
+      if (isRuleExpired(r, nowMs)) return false;
+      if (r.effect === "allow" && r.expiresAt) return false;
+      return true;
+    }),
+  };
+}
+
+/**
+ * Prepares `MEMORY.md` for a forked bot: preserves durable facts and cold pointers while resetting
+ * any `## Active` section to the fork's focus (preventing duplicate active items in briefs).
+ * When the source `MEMORY.md` has no `## Active` heading, preserves it verbatim and prepends
+ * `## Active` only when an explicit `focus` is supplied.
+ */
+export function buildForkedMemory(sourceMemory: string, sourceBotId: string, focus?: string): string {
+  const normalized = sourceMemory.replace(/\r\n/g, "\n");
+  const cleanFocus = focus ? normalizeInlineText(focus) : "";
+  const activeBullet = cleanFocus ? `- ${cleanFocus}` : `- Temporary fork of \`${sourceBotId}\` — awaiting task.`;
+
+  const lines = normalized.split("\n");
+  const activeIdx = lines.findIndex((line) => /^## Active[ \t]*$/.test(line));
+  if (activeIdx >= 0) {
+    let nextHeadingIdx = lines.length;
+    for (let i = activeIdx + 1; i < lines.length; i++) {
+      if (/^## /.test(lines[i]!)) {
+        nextHeadingIdx = i;
+        break;
+      }
+    }
+    const before = lines.slice(0, activeIdx + 1);
+    const after = lines.slice(nextHeadingIdx);
+    const replacement = after.length > 0 ? [activeBullet, ""] : [activeBullet];
+    const joined = [...before, ...replacement, ...after].join("\n");
+    return joined.endsWith("\n") ? joined : `${joined}\n`;
+  }
+
+  if (!cleanFocus) return normalized;
+  const trimmed = normalized.trimStart();
+  if (!trimmed) return `## Active\n${activeBullet}\n`;
+  return `## Active\n${activeBullet}\n\n${trimmed}${trimmed.endsWith("\n") ? "" : "\n"}`;
+}
+
+/** Builds a concise, boundary-clear default `role` for a forked bot so routers and peers see its scope. */
+export function buildForkedRole(source: Pick<BotConfig, "id" | "name">, focus?: string): string {
+  const cleanFocus = focus ? normalizeInlineText(focus) : "";
+  const tail = ` (general ${source.name} work stays on ${source.id})`;
+  const prefix = cleanFocus
+    ? `Temporary fork of ${source.name} (${source.id}) — focused on: `
+    : `Temporary fork of ${source.name} (${source.id}) — isolated workspace`;
+  if (!cleanFocus) {
+    const full = `${prefix}${tail}`;
+    return full.length <= MAX_FORK_ROLE_CHARS ? full : full.slice(0, MAX_FORK_ROLE_CHARS - 1).trimEnd() + "…";
+  }
+  const budget = Math.max(24, MAX_FORK_ROLE_CHARS - prefix.length - tail.length);
+  const clippedFocus = cleanFocus.length <= budget ? cleanFocus : `${cleanFocus.slice(0, budget - 1).trimEnd()}…`;
+  return `${prefix}${clippedFocus}${tail}`;
+}
+
+function slugWordsFromFocus(focus?: string): string {
+  if (!focus) return "";
+  const words = normalizeInlineText(focus)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 3);
+  if (words.length === 0) return "";
+  let slug = "";
+  for (const w of words) {
+    const cand = slug ? `${slug}-${w}` : w;
+    if (cand.length > 24) {
+      if (!slug) slug = w.slice(0, 24);
+      break;
+    }
+    slug = cand;
+  }
+  return slug.replace(/^-+|-+$/g, "");
+}
+
+/**
+ * Derives a unique, schema-valid `(id, name)` pair for a forked bot against all existing bots and
+ * pending self-delete tombstones. Uses explicit `requested.id` / `requested.name` when provided.
+ */
+export function deriveForkIdentity(
+  source: Pick<BotConfig, "id" | "name">,
+  existingBots: readonly Pick<BotConfig, "id" | "name">[],
+  requested: { id?: string; name?: string; focus?: string } = {},
+  reservedIds: ReadonlySet<string> = new Set(),
+): { id: string; name: string } {
+  const taken = new Set<string>();
+  for (const b of existingBots) {
+    taken.add(b.id.trim().toLowerCase());
+    taken.add(b.name.trim().toLowerCase());
+  }
+  for (const r of reservedIds) {
+    taken.add(r.trim().toLowerCase());
+  }
+
+  const slug = slugWordsFromFocus(requested.focus) || "fork";
+  let id: string;
+  let suffixLabel = slug;
+
+  if (requested.id !== undefined && requested.id.trim().length > 0) {
+    id = assertValidBotId(requested.id.trim());
+    const prefix = `${source.id}-`;
+    suffixLabel = id.startsWith(prefix) && id.length > prefix.length ? id.slice(prefix.length) : id;
+  } else {
+    const rawBase = `${source.id}-${slug}`.slice(0, MAX_FORK_ID_LEN - 5).replace(/[-_]+$/g, "");
+    const base = assertValidBotId(rawBase || `${source.id.slice(0, 50)}-fork`);
+    id = base;
+    if (taken.has(id.toLowerCase())) {
+      let found: string | undefined;
+      for (let n = 2; n <= 999; n++) {
+        const candidate = `${base}-${n}`;
+        if (candidate.length <= MAX_FORK_ID_LEN && !taken.has(candidate.toLowerCase())) {
+          found = candidate;
+          suffixLabel = `${slug} ${n}`;
+          break;
+        }
+      }
+      if (!found) {
+        throw new ValidationError(`Could not derive a unique fork id from "${source.id}"; pass an explicit id.`);
+      }
+      id = found;
+    }
+  }
+
+  let name: string;
+  if (requested.name !== undefined && requested.name.trim().length > 0) {
+    name = assertNonEmptyString(requested.name, "name");
+  } else {
+    const baseName = `${source.name} (${suffixLabel})`;
+    name = baseName;
+    if (taken.has(name.toLowerCase()) || name.toLowerCase() === id.toLowerCase()) {
+      let found: string | undefined;
+      for (let n = 2; n <= 999; n++) {
+        const candidate = `${source.name} (${suffixLabel} ${n})`;
+        if (!taken.has(candidate.toLowerCase()) && candidate.toLowerCase() !== id.toLowerCase()) {
+          found = candidate;
+          break;
+        }
+      }
+      if (!found) {
+        throw new ValidationError(`Could not derive a unique fork name from "${source.name}"; pass an explicit name.`);
+      }
+      name = found;
+    }
+  }
+
+  return { id, name };
+}
+
+function copyMemoryTreeSafe(srcDir: string, dstDir: string): void {
+  if (!pathExistsLstat(srcDir)) return;
+  let rootStat;
+  try {
+    rootStat = lstatSync(srcDir);
+  } catch {
+    return;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return;
+
+  let copiedFiles = 0;
+  const walk = (fromDir: string, toDir: string, depth: number): void => {
+    if (depth > MAX_FORK_MEMORY_DEPTH) {
+      throw new ValidationError(
+        `Source bot memory/ directory exceeds maximum nesting depth (${MAX_FORK_MEMORY_DEPTH}) at ${fromDir}; trim or pass explicit memory before forking.`,
+      );
+    }
+    for (const entry of readdirSync(fromDir).sort()) {
+      if (entry.startsWith(".")) continue;
+      const srcPath = join(fromDir, entry);
+      let st;
+      try {
+        st = lstatSync(srcPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      const dstPath = join(toDir, entry);
+      if (st.isDirectory()) {
+        walk(srcPath, dstPath, depth + 1);
+      } else if (st.isFile()) {
+        if (copiedFiles >= MAX_FORK_MEMORY_FILES) {
+          throw new ValidationError(
+            `Source bot memory/ directory exceeds maximum file count (${MAX_FORK_MEMORY_FILES}); prune cold memory files before forking.`,
+          );
+        }
+        mkdirSync(toDir, { recursive: true });
+        copyFileSync(srcPath, dstPath);
+        copiedFiles++;
+      }
+    }
+  };
+  walk(srcDir, dstDir, 0);
 }
 
 export type ResolveBotResult =
@@ -1063,6 +1339,12 @@ export class BotStore {
           : patch.thinking !== undefined
             ? assertThinkingLevel(patch.thinking)
             : current.thinking;
+      const nextForkedFrom =
+        patch.forkedFrom === null
+          ? undefined
+          : patch.forkedFrom !== undefined
+            ? assertValidBotId(patch.forkedFrom)
+            : current.forkedFrom;
       const nextInheritSharedRules =
         patch.inheritSharedRules !== undefined
           ? assertOptionalBoolean(patch.inheritSharedRules, "inheritSharedRules") ?? true
@@ -1082,12 +1364,14 @@ export class BotStore {
         cwd: nextCwd,
         ...(nextModel !== undefined ? { model: nextModel } : {}),
         ...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
+        ...(nextForkedFrom !== undefined ? { forkedFrom: nextForkedFrom } : {}),
         inheritSharedRules: nextInheritSharedRules,
         inheritSharedTriggers: nextInheritSharedTriggers,
         updatedAt: new Date(this.now()).toISOString(),
       };
       if (nextModel === undefined) delete updated.model;
       if (nextThinking === undefined) delete updated.thinking;
+      if (nextForkedFrom === undefined) delete updated.forkedFrom;
 
       writeJsonAtomic(bp.config, updated);
       if (patch.cwd !== undefined && (!locks || !locks.heldByOther(bp.lock).held)) {
@@ -1100,6 +1384,153 @@ export class BotStore {
         writeFileAtomic(bp.memory, patch.memory);
       }
       return updated;
+    });
+  }
+
+  /**
+   * Forks an existing bot into a new regular bot with `forkedFrom` provenance and safe partial
+   * cloning (ADR `20261215-fork-bots-as-regular-bots-with-safe-partial-cloning`).
+   * Never acquires the source bot's `.lock`, so live running bots can be forked safely.
+   * Copies `cwd`, `model`, `thinking`, `inheritSharedRules`, `inheritSharedTriggers`,
+   * `INSTRUCTIONS.md`, `MEMORY.md` (with `## Active` reset for the fork's focus), `memory/**`
+   * (skipping symlinks), and `rules.json` minus expired rules and temporary expiring `allow` rules.
+   * Excludes `*-watches.json`, bot-local `triggers[]` & `triggers/*.mjs`, `inbox/`, `state/`,
+   * `.lock`, `session.jsonl`, and `session/workers/`. Cleans up partial directory on error.
+   */
+  forkBot(input: ForkBotInput): BotConfig {
+    const sourceQuery = assertNonEmptyString(input.source, "source");
+    this.ensureShared();
+    return this.withSharedLock("roster", () => {
+      const resolved = this.resolveBot(sourceQuery, { allowPartial: false });
+      if (resolved.kind === "none") {
+        throw new ValidationError(`Source bot "${sourceQuery}" does not exist.`);
+      }
+      if (resolved.kind === "ambiguous") {
+        throw new ValidationError(
+          `Source bot "${sourceQuery}" matches multiple bots (${resolved.matches.map((m) => m.id).join(", ")}); pass an exact bot id.`,
+        );
+      }
+      const source = resolved.bot;
+      const srcPaths = this.botPaths(source.id);
+
+      const cwd = resolve(input.cwd !== undefined ? assertNonEmptyString(input.cwd, "cwd") : source.cwd);
+      if (!existsSync(cwd) || !statSync(cwd).isDirectory()) {
+        throw new ValidationError(`Working directory "${cwd}" does not exist or is not a directory.`);
+      }
+
+      const model =
+        input.model !== undefined
+          ? input.model === ""
+            ? undefined
+            : assertNonEmptyString(input.model, "model")
+          : source.model;
+      const thinking = input.thinking !== undefined ? assertThinkingLevel(input.thinking) : source.thinking;
+      const inheritSharedRules =
+        input.inheritSharedRules !== undefined
+          ? assertOptionalBoolean(input.inheritSharedRules, "inheritSharedRules") ?? true
+          : source.inheritSharedRules;
+      const inheritSharedTriggers =
+        input.inheritSharedTriggers !== undefined
+          ? assertOptionalBoolean(input.inheritSharedTriggers, "inheritSharedTriggers") ?? true
+          : (source.inheritSharedTriggers ?? true);
+
+      const existing = this.listConfigs();
+      const { id, name } = deriveForkIdentity(
+        source,
+        existing,
+        {
+          ...(input.id !== undefined ? { id: input.id } : {}),
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.focus !== undefined ? { focus: input.focus } : {}),
+        },
+        this.tombstones,
+      );
+      if (this.tombstones.has(id)) {
+        throw new ValidationError(
+          `Bot "${id}" is currently pending self-deletion until its open session closes; pick another id or close that session first.`,
+        );
+      }
+
+      const bp = this.botPaths(id);
+      if (existsSync(bp.config) || pathExistsLstat(bp.dir)) {
+        throw new ValidationError(`Bot "${id}" (or path "${bp.dir}") already exists.`);
+      }
+      this.assertUniqueBotIdentity(id, name);
+
+      // Refuse symlinks on copied top-level source files so forking cannot exfiltrate external paths.
+      assertNotSymlink(srcPaths.dir, `source bot directory "${source.id}"`);
+      if (input.instructions === undefined) assertNotSymlink(srcPaths.instructions, `source "${source.id}" INSTRUCTIONS.md`);
+      if (input.memory === undefined) assertNotSymlink(srcPaths.memory, `source "${source.id}" MEMORY.md`);
+      assertNotSymlink(srcPaths.rules, `source "${source.id}" rules.json`);
+
+      const role =
+        input.role !== undefined ? assertNonEmptyString(input.role, "role") : buildForkedRole(source, input.focus);
+      const sourceInstructions = readOptionalText(srcPaths.instructions);
+      const instructionsText =
+        input.instructions !== undefined
+          ? input.instructions
+          : sourceInstructions || `# ${name}\n\nRole: ${role}\n`;
+      const sourceMemory = readOptionalText(srcPaths.memory);
+      const memoryText =
+        input.memory !== undefined ? input.memory : buildForkedMemory(sourceMemory, source.id, input.focus);
+
+      const hasSourceRules = pathExistsLstat(srcPaths.rules);
+      const filteredRules = hasSourceRules ? filterRulesForFork(this.readBotRules(source.id), this.now()) : undefined;
+
+      if (input.expectedPolicyDigest !== undefined) {
+        const liveDigest = forkPolicyDigest(
+          inheritSharedRules,
+          filteredRules ?? defaultBotRules(),
+          this.readSharedRules(),
+        );
+        if (liveDigest !== input.expectedPolicyDigest) {
+          throw new ValidationError(
+            `Policy for source bot "${source.id}" or shared rules changed during approval; retry fork.`,
+          );
+        }
+      }
+
+      const nowIso = new Date(this.now()).toISOString();
+      const config: BotConfig = {
+        schemaVersion: SCHEMA_VERSION,
+        id,
+        name,
+        role,
+        cwd,
+        ...(model !== undefined ? { model } : {}),
+        ...(thinking !== undefined ? { thinking } : {}),
+        forkedFrom: source.id,
+        inheritSharedRules,
+        inheritSharedTriggers,
+        triggers: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      // Stage all files in a dot-prefixed sibling dir (ignored by listConfigsWithErrors) and
+      // commit via atomic renameSync so crashes or partial failures never leave a half-baked bot.
+      const stagingDir = join(this.paths().root, `.fork-tmp-${id}-${randomUUID()}`);
+      try {
+        mkdirSync(stagingDir, { recursive: true });
+        mkdirSync(join(stagingDir, "inbox"), { recursive: true });
+        mkdirSync(join(stagingDir, "state"), { recursive: true });
+        mkdirSync(join(stagingDir, "triggers"), { recursive: true });
+
+        writeJsonAtomic(join(stagingDir, "bot.json"), config);
+        writeFileAtomic(join(stagingDir, "INSTRUCTIONS.md"), instructionsText);
+        writeFileAtomic(join(stagingDir, "MEMORY.md"), memoryText);
+        copyMemoryTreeSafe(join(srcPaths.dir, "memory"), join(stagingDir, "memory"));
+        if (filteredRules) {
+          writeJsonAtomic(join(stagingDir, "rules.json"), filteredRules);
+        }
+        initPiSessionFile(join(stagingDir, "session.jsonl"), cwd);
+        renameSync(stagingDir, bp.dir);
+      } catch (error) {
+        rmSync(stagingDir, { recursive: true, force: true });
+        throw error;
+      }
+
+      return config;
     });
   }
 

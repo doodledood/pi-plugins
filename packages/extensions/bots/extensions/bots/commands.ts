@@ -1,4 +1,4 @@
-// Interactive slash commands (/resume_bot and /bots) and panel action dispatcher for @doodledood/pi-bots.
+// Interactive slash commands (/setup_bots, /resume_bot, /fork_bot, /bots) and panel action dispatcher for @doodledood/pi-bots.
 // Separated from index.ts so panel snapshots and actions can be tested directly without booting a full TUI.
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { BotLockManager } from "./locks.ts";
 import {
+  buildForkKickoffPrompt,
   buildGuidedSetupPrompt,
   getOnboardingGuidePath,
   getTemplatesDir,
@@ -14,6 +15,7 @@ import {
 import { loadEffectivePolicy } from "./rules.ts";
 import {
   defaultSharedRules,
+  deriveForkIdentity,
   initPiSessionFile,
   isRuleExpired,
   parsePolicyRule,
@@ -218,6 +220,140 @@ export async function switchToBot(
   const result = await ctx.switchSession(bp.session);
   if (result.cancelled) {
     notify("info", `Switch to "${bot.name}" was cancelled.`, ctx);
+    return false;
+  }
+  return true;
+}
+
+export type ParsedForkArgs =
+  | { mode: "interactive" }
+  | { mode: "source_only"; source: BotConfig }
+  | { mode: "direct"; source: BotConfig; focus: string }
+  | { mode: "ambiguous"; query: string; matches: BotConfig[]; focus?: string }
+  | { mode: "not_found"; query: string };
+
+/**
+ * Parses `/fork_bot [source] [focus / tweaks]` cleanly:
+ * - Empty -> interactive picker + id + focus prompts.
+ * - Quoted leading source (`"My Bot" focus...` or `'My Bot' focus...`) -> resolves quoted source.
+ * - Whole string resolves cleanly to a bot -> source-only (skips source picker, prompts id + focus).
+ * - Multi-word exact bot display name prefix (`Chief of Staff focus...`) -> resolves that bot + rest.
+ * - First whitespace token resolves to a bot -> direct one-liner fork with rest as `focus`.
+ */
+export function parseForkCommandArgs(rawArgs: string, store: BotStore): ParsedForkArgs {
+  const trimmed = rawArgs.trim();
+  if (!trimmed) return { mode: "interactive" };
+
+  // Support quoted multi-word bot names: /fork_bot "Chief of Staff" investigate retries
+  const quote = trimmed[0];
+  if (quote === '"' || quote === "'") {
+    const closeIdx = trimmed.indexOf(quote, 1);
+    if (closeIdx > 1) {
+      const quotedSource = trimmed.slice(1, closeIdx).trim();
+      const rest = trimmed.slice(closeIdx + 1).trim();
+      const byQuoted = store.resolveBot(quotedSource, { allowPartial: true });
+      if (byQuoted.kind === "exact") {
+        return rest ? { mode: "direct", source: byQuoted.bot, focus: rest } : { mode: "source_only", source: byQuoted.bot };
+      }
+      if (byQuoted.kind === "ambiguous") {
+        return { mode: "ambiguous", query: quotedSource, matches: byQuoted.matches, ...(rest ? { focus: rest } : {}) };
+      }
+      return { mode: "not_found", query: quotedSource };
+    }
+  }
+
+  const whole = store.resolveBot(trimmed, { allowPartial: true });
+  if (whole.kind === "exact") {
+    return { mode: "source_only", source: whole.bot };
+  }
+  const spaceIdx = trimmed.search(/\s/);
+  if (spaceIdx < 0) {
+    return whole.kind === "ambiguous"
+      ? { mode: "ambiguous", query: trimmed, matches: whole.matches }
+      : { mode: "not_found", query: trimmed };
+  }
+
+  // Check longest exact multi-word display name prefix (followed by whitespace) before falling back to first token.
+  const lowerTrimmed = trimmed.toLowerCase();
+  const multiWordMatches = store
+    .listConfigs()
+    .filter((b) => {
+      const lowerName = b.name.trim().toLowerCase();
+      return (
+        lowerName.includes(" ") &&
+        lowerTrimmed.startsWith(lowerName) &&
+        trimmed.length > lowerName.length &&
+        /\s/.test(trimmed[lowerName.length]!)
+      );
+    })
+    .sort((a, b) => b.name.length - a.name.length);
+  if (multiWordMatches.length > 0) {
+    const best = multiWordMatches[0]!;
+    const focus = trimmed.slice(best.name.trim().length).trim();
+    return focus ? { mode: "direct", source: best, focus } : { mode: "source_only", source: best };
+  }
+
+  const firstToken = trimmed.slice(0, spaceIdx);
+  const focus = trimmed.slice(spaceIdx).trim();
+  const byFirst = store.resolveBot(firstToken, { allowPartial: true });
+  if (byFirst.kind === "exact") {
+    return focus ? { mode: "direct", source: byFirst.bot, focus } : { mode: "source_only", source: byFirst.bot };
+  }
+  if (byFirst.kind === "ambiguous") {
+    return { mode: "ambiguous", query: firstToken, matches: byFirst.matches, ...(focus ? { focus } : {}) };
+  }
+  return { mode: "not_found", query: firstToken };
+}
+
+/**
+ * Opens a newly forked bot directly in a fresh (non-bot) Pi tab via `ctx.switchSession(bp.session, { withSession })`
+ * — optionally kicking off a self-tailoring first turn when `focus` was supplied — while NEVER
+ * switching away from an already-active bot tab (which would tear down its lock, triggers, and workers).
+ */
+export async function openOrAnnounceForkedBot(
+  handle: BotCommandsHandle,
+  forked: BotConfig,
+  source: Pick<BotConfig, "id" | "name">,
+  focus: string,
+  ctx: ExtensionCommandContext,
+): Promise<boolean> {
+  const { store, notify } = handle;
+  const trimmedFocus = focus.trim();
+  const inActiveBotTab = Boolean(handle.getActiveBotId());
+  if (inActiveBotTab || !ctx.hasUI || ctx.mode === "rpc") {
+    notify(
+      "info",
+      `Forked "${source.name}" -> "${forked.name}" (${forked.id}). Open a new Pi tab and run /resume_bot ${forked.id}.`,
+      ctx,
+    );
+    return true;
+  }
+
+  const bp = store.botPaths(forked.id);
+  initPiSessionFile(bp.session, forked.cwd);
+  syncSessionHeaderCwd(bp.session, forked.cwd);
+  const switched = await ctx.switchSession(bp.session, {
+    withSession: async (nextCtx) => {
+      if (trimmedFocus) {
+        const kickoff = buildForkKickoffPrompt({
+          sourceId: source.id,
+          sourceName: source.name,
+          forkId: forked.id,
+          forkName: forked.name,
+          focus: trimmedFocus,
+        });
+        await nextCtx.sendUserMessage(kickoff);
+      } else if (nextCtx.hasUI) {
+        nextCtx.ui.notify(`Forked "${source.name}" -> "${forked.name}" (${forked.id}).`, "info");
+      }
+    },
+  });
+  if (switched.cancelled) {
+    notify(
+      "info",
+      `Created fork "${forked.name}" (${forked.id}), but switching was cancelled. Run /resume_bot ${forked.id} when ready.`,
+      ctx,
+    );
     return false;
   }
   return true;
@@ -569,6 +705,51 @@ export async function executePanelAction(
         const created = store.createBot({ id, name, role, cwd });
         return { feedback: { level: "info" as const, text: `Created bot "${created.name}" (${created.id}).` } };
       });
+    }
+
+    case "fork_bot": {
+      const source = store.requireConfig(action.botId);
+      const outcome = await withOverlayHidden(async () => {
+        const suggested = deriveForkIdentity(source, store.listConfigs());
+        const idRaw = await ctx.ui.input(
+          `New fork id from "${source.name}" (empty for "${suggested.id}"):`,
+          suggested.id,
+        );
+        if (idRaw === undefined) return { cancelled: true as const };
+
+        const focusRaw = await ctx.ui.input(
+          `Focus / tweaks for this temp fork (optional — empty to start quietly):`,
+          "",
+        );
+        if (focusRaw === undefined) return { cancelled: true as const };
+
+        const focus = focusRaw.trim();
+        const trimmedId = idRaw.trim();
+        const useExplicitId = trimmedId.length > 0 && trimmedId !== suggested.id;
+        const forked = store.forkBot({
+          source: source.id,
+          ...(useExplicitId ? { id: trimmedId } : {}),
+          ...(focus ? { focus } : {}),
+        });
+        return { cancelled: false as const, forked, focus };
+      });
+      if (outcome.cancelled) {
+        return { feedback: { level: "info" as const, text: "Fork cancelled." } };
+      }
+      if (activeBotId) {
+        return {
+          feedback: {
+            level: "info" as const,
+            text: `Forked "${source.name}" -> "${outcome.forked.name}" (${outcome.forked.id}). Open a new tab and run /resume_bot ${outcome.forked.id}.`,
+          },
+        };
+      }
+      return {
+        close: true,
+        postClose: async () => {
+          await openOrAnnounceForkedBot(handle, outcome.forked, source, outcome.focus, ctx);
+        },
+      };
     }
 
     case "edit_bot": {
@@ -951,6 +1132,95 @@ export function registerBotCommands(pi: ExtensionAPI, handle: BotCommandsHandle)
         return;
       }
       notify("error", `No bot found matching "${query}". Run /resume_bot to pick from configured bots.`, ctx);
+    },
+  });
+
+  pi.registerCommand("fork_bot", {
+    description:
+      "Fork an existing bot into a temporary isolated bot (/fork_bot [source] [focus / tweaks]); auto-switches from non-bot tabs",
+    handler: async (args, ctx) => {
+      const parsed = parseForkCommandArgs(args, store);
+
+      if (parsed.mode === "not_found") {
+        notify("error", `No bot found matching "${parsed.query}". Run /fork_bot to pick from configured bots.`, ctx);
+        return;
+      }
+
+      if (parsed.mode === "direct") {
+        try {
+          const forked = store.forkBot({ source: parsed.source.id, focus: parsed.focus });
+          await openOrAnnounceForkedBot(handle, forked, parsed.source, parsed.focus, ctx);
+        } catch (error) {
+          notify("error", error instanceof Error ? error.message : String(error), ctx);
+        }
+        return;
+      }
+
+      if (!ctx.hasUI || ctx.mode === "rpc") {
+        if (parsed.mode === "source_only") {
+          try {
+            const forked = store.forkBot({ source: parsed.source.id });
+            await openOrAnnounceForkedBot(handle, forked, parsed.source, "", ctx);
+          } catch (error) {
+            notify("error", error instanceof Error ? error.message : String(error), ctx);
+          }
+          return;
+        }
+        notify("warning", "Cannot open bot picker without a UI; pass a source bot id: /fork_bot <source> [focus].", ctx);
+        return;
+      }
+
+      let source: BotConfig | undefined;
+      let presetFocus: string | undefined;
+      if (parsed.mode === "source_only") {
+        source = parsed.source;
+      } else if (parsed.mode === "ambiguous") {
+        source = await pickBot(parsed.matches, ctx, `Multiple bots match "${parsed.query}" — fork which bot?`);
+        presetFocus = parsed.focus;
+      } else {
+        source = await pickBot(store.listConfigs(), ctx, "Fork which bot?");
+      }
+      if (!source) return;
+
+      if (presetFocus !== undefined) {
+        try {
+          const forked = store.forkBot({ source: source.id, focus: presetFocus });
+          await openOrAnnounceForkedBot(handle, forked, source, presetFocus, ctx);
+        } catch (error) {
+          notify("error", error instanceof Error ? error.message : String(error), ctx);
+        }
+        return;
+      }
+
+      const suggested = deriveForkIdentity(source, store.listConfigs());
+      const idRaw = await coordinator.runDialog(() =>
+        ctx.ui.input(`New fork id from "${source.name}" (empty for "${suggested.id}"):`, suggested.id),
+      );
+      if (idRaw === undefined) {
+        notify("info", "Fork cancelled.", ctx);
+        return;
+      }
+      const focusRaw = await coordinator.runDialog(() =>
+        ctx.ui.input("Focus / tweaks for this temp fork (optional — empty to start quietly):", ""),
+      );
+      if (focusRaw === undefined) {
+        notify("info", "Fork cancelled.", ctx);
+        return;
+      }
+
+      const focus = focusRaw.trim();
+      const trimmedId = idRaw.trim();
+      const useExplicitId = trimmedId.length > 0 && trimmedId !== suggested.id;
+      try {
+        const forked = store.forkBot({
+          source: source.id,
+          ...(useExplicitId ? { id: trimmedId } : {}),
+          ...(focus ? { focus } : {}),
+        });
+        await openOrAnnounceForkedBot(handle, forked, source, focus, ctx);
+      } catch (error) {
+        notify("error", error instanceof Error ? error.message : String(error), ctx);
+      }
     },
   });
 

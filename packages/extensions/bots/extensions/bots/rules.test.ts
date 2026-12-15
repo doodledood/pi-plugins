@@ -9,6 +9,7 @@ import {
   formatMcpToolName,
   globMatch,
   globsOverlap,
+  isForkPolicyWidening,
   isProtectedRulesPath,
   isRuleMutationWidening,
   loadEffectivePolicy,
@@ -398,6 +399,91 @@ test("unscoped allow never shadows stricter match-scoped ask/deny rules (same sc
     assert.equal(
       evaluatePolicy(pScopedOverride, slackCands, { channel_id: "C_TEAM", thread_ts: "999.000" }).effect,
       "ask",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Enforces docs/adr/20261215-fork-bots-as-regular-bots-with-safe-partial-cloning.md
+test("isForkPolicyWidening detects shared detachment, self-edit escalation, looser defaults, and extra allow rules while permitting self-fork", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-rules-fork-"));
+  try {
+    const cwd = join(root, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const store = new BotStore(join(root, "agent"));
+    store.writeSharedRules({
+      schemaVersion: 1,
+      defaultEffect: "ask",
+      allowSelfRuleEdit: false,
+      rules: [{ id: "deny-rm", tool: "bash", match: "*rm -rf*", effect: "deny" }],
+    });
+    store.createBot({ id: "caller", name: "Caller", role: "Restricted bot", cwd });
+    store.writeBotRules("caller", {
+      schemaVersion: 1,
+      rules: [{ id: "allow-read", tool: "read", effect: "allow" }],
+    });
+    const callerPolicy = loadEffectivePolicy(store, "caller");
+    const shared = store.readSharedRules();
+
+    // Self-fork with same standing rules and shared inheritance is NOT widening.
+    assert.equal(
+      isForkPolicyWidening(callerPolicy, {
+        inheritSharedRules: true,
+        botRules: store.readBotRules("caller"),
+        sharedRules: shared,
+      }),
+      false,
+    );
+
+    // Stricter extra deny rule on forked target is NOT widening.
+    assert.equal(
+      isForkPolicyWidening(callerPolicy, {
+        inheritSharedRules: true,
+        botRules: { schemaVersion: 1, rules: [{ id: "d1", tool: "write", effect: "deny" }] },
+        sharedRules: shared,
+      }),
+      false,
+    );
+
+    // Detaching inheritSharedRules widens.
+    assert.equal(
+      isForkPolicyWidening(callerPolicy, {
+        inheritSharedRules: false,
+        botRules: { schemaVersion: 1, rules: [] },
+        sharedRules: shared,
+      }),
+      true,
+    );
+
+    // Inheriting allowSelfRuleEdit=true widens.
+    assert.equal(
+      isForkPolicyWidening(callerPolicy, {
+        inheritSharedRules: true,
+        botRules: { schemaVersion: 1, allowSelfRuleEdit: true, rules: [] },
+        sharedRules: shared,
+      }),
+      true,
+    );
+
+    // Looser defaultEffect (allow > ask) widens.
+    assert.equal(
+      isForkPolicyWidening(callerPolicy, {
+        inheritSharedRules: true,
+        botRules: { schemaVersion: 1, defaultEffect: "allow", rules: [] },
+        sharedRules: shared,
+      }),
+      true,
+    );
+
+    // Extra allow rule not held by caller widens.
+    assert.equal(
+      isForkPolicyWidening(callerPolicy, {
+        inheritSharedRules: true,
+        botRules: { schemaVersion: 1, rules: [{ id: "extra-allow", tool: "bash", effect: "allow" }] },
+        sharedRules: shared,
+      }),
+      true,
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
