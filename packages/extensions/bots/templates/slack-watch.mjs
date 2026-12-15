@@ -1,7 +1,8 @@
 // Shared Slack thread/channel watcher for Pi bots.
 // Reads <bot.dir>/slack-watches.json:
-//   [{ id, link?, channel_id?, thread_ts?, kind?: "thread"|"channel", until, expiresAt,
-//      scope?, outOfScope?, escalateWhen?, note?, emitExisting?, notifyOnExpire?, preFilter? }]
+//   [{ id, link?, channel_id?, thread_ts?, message_ts?, kind?: "thread"|"channel", until, expiresAt,
+//      scope?, outOfScope?, escalateWhen?, note?, emitExisting?, notifyOnExpire?, preFilter?,
+//      watchReactions?: boolean | { messageTs?, users?, emojis?, requireAllUsers? } }]
 // Polls Slack via ctx.mcp.call at zero LLM tokens, auto-removes expired watches, runs a single
 // batched read-only small-model pre-filter (fail-open) to skip bare acks/chatter/out-of-scope
 // noise without waking the full reasoning bot, and emits only genuinely relevant updates or expiries.
@@ -29,6 +30,10 @@ const {
 
 const MESSAGE_TS_LINE_RE = /^Message TS:\s*(\d{10}\.\d{6})\b/gm;
 const ANY_TS_RE = /\b(\d{10}\.\d{6})\b/g;
+const SLACK_TS_RE = /^\d{10}\.\d{6}$/;
+const REACTION_LINE_RE = /^(?:[-*•]\s*)?:([^:\s]+(?::+[^:\s]+)*):\s*(?:[×x]\s*(\d+)\s*)?(?:—|–|-|:)\s*(.+?)\s*$/i;
+const REACTION_USER_PAREN_RE = /(?:^|,\s*)(.*?)\s*\((?:ID:\s*)?([UWB][A-Z0-9_]+)\)(?=\s*(?:,|$))/g;
+const REACTION_USER_BARE_RE = /^(?:<@)?([UWB][A-Z0-9_]+)(?:\|([^>]+))?>?$/;
 const MAX_RECENT_SKIPS = 20;
 const ERROR_ALERT_THRESHOLD = 2;
 const SLACK_POLL_CONCURRENCY = 5;
@@ -78,6 +83,7 @@ function invalidEntryDescriptor(entry, idx) {
 export function parseSlackTarget(watch) {
   let channelId = typeof watch.channel_id === "string" ? watch.channel_id.trim() : "";
   let threadTs = typeof watch.thread_ts === "string" ? watch.thread_ts.trim() : "";
+  let messageTs = typeof watch.message_ts === "string" ? watch.message_ts.trim() : "";
   const link = typeof watch.link === "string" ? watch.link.trim() : "";
 
   if (link) {
@@ -92,17 +98,275 @@ export function parseSlackTarget(watch) {
       // Ignore malformed URL; regex fallback below handles raw links.
     }
 
-    if (!threadTs && watch.kind !== "channel") {
-      const pMatch = link.match(/\/p(\d{10})(\d{6})\b/);
-      if (pMatch) threadTs = `${pMatch[1]}.${pMatch[2]}`;
+    const pMatch = link.match(/\/p(\d{10})(\d{6})\b/);
+    const linkMessageTs = pMatch ? `${pMatch[1]}.${pMatch[2]}` : "";
+    if (linkMessageTs && !messageTs) messageTs = linkMessageTs;
+    if (!threadTs && watch.kind !== "channel" && linkMessageTs) {
+      threadTs = linkMessageTs;
     }
   }
+
+  if (!messageTs && threadTs) messageTs = threadTs;
 
   const kind = watch.kind === "channel" ? "channel" : threadTs ? "thread" : "channel";
   if (!channelId) {
     throw new Error(`Watch "${watch.id ?? "unnamed"}" is missing channel_id or a valid Slack /archives/<CHANNEL>/ link.`);
   }
-  return { kind, channelId, threadTs };
+  return { kind, channelId, threadTs, messageTs };
+}
+
+export function normalizeEmojiName(name) {
+  return String(name ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^:+|:+$/g, "")
+    .replace(/:+skin-tone-[1-6]$/i, "")
+    .replace(/^:+|:+$/g, "");
+}
+
+function normalizeReactionUser(u) {
+  if (typeof u === "string") {
+    const id = u.trim();
+    return id ? { id, name: "" } : null;
+  }
+  if (u && typeof u === "object") {
+    const id = String(u.id ?? u.user_id ?? u.userId ?? "").trim();
+    const name = String(u.name ?? u.display_name ?? u.real_name ?? "").trim();
+    return id ? { id, name } : null;
+  }
+  return null;
+}
+
+function parseReactionUsersText(usersText) {
+  const users = [];
+  const seen = new Set();
+  for (const m of String(usersText || "").matchAll(REACTION_USER_PAREN_RE)) {
+    const id = m[2].trim();
+    const name = m[1].replace(/\s*<[^>]+>/g, "").trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      users.push({ id, name });
+    }
+  }
+  if (users.length > 0) return users;
+  for (const part of String(usersText || "").split(",")) {
+    const m = REACTION_USER_BARE_RE.exec(part.trim());
+    if (!m) continue;
+    const id = m[1].trim();
+    const name = (m[2] || "").trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      users.push({ id, name });
+    }
+  }
+  return users;
+}
+
+function parseStructuredReactionsList(list) {
+  const reactions = [];
+  for (const r of list) {
+    if (!r || typeof r !== "object") continue;
+    const rawEmoji = String(r.name ?? r.emoji ?? "").trim().replace(/^:+|:+$/g, "");
+    const emoji = normalizeEmojiName(rawEmoji);
+    if (!emoji) continue;
+    const users = Array.isArray(r.users) ? r.users.map(normalizeReactionUser).filter(Boolean) : [];
+    const count = Number.isFinite(Number(r.count)) && Number(r.count) > 0 ? Number(r.count) : users.length;
+    reactions.push({ emoji, rawEmoji: rawEmoji.toLowerCase(), count, users });
+  }
+  return reactions;
+}
+
+export function parseSlackReactions(raw) {
+  if (raw === null || raw === undefined) return [];
+  let candidate = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        candidate = JSON.parse(trimmed);
+      } catch {
+        candidate = raw;
+      }
+    }
+  }
+
+  if (Array.isArray(candidate)) {
+    return parseStructuredReactionsList(candidate);
+  }
+
+  let text = "";
+  if (candidate && typeof candidate === "object") {
+    if (Array.isArray(candidate.reactions)) {
+      return parseStructuredReactionsList(candidate.reactions);
+    }
+    if (Array.isArray(candidate.message?.reactions)) {
+      return parseStructuredReactionsList(candidate.message.reactions);
+    }
+    if (typeof candidate.reactions === "string") text = candidate.reactions;
+    else if (typeof candidate.result === "string") text = candidate.result;
+    else if (Array.isArray(candidate.content)) {
+      text = candidate.content
+        .filter((c) => c && typeof c.text === "string")
+        .map((c) => c.text)
+        .join("\n");
+    } else text = unwrapSlackMcpPayload(candidate);
+  } else if (typeof candidate === "string") {
+    text = candidate;
+  }
+
+  if (!text.trim()) return [];
+  const reactions = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = REACTION_LINE_RE.exec(line);
+    if (!m) continue;
+    const rawEmoji = m[1].trim().replace(/^:+|:+$/g, "");
+    const emoji = normalizeEmojiName(rawEmoji);
+    if (!emoji) continue;
+    const users = parseReactionUsersText(m[3]);
+    const parsedCount = m[2] ? Number(m[2]) : Number.NaN;
+    const count = Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : users.length;
+    reactions.push({ emoji, rawEmoji: rawEmoji.toLowerCase(), count, users });
+  }
+  return reactions;
+}
+
+export function parseWatchReactionsConfig(watch, target) {
+  const raw = watch?.watchReactions;
+  if (raw === undefined || raw === null || raw === false) return null;
+  const label = watch?.id ?? "unnamed";
+
+  if (raw === true) {
+    if (!target?.messageTs || !SLACK_TS_RE.test(target.messageTs)) {
+      throw new Error(
+        `Watch "${label}" enables watchReactions but has no valid messageTs (add a Slack /p... link, thread_ts, or watchReactions.messageTs).`,
+      );
+    }
+    return { messageTs: target.messageTs, users: null, emojis: null, requireAllUsers: false };
+  }
+
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Watch "${label}" has invalid watchReactions (expected boolean or object).`);
+  }
+
+  let messageTs = target?.messageTs || "";
+  if (raw.messageTs !== undefined) {
+    if (typeof raw.messageTs !== "string" || !SLACK_TS_RE.test(raw.messageTs.trim())) {
+      throw new Error(`Watch "${label}" has invalid watchReactions.messageTs (expected Slack ts like "1700000000.000001").`);
+    }
+    messageTs = raw.messageTs.trim();
+  }
+  if (!messageTs || !SLACK_TS_RE.test(messageTs)) {
+    throw new Error(
+      `Watch "${label}" enables watchReactions but has no valid messageTs (add a Slack /p... link, thread_ts, or watchReactions.messageTs).`,
+    );
+  }
+
+  let users = null;
+  if (raw.users !== undefined) {
+    if (!Array.isArray(raw.users)) {
+      throw new Error(`Watch "${label}" has invalid watchReactions.users (expected array of non-empty user ID strings).`);
+    }
+    const dedupUsers = [];
+    const seen = new Set();
+    for (const u of raw.users) {
+      if (typeof u !== "string" || !u.trim()) {
+        throw new Error(`Watch "${label}" has invalid watchReactions.users item (expected non-empty string).`);
+      }
+      const trimmed = u.trim();
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        dedupUsers.push(trimmed);
+      }
+    }
+    if (dedupUsers.length > 0) users = dedupUsers;
+  }
+
+  let emojis = null;
+  if (raw.emojis !== undefined) {
+    if (!Array.isArray(raw.emojis)) {
+      throw new Error(`Watch "${label}" has invalid watchReactions.emojis (expected array of non-empty emoji strings).`);
+    }
+    const dedupEmojis = [];
+    const seen = new Set();
+    for (const e of raw.emojis) {
+      if (typeof e !== "string" || !normalizeEmojiName(e)) {
+        throw new Error(`Watch "${label}" has invalid watchReactions.emojis item (expected non-empty emoji name).`);
+      }
+      const norm = normalizeEmojiName(e);
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        dedupEmojis.push(norm);
+      }
+    }
+    if (dedupEmojis.length > 0) emojis = dedupEmojis;
+  }
+
+  let requireAllUsers = false;
+  if (raw.requireAllUsers !== undefined) {
+    if (typeof raw.requireAllUsers !== "boolean") {
+      throw new Error(`Watch "${label}" has invalid watchReactions.requireAllUsers (expected boolean).`);
+    }
+    requireAllUsers = raw.requireAllUsers;
+  }
+  if (requireAllUsers && (!users || users.length === 0)) {
+    throw new Error(`Watch "${label}" sets watchReactions.requireAllUsers=true without a non-empty watchReactions.users array.`);
+  }
+
+  return { messageTs, users, emojis, requireAllUsers };
+}
+
+function evaluateWatchReactions(parsedReactions, rxConfig, prevRx, ownerUserId) {
+  const byKey = new Map();
+  for (const r of parsedReactions) {
+    if (rxConfig.emojis && !rxConfig.emojis.includes(r.emoji)) continue;
+    for (const u of r.users) {
+      if (rxConfig.users) {
+        if (!rxConfig.users.includes(u.id)) continue;
+      } else if (ownerUserId && u.id === ownerUserId) {
+        continue;
+      }
+      const key = `${r.emoji}:${u.id}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, { key, emoji: r.emoji, rawEmoji: r.rawEmoji, userId: u.id, userName: u.name });
+      }
+    }
+  }
+
+  const matched = [...byKey.values()].sort((a, b) => a.key.localeCompare(b.key));
+  const keys = matched.map((m) => m.key);
+  const sameMessagePrev = prevRx && prevRx.messageTs === rxConfig.messageTs ? prevRx : null;
+  const prevKeySet = new Set(Array.isArray(sameMessagePrev?.keys) ? sameMessagePrev.keys : []);
+  const added = matched.filter((m) => !prevKeySet.has(m.key));
+
+  const formatEntry = (m) => {
+    const who = m.userName && m.userName !== m.userId ? `${m.userName} (${m.userId})` : m.userId;
+    return `- :${m.emoji}: by ${who}`;
+  };
+
+  if (rxConfig.requireAllUsers) {
+    const matchedUserIds = new Set(matched.map((m) => m.userId));
+    const allSatisfied = rxConfig.users.every((uid) => matchedUserIds.has(uid));
+    const wasSatisfied = Boolean(sameMessagePrev?.allSatisfied);
+    const nextState = { messageTs: rxConfig.messageTs, keys, allSatisfied };
+    if (!allSatisfied) return { nextState, body: "" };
+    if (!wasSatisfied) {
+      const heading = `Reactions on message ${rxConfig.messageTs} (all ${rxConfig.users.length}/${rxConfig.users.length} required users reacted):`;
+      return { nextState, body: `${heading}\n${matched.map(formatEntry).join("\n")}` };
+    }
+    if (added.length > 0) {
+      const heading = `New reactions on message ${rxConfig.messageTs} (all ${rxConfig.users.length}/${rxConfig.users.length} required users reacted):`;
+      return { nextState, body: `${heading}\n${added.map(formatEntry).join("\n")}` };
+    }
+    return { nextState, body: "" };
+  }
+
+  const nextState = { messageTs: rxConfig.messageTs, keys };
+  if (added.length === 0) return { nextState, body: "" };
+  const heading = `Reactions on message ${rxConfig.messageTs}:`;
+  return { nextState, body: `${heading}\n${added.map(formatEntry).join("\n")}` };
 }
 
 function extractFallbackNewestTs(text) {
@@ -250,10 +514,11 @@ export async function run(ctx, deps = {}) {
   if (watches.length === 0) {
     const hasStaleState =
       (ctx.state?.cursors && Object.keys(ctx.state.cursors).length > 0) ||
+      (ctx.state?.reactions && Object.keys(ctx.state.reactions).length > 0) ||
       (ctx.state?.schemaErrors && Object.keys(ctx.state.schemaErrors).length > 0) ||
       (ctx.state?.watchErrors && Object.keys(ctx.state.watchErrors).length > 0);
     if (hasStaleState) {
-      await ctx.saveState({ ...(ctx.state ?? {}), cursors: {}, schemaErrors: {}, watchErrors: {} });
+      await ctx.saveState({ ...(ctx.state ?? {}), cursors: {}, reactions: {}, schemaErrors: {}, watchErrors: {} });
     }
     return;
   }
@@ -281,11 +546,13 @@ export async function run(ctx, deps = {}) {
   for (let idx = 0; idx < watches.length; idx++) {
     const w = watches[idx];
     let target;
+    let rxConfig;
     try {
       if (!w || typeof w !== "object" || Array.isArray(w)) {
         throw new Error("entry must be a JSON object with channel_id or a Slack /archives/<CHANNEL>/ link.");
       }
       target = parseSlackTarget(w);
+      rxConfig = parseWatchReactionsConfig(w, target);
     } catch (err) {
       const desc = invalidEntryDescriptor(w, idx);
       const reason = err instanceof Error ? err.message : String(err);
@@ -300,7 +567,7 @@ export async function run(ctx, deps = {}) {
     if (Number.isFinite(expMs) && expMs <= nowMs) {
       expired.push(w);
     } else {
-      active.push({ watch: w, target });
+      active.push({ watch: w, target, rxConfig });
       keptOnDisk.push(w);
     }
   }
@@ -315,14 +582,19 @@ export async function run(ctx, deps = {}) {
     ctx.state && typeof ctx.state.cursors === "object" && ctx.state.cursors !== null
       ? ctx.state.cursors
       : {};
+  const prevReactions =
+    ctx.state && typeof ctx.state.reactions === "object" && ctx.state.reactions !== null
+      ? ctx.state.reactions
+      : {};
   const nextCursors = {};
+  const nextReactions = {};
   const updates = [];
   let succeededCount = 0;
   let failedCount = 0;
   let firstFetchError = null;
 
   const pollConcurrency = typeof deps.concurrency === "number" ? deps.concurrency : SLACK_POLL_CONCURRENCY;
-  const pollOneWatch = async ({ watch: w, target }) => {
+  const pollOneWatch = async ({ watch: w, target, rxConfig }) => {
     const id = String(w.id || w.link || w.channel_id || "watch");
     const prev = typeof prevCursors[id] === "string" ? prevCursors[id] : "";
 
@@ -347,10 +619,17 @@ export async function run(ctx, deps = {}) {
     const toolName = target.kind === "thread" ? "slack_read_thread" : "slack_read_channel";
     try {
       const raw = await ctx.mcp.call(toolName, args, "slack");
-      return { ok: true, watch: w, target, id, prev, raw };
+      const rawReactions = rxConfig
+        ? await ctx.mcp.call(
+            "slack_get_reactions",
+            { channel_id: target.channelId, message_ts: rxConfig.messageTs },
+            "slack",
+          )
+        : null;
+      return { ok: true, watch: w, target, rxConfig, id, prev, raw, rawReactions };
     } catch (err) {
       if (ctx.signal?.aborted || isMcpTransportError(err)) throw err;
-      return { ok: false, watch: w, target, id, prev, err };
+      return { ok: false, watch: w, target, rxConfig, id, prev, err };
     }
   };
 
@@ -364,12 +643,13 @@ export async function run(ctx, deps = {}) {
   }
 
   for (const item of polled) {
-    const { watch: w, target, id, prev } = item;
+    const { watch: w, target, rxConfig, id, prev } = item;
     if (!item.ok) {
       failedCount++;
       if (!firstFetchError) firstFetchError = item.err;
       const message = item.err instanceof Error ? item.err.message : String(item.err);
       if (prev) nextCursors[id] = prev;
+      if (rxConfig && prevReactions[id]) nextReactions[id] = prevReactions[id];
       const prevErr = prevWatchErrors[id];
       const count = Number(prevErr?.count || 0) + 1;
       const alreadyAlerted = Boolean(prevErr?.alerted);
@@ -385,37 +665,54 @@ export async function run(ctx, deps = {}) {
     succeededCount++;
     const { text, parsed, newest } = extractWatchMessages(item.raw, target.kind);
 
+    let msgBody = "";
+    let latestTs = prev;
     if (!prev) {
       // Cold baseline: record latest existing ts without replaying history unless emitExisting is true.
       const baseline = newest || `${Math.floor(nowMs / 1000)}.000000`;
       nextCursors[id] = baseline;
+      latestTs = baseline;
       if (w.emitExisting && text.trim()) {
-        updates.push({ watch: w, id, target, newest: baseline, body: text.trim() });
+        msgBody = text.trim();
       }
-      continue;
-    }
-
-    if (newest && compareSlackTs(newest, prev) > 0) {
+    } else if (newest && compareSlackTs(newest, prev) > 0) {
       nextCursors[id] = newest;
+      latestTs = newest;
       const newMsgs = parsed.filter((m) => m.ts && compareSlackTs(m.ts, prev) > 0);
       const nonBotNew = newMsgs.filter((m) => !isOwnBotReply(m));
 
       // If we parsed structured messages and every new one is our own 🤖/MCP reply, advance cursor quietly.
-      if (newMsgs.length > 0 && nonBotNew.length === 0) {
-        continue;
+      if (!(newMsgs.length > 0 && nonBotNew.length === 0)) {
+        msgBody =
+          nonBotNew.length > 0
+            ? nonBotNew
+                .sort((a, b) => compareSlackTs(a.ts, b.ts))
+                .map((m) => `- **${m.senderName || m.senderId || "unknown"}** (${m.time || m.ts}) [ts=${m.ts}]: ${m.text}`)
+                .join("\n\n")
+            : text.trim();
       }
-
-      const body =
-        nonBotNew.length > 0
-          ? nonBotNew
-              .sort((a, b) => compareSlackTs(a.ts, b.ts))
-              .map((m) => `- **${m.senderName || m.senderId || "unknown"}** (${m.time || m.ts}) [ts=${m.ts}]: ${m.text}`)
-              .join("\n\n")
-          : text.trim();
-
-      updates.push({ watch: w, id, target, newest, body });
     } else {
       nextCursors[id] = prev;
+    }
+
+    let rxBody = "";
+    if (rxConfig) {
+      const parsedReactions = parseSlackReactions(item.rawReactions);
+      const rxEval = evaluateWatchReactions(parsedReactions, rxConfig, prevReactions[id], ownerUserId);
+      nextReactions[id] = rxEval.nextState;
+      rxBody = rxEval.body;
+    }
+
+    if (msgBody || rxBody) {
+      const body = [msgBody, rxBody].filter(Boolean).join("\n\n");
+      updates.push({
+        watch: w,
+        id,
+        target,
+        newest: latestTs || rxConfig?.messageTs || "",
+        body,
+        hasReactionUpdate: Boolean(rxBody),
+      });
     }
   }
 
@@ -438,7 +735,9 @@ export async function run(ctx, deps = {}) {
   const nowIso = new Date(nowMs).toISOString();
 
   if (updates.length > 0 && config.triage?.enabled !== false) {
-    const candidates = updates.filter((u) => u.watch?.preFilter !== false);
+    // Explicit opt-in reaction wakes bypass the message-chatter flash pre-filter so
+    // emoji sign-offs are never dropped by the pre-filter's "emoji-only" skip rule.
+    const candidates = updates.filter((u) => u.watch?.preFilter !== false && !u.hasReactionUpdate);
     if (candidates.length > 0) {
       const preFilterBudgetMs = deps.totalBudgetMs ?? Math.max(0, Math.min(35_000, tickDeadlineMs - Date.now()));
       const pre = await preFilterWatchUpdates(candidates, config, ctx.signal, {
@@ -447,7 +746,7 @@ export async function run(ctx, deps = {}) {
       });
       wakeUpdates = [];
       for (const u of updates) {
-        if (u.watch?.preFilter === false) {
+        if (u.watch?.preFilter === false || u.hasReactionUpdate) {
           wakeUpdates.push(u);
           continue;
         }
@@ -498,6 +797,7 @@ export async function run(ctx, deps = {}) {
 
   await ctx.saveState({
     cursors: nextCursors,
+    reactions: nextReactions,
     schemaErrors: nextSchemaErrors,
     watchErrors: nextWatchErrors,
     checkedAt: nowIso,
