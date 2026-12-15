@@ -18,6 +18,7 @@ import {
 } from "./prompt.ts";
 import {
   evaluatePolicy,
+  findShadowedUnscopedGuardrails,
   formatMcpToolName,
   formatRuleReason,
   hasArgumentMatch,
@@ -27,6 +28,7 @@ import {
   MCP_RUNTIME_TOOL_CALL_EVENT,
   MCP_TOOL_APPROVAL_REQUEST_EVENT,
   mcpToolCandidates,
+  type EffectivePolicy,
   type RuleDecision,
 } from "./rules.ts";
 import { botIdFromSessionFile, BotStore, normalizePath } from "./store.ts";
@@ -708,6 +710,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     ctx: ExtensionContext,
     decision?: RuleDecision,
     signal?: AbortSignal,
+    candidateToolNames?: readonly string[],
   ): Promise<{ allowed: boolean; reason?: string }> => {
     const cfg = safeGetConfig(botId);
     const botName = cfg ? cfg.name : botId;
@@ -727,9 +730,12 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     ];
     const dialogOpts: ExtensionUIDialogOptions & { blockedKind?: "permission" } = { blockedKind: "permission" };
     if (signal) dialogOpts.signal = signal;
+    const ruleLine = decision?.matchedRule
+      ? `\nRule: ${decision.source} "${decision.matchedRule.id}"${decision.matchedRule.note ? ` (${decision.matchedRule.note})` : ""}`
+      : "";
     const picked = await uiCoordinator.runDialog(() =>
       ctx.ui.select(
-        `Allow ${botName} to run ${toolLabel}?\n${argsSummary}`,
+        `Allow ${botName} to run ${toolLabel}?${ruleLine}\n${argsSummary}`,
         choices,
         dialogOpts,
       ),
@@ -740,23 +746,78 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     if (picked === "Allow once") {
       return { allowed: true };
     }
-    const notifyScopedGuardPreserved = () => {
+    const targetScope: "bot" | "shared" | undefined =
+      picked === choices[1] ? "bot" : picked === choices[2] ? "shared" : undefined;
+    if (targetScope) {
+      let currentPolicy: EffectivePolicy;
+      try {
+        currentPolicy = loadEffectivePolicy(store, botId);
+      } catch (error) {
+        return {
+          allowed: false,
+          reason: `Bot rule evaluation failed closed: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      const shadowed = findShadowedUnscopedGuardrails(
+        currentPolicy,
+        targetScope,
+        candidateToolNames && candidateToolNames.length > 0 ? candidateToolNames : toolLabel,
+        now(),
+      );
+      if (shadowed.length > 0) {
+        const confirmTitle =
+          shadowed.length === 1
+            ? `Override explicit ${shadowed[0]!.source} ${shadowed[0]!.rule.effect} rule "${shadowed[0]!.rule.id}"?`
+            : `Override ${shadowed.length} explicit guardrail rules?`;
+        const scopeImpact =
+          targetScope === "shared"
+            ? "in shared rules will override for ALL bots"
+            : `for ${botName} will override for this bot`;
+        const ruleLines = shadowed
+          .map(({ source, rule }) => {
+            const note = rule.note ? ` — ${rule.note}` : "";
+            return `- ${source} rule "${rule.id}" (${rule.tool} -> ${rule.effect})${note}`;
+          })
+          .join("\n");
+        const confirmed = await uiCoordinator.runDialog(() =>
+          ctx.ui.confirm(
+            confirmTitle,
+            `Saving an unscoped allow for ${toolLabel} ${scopeImpact}:\n${ruleLines}\n\nSave this permanent allow rule anyway?`,
+            dialogOpts,
+          ),
+        );
+        if (!confirmed) {
+          const ids = shadowed.map((s) => `"${s.rule.id}"`).join(", ");
+          notify(
+            "info",
+            `Cancelled saving unscoped allow for ${toolLabel}; guardrail rule(s) ${ids} unchanged.`,
+            ctx,
+          );
+          return {
+            allowed: false,
+            reason: `Owner cancelled overriding explicit guardrail rule(s) (${ids}) for "${toolLabel}".`,
+          };
+        }
+      }
+      store.addRule(targetScope, targetScope === "bot" ? botId : undefined, {
+        id: randomUUID().slice(0, 8),
+        tool: toolLabel,
+        effect: "allow",
+        note: "Approved in prompt",
+      });
       if (decision?.matchedRule && hasArgumentMatch(decision.matchedRule)) {
         notify(
           "info",
           `Saved unscoped allow for ${toolLabel}; argument-scoped ${decision.source} rule "${decision.matchedRule.id}" still applies to matching arguments.`,
           ctx,
         );
+      } else if (targetScope === "shared" && decision?.source === "bot" && decision.matchedRule) {
+        notify(
+          "info",
+          `Saved shared unscoped allow for ${toolLabel}; bot rule "${decision.matchedRule.id}" still applies to ${botName}.`,
+          ctx,
+        );
       }
-    };
-    if (picked === choices[1]) {
-      store.addRule("bot", botId, { id: randomUUID().slice(0, 8), tool: toolLabel, effect: "allow", note: "Approved in prompt" });
-      notifyScopedGuardPreserved();
-      return { allowed: true };
-    }
-    if (picked === choices[2]) {
-      store.addRule("shared", undefined, { id: randomUUID().slice(0, 8), tool: toolLabel, effect: "allow", note: "Approved in prompt" });
-      notifyScopedGuardPreserved();
       return { allowed: true };
     }
     if (picked === choices[4]) {
@@ -889,7 +950,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
         return denyWith(`Tool "${canonical}" requires owner approval, but no UI context is available.`);
       }
       const preview = stripControlChars(JSON.stringify(req.args ?? {})).slice(0, 180);
-      const approval = await promptToolApproval(botId, canonical, preview, currentCtx, decision, req.signal);
+      const approval = await promptToolApproval(botId, canonical, preview, currentCtx, decision, req.signal, candidates);
       if (approval.allowed) return "allow_once";
       return denyWith(approval.reason ?? `Owner denied "${canonical}".`);
     });

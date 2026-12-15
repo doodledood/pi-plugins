@@ -150,6 +150,46 @@ export function findRuleInsertIndex(existingRules: readonly PolicyRule[], next: 
   return insertIdx;
 }
 
+export interface ShadowedGuardrail {
+  source: "bot" | "shared";
+  rule: PolicyRule;
+}
+
+/**
+ * Returns non-expired explicit unscoped stricter rules (`ask` or `deny`) that would be shadowed
+ * if an unscoped `allow` rule matching `toolPatterns` were saved into `targetScope`.
+ *
+ * Argument-scoped (`match`) stricter rules are excluded because both `findRuleInsertIndex` and
+ * `evaluatePolicy` keep them enforced even after an unscoped `allow`.
+ */
+export function findShadowedUnscopedGuardrails(
+  policy: EffectivePolicy,
+  targetScope: "bot" | "shared",
+  toolPatterns: string | readonly string[],
+  nowMs = Date.now(),
+): ShadowedGuardrail[] {
+  const patterns = typeof toolPatterns === "string" ? [toolPatterns] : toolPatterns;
+  const scopes: Array<{ source: "bot" | "shared"; rules: readonly PolicyRule[] }> =
+    targetScope === "shared"
+      ? [{ source: "shared", rules: policy.sharedRules.rules }]
+      : [
+          { source: "bot", rules: policy.botRules.rules },
+          ...(policy.inheritSharedRules ? [{ source: "shared" as const, rules: policy.sharedRules.rules }] : []),
+        ];
+
+  const shadowed: ShadowedGuardrail[] = [];
+  for (const { source, rules } of scopes) {
+    for (const rule of rules) {
+      if (isRuleExpired(rule, nowMs)) continue;
+      if (hasArgumentMatch(rule)) continue;
+      if (!isEffectStricter(rule.effect, "allow")) continue;
+      if (!patterns.some((pattern) => toolPatternsOverlap(rule.tool, pattern))) continue;
+      shadowed.push({ source, rule });
+    }
+  }
+  return shadowed;
+}
+
 export function extractMatchSubject(toolName: string, args: unknown): string {
   if (isPlainObject(args)) {
     if (toolName === "bash" && typeof args.command === "string") return args.command;
