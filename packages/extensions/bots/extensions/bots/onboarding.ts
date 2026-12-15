@@ -92,3 +92,30 @@ export function buildGuidedSetupPrompt(options: GuidedSetupPromptOptions): strin
   ];
   return lines.join("\n");
 }
+
+export interface ForkKickoffPromptOptions {
+  sourceId: string;
+  sourceName: string;
+  forkId: string;
+  forkName: string;
+  focus: string;
+}
+
+/**
+ * Builds the concise first-turn kickoff prompt sent inside a freshly forked bot session after
+ * switching into the new tab when the owner passes focus or tweak instructions to `/fork_bot`
+ * from a non-bot Pi tab.
+ */
+export function buildForkKickoffPrompt(options: ForkKickoffPromptOptions): string {
+  const focus = options.focus.trim();
+  return [
+    `You were just forked from **${options.sourceName}** (\`${options.sourceId}\`) as a temporary bot (**${options.forkName}**, \`${options.forkId}\`) for an isolated workstream.`,
+    "",
+    "Owner's focus / requested tweaks:",
+    focus,
+    "",
+    "Before starting heavy work:",
+    "- Apply any concrete setup tweaks requested above to your own config (`bot_manage` `update`, `bot_rule`, `bot_trigger`, `INSTRUCTIONS.md`, or `MEMORY.md` — edits apply live without `/reload`; note a `cwd` change applies immediately to new `bot_session` workers and triggers, and takes effect for this tab's built-in file/shell tools after `/reload`).",
+    "- If the focus is actionable and unambiguous, confirm any tweaks in 1–2 lines and begin; if anything material is unclear, ask briefly first.",
+  ].join("\n");
+}

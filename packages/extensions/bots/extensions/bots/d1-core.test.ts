@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { collapseSystemMessages, getCurrentSystemMessage, getSystemMessageText, normalizeContext } from "@earendil-works/pi-ai";
+import { parseForkCommandArgs } from "./commands.ts";
 import { STATUS_KEY } from "./index.ts";
 import { createBotHarness, systemText, textOf, TEST_PROVIDER, TEST_MODEL, ALT_MODEL } from "./pi-harness.ts";
 import { BotStore, getBotPaths, getSingleBotPaths } from "./store.ts";
@@ -558,6 +559,165 @@ test("prompt-cache prefix stability: frozen <pi_bots> across mid-session edits, 
     }
   } finally {
     await h.dispose().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Enforces docs/adr/20261215-fork-bots-as-regular-bots-with-safe-partial-cloning.md
+test("/fork_bot and bot_manage fork end-to-end: non-bot auto-switch + kickoff, silent empty-focus switch, active-bot stay-online, and widening guard", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d1-fork-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.writeSharedRules({
+    schemaVersion: 1,
+    defaultEffect: "ask",
+    allowSelfRuleEdit: false,
+    rules: [],
+  });
+  store.createBot({
+    id: "backend",
+    name: "Backend",
+    role: "Main Backend bot",
+    cwd: workspace,
+    instructions: "# Backend\n\nPrimary rules.",
+    memory: "## Active\n- Ongoing PR #10\n\n## Durable facts & traps\n- Use local checkout.\n",
+  });
+  store.createBot({
+    id: "privileged",
+    name: "Privileged",
+    role: "Builder bot",
+    cwd: workspace,
+  });
+  store.writeBotRules("privileged", { schemaVersion: 1, allowSelfRuleEdit: true, rules: [] });
+
+  // 0. parseForkCommandArgs handles quoted & unquoted multi-word display names alongside focus.
+  store.createBot({ id: "chief-of-staff", name: "Chief of Staff", role: "Coordinator", cwd: workspace });
+  const quotedParsed = parseForkCommandArgs('"Chief of Staff" track Q4 review', store);
+  assert.equal(quotedParsed.mode, "direct");
+  if (quotedParsed.mode === "direct") {
+    assert.equal(quotedParsed.source.id, "chief-of-staff");
+    assert.equal(quotedParsed.focus, "track Q4 review");
+  }
+  const unquotedMulti = parseForkCommandArgs("Chief of Staff track Q4 review", store);
+  assert.equal(unquotedMulti.mode, "direct");
+  if (unquotedMulti.mode === "direct") {
+    assert.equal(unquotedMulti.source.id, "chief-of-staff");
+    assert.equal(unquotedMulti.focus, "track Q4 review");
+  }
+
+  // 1. Fresh non-bot Pi tab: `/fork_bot backend Fix checkout retries` forks deterministically, switches
+  //    into the new bot session, and sends the kickoff prompt directly into the forked bot!
+  const h1 = await createBotHarness({
+    agentDir,
+    workspace,
+    replies: (ctx) => {
+      const lastUser = [...ctx.messages].reverse().find((m) => m.role === "user");
+      const userTxt = lastUser ? textOf(lastUser.content) : "";
+      assert.match(systemText(ctx), /forked as a temporary workspace from `backend`/);
+      assert.match(userTxt, /Fix checkout retries/);
+      return { kind: "text", text: "Applied tweaks and ready on checkout retries." };
+    },
+  });
+  try {
+    await h1.prompt("/fork_bot backend Fix checkout retries");
+    const forkId = "backend-fix-checkout-retries";
+    const forkPaths = getSingleBotPaths(agentDir, forkId);
+    assert.equal(h1.session().sessionFile, forkPaths.session, "/fork_bot from non-bot tab must switch straight into the new fork");
+    assert.equal(h1.calls.length, 1, "kickoff turn runs once inside the freshly forked bot");
+    assert.match(h1.statuses.get(STATUS_KEY) ?? "", /^bot:Backend \(fix-check/);
+    assert.equal(store.requireConfig(forkId).forkedFrom, "backend");
+  } finally {
+    await h1.dispose();
+  }
+
+  // 2. Fresh non-bot Pi tab with source only + empty focus: switches cleanly with ZERO LLM calls!
+  const h2Inputs = ["backend-quiet", ""];
+  let h2InputIdx = 0;
+  const h2 = await createBotHarness({
+    agentDir,
+    workspace,
+    ui: { onInput: () => h2Inputs[h2InputIdx++] },
+    replies: () => {
+      throw new Error("Empty-focus /fork_bot must not trigger an LLM turn");
+    },
+  });
+  try {
+    await h2.prompt("/fork_bot backend");
+    const quietPaths = getSingleBotPaths(agentDir, "backend-quiet");
+    assert.equal(h2.session().sessionFile, quietPaths.session, "empty-focus /fork_bot still auto-switches from non-bot tab");
+    assert.equal(h2.calls.length, 0, "empty-focus /fork_bot spends zero LLM tokens");
+  } finally {
+    await h2.dispose();
+  }
+
+  // 3. Inside an ACTIVE bot tab (`backend`): `/fork_bot` must NOT switch away (keeps active bot online)
+  //    and prints `/resume_bot <id>`; plus `bot_manage` `fork` enforces widening guard when restricted.
+  const backendPaths = getSingleBotPaths(agentDir, "backend");
+  let activeStep = 0;
+  const h3 = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: backendPaths.session,
+    ui: {
+      onConfirm: () => {
+        if (activeStep === 1) return false; // Owner denies widening fork of `privileged`
+        // On step 2 (TOCTOU test): mutate privileged rules WHILE confirmation dialog is awaiting!
+        store.addRule("bot", "privileged", { id: "mid-approval-race", tool: "bash", effect: "allow" });
+        return true;
+      },
+    },
+    replies: () => {
+      activeStep++;
+      if (activeStep === 1) {
+        return { kind: "tool", name: "bot_manage", args: { action: "fork", source: "privileged", id: "be-priv-fork" } };
+      }
+      if (activeStep === 2) {
+        return { kind: "tool", name: "bot_manage", args: { action: "fork", source: "privileged", id: "be-priv-toctou" } };
+      }
+      if (activeStep === 3) {
+        return { kind: "tool", name: "bot_manage", args: { action: "fork", source: "backend", id: "be-self-fork", focus: "Parallel audit" } };
+      }
+      if (activeStep === 4) {
+        return { kind: "tool", name: "bot_manage", args: { action: "list" } };
+      }
+      if (activeStep === 5) {
+        return { kind: "tool", name: "bot_manage", args: { action: "update", id: "be-self-fork", forkedFrom: null } };
+      }
+      return { kind: "text", text: "Done." };
+    },
+  });
+  try {
+    // Allow bot_manage for this restricted bot so policy gating hits bot_manage's own widening guard.
+    store.addRule("bot", "backend", { id: "allow-bm", tool: "bot_manage", effect: "allow" });
+
+    await h3.prompt("/fork_bot backend Parallel migration");
+    assert.equal(h3.session().sessionFile, backendPaths.session, "/fork_bot inside an active bot tab must NOT switch away");
+    assert.equal(existsSync(backendPaths.lock), true, "active bot lock stays held");
+    assert.ok(
+      h3.notices.some((n) => n.text.includes("/resume_bot backend-parallel-migration")),
+      "active bot tab receives /resume_bot instruction for the new fork",
+    );
+    assert.equal(store.requireConfig("backend-parallel-migration").forkedFrom, "backend");
+
+    // Trigger bot_manage tool calls: denied privileged fork -> TOCTOU policy-drift refusal -> allowed self-fork -> list -> promote.
+    await h3.prompt("Run bot_manage fork checks");
+    assert.equal(h3.confirmCalls.length, 2, "widening forks prompt owner confirmation");
+    assert.equal(store.getConfig("be-priv-fork"), undefined, "denied widening fork must not be created");
+    assert.equal(store.getConfig("be-priv-toctou"), undefined, "mid-approval policy mutation must fail closed");
+    assert.ok(store.getConfig("be-self-fork"), "self-fork without widening succeeds without extra prompt");
+    assert.equal(store.requireConfig("be-self-fork").forkedFrom, undefined, "forkedFrom: null promoted be-self-fork");
+
+    // Verify list output surfaced fork provenance before promotion.
+    const listToolResult = h3.calls
+      .flatMap((c) => c.context.messages)
+      .find((m) => m.role === "toolResult" && m.toolName === "bot_manage" && textOf(m.content).includes("fork of backend"));
+    assert.ok(listToolResult, "bot_manage list must surface `fork of <source>` provenance");
+  } finally {
+    await h3.dispose();
     rmSync(root, { recursive: true, force: true });
   }
 });

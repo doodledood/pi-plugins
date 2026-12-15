@@ -5,7 +5,15 @@ import { join } from "node:path";
 import test from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { BotLockManager } from "./locks.ts";
-import { botIdFromSessionFile, BotStore, getSingleBotPaths, parseTrigger } from "./store.ts";
+import {
+  botIdFromSessionFile,
+  BotStore,
+  buildForkedMemory,
+  deriveForkIdentity,
+  filterRulesForFork,
+  getSingleBotPaths,
+  parseTrigger,
+} from "./store.ts";
 import { ValidationError } from "./types.ts";
 
 function makeTempWorkspace(): { root: string; agentDir: string; projectDir: string } {
@@ -492,5 +500,222 @@ test("parseTrigger validates optional single-line usage, collapses whitespace/ne
       ValidationError,
       `non-string usage (${JSON.stringify(bad)}) must throw ValidationError`,
     );
+  }
+});
+
+// Enforces docs/adr/20261215-fork-bots-as-regular-bots-with-safe-partial-cloning.md
+test("store.forkBot performs safe partial cloning while source is locked, filters expiring allow rules, skips watches/triggers/symlinks, resets ## Active, and supports promote", () => {
+  const { root, agentDir, projectDir } = makeTempWorkspace();
+  try {
+    let nowMs = Date.parse("2026-12-15T12:00:00Z");
+    const store = new BotStore(agentDir, () => nowMs);
+    const locks = new BotLockManager({
+      pid: 7001,
+      instanceId: "src-live",
+      alive: (pid) => pid === 7001,
+      startOf: (pid) => (pid === 7001 ? { kind: "started", at: "Tue Dec 15 00:00:00 2026" } : { kind: "gone" }),
+    });
+
+    store.createBot({
+      id: "backend",
+      name: "Backend",
+      role: "Owns backend service",
+      cwd: projectDir,
+      model: "anthropic/claude-opus-5-5",
+      thinking: "high",
+      instructions: "# Backend\n\nFollow repo rules.",
+      memory: [
+        "## Active",
+        "- Tracking PR #412 and deploy #99",
+        "",
+        "## Durable facts & traps",
+        "- Always run migrations in Docker first.",
+        "",
+        "## Cold topics",
+        "- See memory/billing.md",
+      ].join("\n"),
+    });
+    const srcPaths = getSingleBotPaths(agentDir, "backend");
+
+    // Hold a live lock on source bot to prove forking never contends on <source>/.lock.
+    assert.equal(locks.acquire(srcPaths.lock).ok, true);
+
+    // Add bot-local trigger, trigger script, watches, inbox, state, workers, cold memory, and symlink trap.
+    store.mutateBotConfig("backend", (cfg) => {
+      cfg.triggers.push({ id: "morning-brief", kind: "cron", cron: "0 9 * * 1-5", prompt: "Brief", enabled: true });
+      return { config: cfg, result: undefined };
+    });
+    writeFileSync(join(srcPaths.triggersDir, "custom.mjs"), "export default async () => {};\n", "utf8");
+    writeFileSync(join(srcPaths.dir, "pr-watches.json"), '[{"repo":"o/r","number":412}]\n', "utf8");
+    writeFileSync(join(srcPaths.dir, "slack-watches.json"), '[{"channel_id":"C1","thread_ts":"1.2"}]\n', "utf8");
+    writeFileSync(join(srcPaths.inboxDir, "001.json"), '{"message":"pending"}\n', "utf8");
+    writeFileSync(join(srcPaths.stateDir, "trigger-pr-watch.json"), '{"errorStreak":2}\n', "utf8");
+    mkdirSync(srcPaths.workersDir, { recursive: true });
+    writeFileSync(join(srcPaths.workersDir, "w-1.jsonl"), '{"type":"session"}\n', "utf8");
+    writeFileSync(srcPaths.session, `${readFileSync(srcPaths.session, "utf8")}{"type":"message","role":"user"}\n`, "utf8");
+
+    const srcMemDir = join(srcPaths.dir, "memory", "nested");
+    mkdirSync(srcMemDir, { recursive: true });
+    writeFileSync(join(srcPaths.dir, "memory", "billing.md"), "# Billing notes\n", "utf8");
+    writeFileSync(join(srcMemDir, "retries.md"), "# Retries\n", "utf8");
+    const secretFile = join(root, "secret.txt");
+    writeFileSync(secretFile, "DO_NOT_COPY", "utf8");
+    symlinkSync(secretFile, join(srcPaths.dir, "memory", "leak.md"));
+
+    // Add standing rules + expiring allow (24h opt-in) + non-expired ask + expired deny.
+    store.writeBotRules("backend", {
+      schemaVersion: 1,
+      defaultEffect: "allow",
+      rules: [
+        { id: "standing-deny", tool: "bash", match: "*rm -rf*", effect: "deny", note: "standing guard" },
+        { id: "standing-allow", tool: "mcp:slack/slack_read_*", effect: "allow", note: "read ok" },
+        {
+          id: "temp-thread-optin",
+          tool: "mcp:slack/slack_send_message",
+          match: '*"thread_ts":"1.2"*',
+          effect: "allow",
+          expiresAt: "2026-12-16T12:00:00Z",
+        },
+        {
+          id: "temp-ask-guard",
+          tool: "mcp:github/merge_pr",
+          effect: "ask",
+          expiresAt: "2026-12-16T12:00:00Z",
+        },
+        {
+          id: "expired-deny",
+          tool: "bash",
+          match: "*old*",
+          effect: "deny",
+          expiresAt: "2026-12-15T11:00:00Z",
+        },
+      ],
+    });
+
+    const forked = store.forkBot({ source: "backend", focus: "Fix checkout retry race" });
+    assert.equal(forked.id, "backend-fix-checkout-retry");
+    assert.equal(forked.name, "Backend (fix-checkout-retry)");
+    assert.equal(forked.forkedFrom, "backend");
+    assert.equal(forked.cwd, projectDir);
+    assert.equal(forked.model, "anthropic/claude-opus-5-5");
+    assert.equal(forked.thinking, "high");
+    assert.equal(forked.inheritSharedRules, true);
+    assert.equal(forked.inheritSharedTriggers, true);
+    assert.deepEqual(forked.triggers, [], "bot-local triggers must not be copied");
+    assert.match(forked.role, /Temporary fork of Backend \(backend\)/);
+    assert.match(forked.role, /Fix checkout retry race/);
+    assert.match(forked.role, /general Backend work stays on backend/);
+
+    const fp = getSingleBotPaths(agentDir, forked.id);
+    assert.equal(readFileSync(fp.instructions, "utf8"), "# Backend\n\nFollow repo rules.");
+
+    // MEMORY.md replaces ## Active while preserving Durable facts and Cold topics.
+    const forkMem = readFileSync(fp.memory, "utf8");
+    assert.match(forkMem, /## Active\n- Fix checkout retry race\n\n## Durable facts & traps/);
+    assert.doesNotMatch(forkMem, /PR #412/);
+    assert.match(forkMem, /Always run migrations in Docker first\./);
+    assert.match(forkMem, /See memory\/billing\.md/);
+
+    // memory/** regular files copied, symlinks skipped.
+    assert.equal(readFileSync(join(fp.dir, "memory", "billing.md"), "utf8"), "# Billing notes\n");
+    assert.equal(readFileSync(join(fp.dir, "memory", "nested", "retries.md"), "utf8"), "# Retries\n");
+    assert.equal(existsSync(join(fp.dir, "memory", "leak.md")), false, "symlinks under memory/ must be skipped");
+
+    // Watches, trigger scripts, inbox, state, workers, and .lock are NOT copied; session.jsonl is fresh v3.
+    assert.equal(existsSync(join(fp.dir, "pr-watches.json")), false);
+    assert.equal(existsSync(join(fp.dir, "slack-watches.json")), false);
+    assert.equal(existsSync(join(fp.triggersDir, "custom.mjs")), false);
+    assert.equal(store.countInbox(forked.id), 0);
+    assert.equal(existsSync(join(fp.stateDir, "trigger-pr-watch.json")), false);
+    assert.equal(existsSync(fp.workersDir), false);
+    assert.equal(existsSync(fp.lock), false);
+    const sessionLines = readFileSync(fp.session, "utf8").trim().split("\n");
+    assert.equal(sessionLines.length, 1, "forked session.jsonl must start fresh with header only");
+    assert.equal(JSON.parse(sessionLines[0]!).version, 3);
+    assert.doesNotThrow(() => SessionManager.open(fp.session));
+
+    // rules.json drops expiring allow + expired rules while retaining standing rules and active ask guards.
+    const forkRules = store.readBotRules(forked.id);
+    assert.deepEqual(
+      forkRules.rules.map((r) => r.id),
+      ["standing-deny", "standing-allow", "temp-ask-guard"],
+    );
+
+    // Repeated fork with same focus deduplicates id & name automatically.
+    const forked2 = store.forkBot({ source: "Backend", focus: "Fix checkout retry race" });
+    assert.equal(forked2.id, "backend-fix-checkout-retry-2");
+    assert.equal(forked2.name, "Backend (fix-checkout-retry 2)");
+    assert.equal(forked2.forkedFrom, "backend");
+
+    // Promoting a fork by clearing forkedFrom: null removes provenance cleanly.
+    const promoted = store.updateBot(forked.id, { forkedFrom: null });
+    assert.equal(promoted.forkedFrom, undefined);
+    assert.equal(store.requireConfig(forked.id).forkedFrom, undefined);
+
+    // Pure helpers: MEMORY.md without ## Active preserves verbatim when no focus, prepends when focus set.
+    assert.equal(buildForkedMemory("Plain notes\n", "backend"), "Plain notes\n");
+    assert.equal(buildForkedMemory("Plain notes\n", "backend", "Audit auth"), "## Active\n- Audit auth\n\nPlain notes\n");
+
+    // Partial-failure safety: nonexistent cwd leaves zero half-created directory or staging leftovers.
+    assert.throws(
+      () => store.forkBot({ source: "backend", id: "backend-bad-cwd", cwd: join(root, "does-not-exist") }),
+      ValidationError,
+    );
+    assert.equal(existsSync(getSingleBotPaths(agentDir, "backend-bad-cwd").dir), false);
+
+    // Pre-existing destination symlink or directory is rejected before any write.
+    const symlinkDest = getSingleBotPaths(agentDir, "backend-sym-dest").dir;
+    const outsideDir = join(root, "outside");
+    mkdirSync(outsideDir, { recursive: true });
+    symlinkSync(outsideDir, symlinkDest);
+    assert.throws(() => store.forkBot({ source: "backend", id: "backend-sym-dest" }), ValidationError);
+    assert.equal(existsSync(join(outsideDir, "bot.json")), false, "symlink destination must never be written into");
+
+    // Top-level source symlink refusal: symlinked INSTRUCTIONS.md fails loud instead of copying external file.
+    store.createBot({ id: "symbot", name: "SymBot", role: "Test symlinks", cwd: projectDir });
+    const symPaths = getSingleBotPaths(agentDir, "symbot");
+    rmSync(symPaths.instructions);
+    symlinkSync(secretFile, symPaths.instructions);
+    assert.throws(() => store.forkBot({ source: "symbot", id: "symbot-fork" }), /Refusing to follow symlink/);
+    assert.equal(existsSync(getSingleBotPaths(agentDir, "symbot-fork").dir), false);
+
+    // Memory bounds fail loud instead of silently truncating cold memory files.
+    store.createBot({ id: "deepbot", name: "DeepBot", role: "Deep memory", cwd: projectDir });
+    const deepPaths = getSingleBotPaths(agentDir, "deepbot");
+    const tooDeep = join(deepPaths.dir, "memory", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9");
+    mkdirSync(tooDeep, { recursive: true });
+    writeFileSync(join(tooDeep, "leaf.md"), "too deep\n", "utf8");
+    assert.throws(() => store.forkBot({ source: "deepbot", id: "deepbot-fork" }), /maximum nesting depth/);
+    assert.equal(existsSync(getSingleBotPaths(agentDir, "deepbot-fork").dir), false, "failed memory copy cleans up staging dir");
+
+    // Atomic policy-digest guard: mismatched expectedPolicyDigest fails closed with zero bot created.
+    assert.throws(
+      () => store.forkBot({ source: "backend", id: "backend-stale-policy", expectedPolicyDigest: "0000" }),
+      /changed during approval/i,
+    );
+    assert.equal(existsSync(getSingleBotPaths(agentDir, "backend-stale-policy").dir), false);
+
+    // filterRulesForFork & deriveForkIdentity edge checks.
+    const filtered = filterRulesForFork(
+      {
+        schemaVersion: 1,
+        rules: [
+          { id: "a", tool: "bash", effect: "allow", expiresAt: "2026-12-16T00:00:00Z" },
+          { id: "b", tool: "bash", effect: "deny", expiresAt: "2026-12-16T00:00:00Z" },
+        ],
+      },
+      nowMs,
+    );
+    assert.deepEqual(
+      filtered.rules.map((r) => r.id),
+      ["b"],
+    );
+    const derived = deriveForkIdentity({ id: "ops", name: "Ops" }, [{ id: "ops-fork", name: "Ops (fork)" }], {});
+    assert.equal(derived.id, "ops-fork-2");
+    assert.equal(derived.name, "Ops (fork 2)");
+
+    locks.release(srcPaths.lock);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

@@ -1,6 +1,6 @@
 {
   "name": "@doodledood/pi-plugins",
-  "version": "0.83.15",
+  "version": "0.84.0",
   "private": true,
   "type": "module",
   "description": "Aviram's portable Pi setup, extensions, and themes.",

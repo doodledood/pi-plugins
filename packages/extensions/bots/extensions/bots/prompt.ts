@@ -224,7 +224,13 @@ export function buildBotPromptSnapshot(store: BotStore, bot: BotConfig): BotProm
   const sharedMemory = normalizeNewlines(readOptionalText(sharedPaths.sharedMemory));
   const botMemory = normalizeNewlines(readOptionalText(botPaths.memory));
 
-  const identity = `You are running as the persistent Pi bot **${bot.name}** (\`${bot.id}\`).\nRole: ${bot.role}`;
+  const identity = bot.forkedFrom
+    ? [
+        `You are running as the persistent Pi bot **${bot.name}** (\`${bot.id}\`), forked as a temporary workspace from \`${bot.forkedFrom}\`.`,
+        `Role: ${bot.role}`,
+        `When retiring this temporary fork, check for durable learnings to fold back into \`${bot.forkedFrom}\` (its \`MEMORY.md\`) before deleting it.`,
+      ].join("\n")
+    : `You are running as the persistent Pi bot **${bot.name}** (\`${bot.id}\`).\nRole: ${bot.role}`;
 
   const lines: string[] = [
     identity,

@@ -105,6 +105,8 @@ export interface BotConfig {
   cwd: string;
   model?: string;
   thinking?: BotThinkingLevel;
+  /** Source bot id when created via forkBot; optional provenance clearable via bot_manage update. */
+  forkedFrom?: string;
   inheritSharedRules: boolean;
   inheritSharedTriggers?: boolean;
   triggers: BotTrigger[];

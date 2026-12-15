@@ -13,7 +13,8 @@ messaging via `inbox/`, and managed persisted Pi worker sessions (`bot_session`)
 
 - `/setup_bots [focus]` to launch the interactive agentic onboarding flow backed by bundled `templates/README.md`.
 - `/resume_bot [name|id]` to open or switch into a bot's ongoing session (opens a picker when omitted).
-- `/bots` to browse the fleet, launch guided setup (`g`), inspect triggers/workers/rules, create or delete bots, and open sessions.
+- `/fork_bot [source] [focus / tweaks]` to safely clone an existing bot into an isolated temporary bot (auto-switching from non-bot tabs with optional self-tailoring kickoff; leaving active bot tabs uninterrupted).
+- `/bots` to browse the fleet, launch guided setup (`g`), inspect triggers/workers/rules, create, fork (`f`), or delete bots, and open sessions.
 - Five schema-enforcing tools: `bot_manage`, `bot_trigger`, `bot_rule`, `bot_message`, and `bot_session`.
 
 ## Scenarios
@@ -29,8 +30,12 @@ Proves: the package works standalone (zero dependency on other `pi-plugins` pack
   state, static `bot_*` tool declarations, changed-section-only hidden `<pi_bots_update>` tail
   deltas delivered at most once with empty/cleared markers, fail-loud corrupt-file recovery,
   legacy `0.17.0` upgrade compatibility, and clean refresh on `session_compact`), editable
-  `_shared/INSTRUCTIONS.md`, `bot_manage` CRUD (including safe self-deletion), `/resume_bot`
-  picker/switch, and quiet statusline badge.
+  `_shared/INSTRUCTIONS.md`, `bot_manage` CRUD & `fork` (including safe partial cloning while
+  source is locked, `## Active` reset, symlink-skipping `memory/**` copy, expiring `allow` rule
+  stripping, `forkedFrom` provenance & promotion via `forkedFrom: null`, policy-widening guard,
+  and safe self-deletion), `/resume_bot` picker/switch, `/fork_bot` (non-bot auto-switch +
+  optional self-tailoring kickoff vs active-bot stay-online), `/bots` `f` fork flow & `fork:<source>`
+  rendering, and quiet statusline badge.
 - Rule engine (`<bot>/rules.json` over `_shared/rules.json`, `defaultEffect` allow/ask/deny,
   `allowSelfRuleEdit` false vs true, zero double-prompting with `pi-mcp-adapter`, zero interference
   in non-bot sessions).

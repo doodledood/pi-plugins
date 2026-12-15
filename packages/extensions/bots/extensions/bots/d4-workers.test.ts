@@ -1977,6 +1977,7 @@ test("reload handoff boundaries: real shutdown (quit/undefined) kills & interrup
       await c.start("startup");
       const w = await c.supervisor!.startWorker({ label: `real-${String(reason)}`, prompt: "STAY_QUIET" });
       await waitUntil(() => c.supervisor!.getRecord(w.workerId)?.status === "working", 4000);
+      await waitUntil(() => readFileSync(w.sessionFile, "utf8").includes("STAY_QUIET"), 4000);
       const pid = readPidsForSession(w.sessionFile)[0]!;
       const bytes = readFileSync(w.sessionFile, "utf8");
 

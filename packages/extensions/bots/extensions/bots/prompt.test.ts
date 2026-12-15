@@ -496,3 +496,38 @@ test("resolveBotPromptForTurn: branch-anchored freezing, single-delivery deltas,
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Enforces docs/adr/20261215-fork-bots-as-regular-bots-with-safe-partial-cloning.md
+test("prompt snapshot includes forkedFrom provenance in identity, round-trips cleanly, and emits one identity delta when promoted", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-prompt-fork-"));
+  try {
+    const agentDir = join(root, "agent");
+    const cwd = join(root, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const store = new BotStore(agentDir);
+    store.createBot({ id: "ops", name: "Ops", role: "Operations", cwd });
+    const forked = store.forkBot({ source: "ops", focus: "Investigate queue lag" });
+
+    const snap = buildBotPromptSnapshot(store, forked);
+    assert.match(snap.parts.identity, /forked as a temporary workspace from `ops`/);
+    assert.match(snap.parts.identity, /fold back into `ops` \(its `MEMORY\.md`\)/);
+    const parsed = parseBotPromptSectionParts(snap.sectionText);
+    assert.ok(parsed);
+    assert.deepEqual(parsed, snap.parts);
+
+    const wrap = (body: string) => `<${BOT_PROMPT_SECTION}>\n${body}\n</${BOT_PROMPT_SECTION}>`;
+    const branch: BranchEntryLike[] = [
+      { type: "message", id: "s1", message: { role: "system", sections: { [BOT_PROMPT_SECTION]: wrap(snap.sectionText) } } },
+    ];
+    // Promoting clears forkedFrom and emits a single identity tail delta without mutating byte-0 <pi_bots>.
+    const promoted = store.updateBot(forked.id, { forkedFrom: null });
+    const snapPromoted = buildBotPromptSnapshot(store, promoted);
+    assert.doesNotMatch(snapPromoted.parts.identity, /forked as a temporary workspace/);
+    const res = resolveBotPromptForTurn({ botId: forked.id, branch, latestSnapshot: snapPromoted });
+    assert.equal(res.sectionText, snap.sectionText);
+    assert.ok(res.deltaMessage);
+    assert.deepEqual(res.deltaMessage.details.changedParts, ["identity"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

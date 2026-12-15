@@ -338,6 +338,47 @@ export function isRuleMutationWidening(
   return false;
 }
 
+/**
+ * Classifies whether forking a bot from an active bot with `allowSelfRuleEdit === false` would
+ * produce a bot with wider effective permissions than the calling bot.
+ * Checks shared-rule detachment, `allowSelfRuleEdit` escalation, wider `defaultEffect`, and any
+ * active copied `allow` (or `deny`-weakening `ask`) rule not already held by the caller.
+ */
+export function isForkPolicyWidening(
+  callerPolicy: EffectivePolicy,
+  forkTarget: {
+    inheritSharedRules: boolean;
+    botRules: BotRulesFile;
+    sharedRules: SharedRulesFile;
+  },
+  nowMs = Date.now(),
+): boolean {
+  if (callerPolicy.inheritSharedRules && !forkTarget.inheritSharedRules) return true;
+  const forkAllowSelfRuleEdit =
+    forkTarget.botRules.allowSelfRuleEdit ?? (forkTarget.inheritSharedRules ? forkTarget.sharedRules.allowSelfRuleEdit : false);
+  if (forkAllowSelfRuleEdit && !callerPolicy.allowSelfRuleEdit) return true;
+
+  const forkDefaultEffect: RuleEffect =
+    forkTarget.botRules.defaultEffect ?? (forkTarget.inheritSharedRules ? forkTarget.sharedRules.defaultEffect : "allow");
+  if (isEffectWider(forkDefaultEffect, callerPolicy.defaultEffect)) return true;
+
+  const callerActiveRules = callerPolicy.botRules.rules.filter((r) => !isRuleExpired(r, nowMs));
+  const callerHasEquivalentRule = (candidate: PolicyRule): boolean =>
+    callerActiveRules.some(
+      (c) => c.effect === candidate.effect && c.tool === candidate.tool && (c.match ?? undefined) === (candidate.match ?? undefined),
+    );
+  const callerSnap = policyTargetSnapshot(callerPolicy, nowMs);
+
+  for (const rule of forkTarget.botRules.rules) {
+    if (isRuleExpired(rule, nowMs)) continue;
+    if (callerHasEquivalentRule(rule)) continue;
+    if (isRuleMutationWidening(callerSnap, { kind: "add", rule })) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function formatRuleReason(toolLabel: string, decision: RuleDecision): string {
   if (decision.matchedRule) {
     const note = decision.matchedRule.note ? ` (${decision.matchedRule.note})` : "";
