@@ -11,6 +11,12 @@ export const DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS: readonly number[] = [
   30 * 60 * 1000,
   60 * 60 * 1000,
 ];
+export const FAST_TRIGGER_ERROR_BACKOFF_STEPS_MS: readonly number[] = [
+  2 * 60 * 1000,
+  5 * 60 * 1000,
+  15 * 60 * 1000,
+  60 * 60 * 1000,
+];
 export const DEFAULT_TRIGGER_TIMEOUT_MS = 60_000;
 export const DEFAULT_WORKER_QUIET_MS = 10 * 60 * 1000;
 export const DEFAULT_WORKER_IDLE_STOP_MS = 30 * 60 * 1000;
