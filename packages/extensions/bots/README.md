@@ -122,7 +122,7 @@ Single-instance guarantee: opening a bot acquires an atomic link-published `<bot
 
 ## Rules & autonomy
 
-Rules live solely in `_shared/rules.json` and optional per-bot `<id>/rules.json`, evaluated in order (per-bot rules → `_shared` rules when `inheritSharedRules: true` → `defaultEffect`).
+Rules live solely in `_shared/rules.json` and optional per-bot `<id>/rules.json`, evaluated in order (per-bot rules → `_shared` rules when `inheritSharedRules: true` → `defaultEffect`). Unscoped `allow`/`ask` rules (including rules saved by choosing `"Always allow"` in an approval prompt) never shadow stricter argument-scoped (`match`) `ask`/`deny` guards on the same or overlapping tool — both on insertion (`addRule` places unscoped `allow`/`ask` rules after overlapping stricter `match` guards) and at evaluation time across bot and shared scopes.
 
 - **Fresh-install defaults:** `defaultEffect: "allow"` and `allowSelfRuleEdit: false`. Bots run autonomously out of the box without constant nagging, while any `ask` or `deny` rule you add holds against silent self-widening (widening rules or disabling `inheritSharedRules` prompts you inline, and direct `write`/`edit` to `rules.json` is blocked).
 - **Full autonomy:** Set `allowSelfRuleEdit: true` on `_shared/rules.json` or a trusted bot (such as a `builder` bot) via `/bots` or `bot_rule` so it can edit rules and policies without prompting.
