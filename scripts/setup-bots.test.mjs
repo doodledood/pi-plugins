@@ -93,7 +93,11 @@ import {
 } from "../packages/extensions/bots/templates/slack-takeover.mjs";
 import {
   buildWatchPreFilterPrompt,
+  normalizeEmojiName,
+  parseSlackReactions,
+  parseSlackTarget,
   parseWatchPreFilterOutput,
+  parseWatchReactionsConfig,
   preFilterWatchUpdates,
   run as runSlackWatch,
 } from "../packages/extensions/bots/templates/slack-watch.mjs";
@@ -5374,5 +5378,240 @@ test("watcher templates (pr-watch, repo-audit-watch, slack-watch, slack-inbox): 
     assert.ok(inMaxActive > 1 && inMaxActive <= 3, `slack-inbox expected bounded concurrency in 2..3, got ${inMaxActive}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("slack-watch watchReactions: parser, default-OFF, filtering, skin tones, requireAllUsers, pre-filter bypass, schema warnings, and state pruning", async () => {
+  // 1. Target messageTs parsing preserves existing kind/threadTs behavior
+  assert.deepEqual(
+    parseSlackTarget({
+      id: "chan-msg",
+      kind: "channel",
+      link: "https://example.slack.com/archives/C101/p1797276089691759",
+    }),
+    { kind: "channel", channelId: "C101", threadTs: "", messageTs: "1797276089.691759" },
+  );
+  assert.deepEqual(
+    parseSlackTarget({
+      id: "thread-reply",
+      link: "https://example.slack.com/archives/C101/p1797276089691759?thread_ts=1797270000.000001&cid=C101",
+    }),
+    { kind: "thread", channelId: "C101", threadTs: "1797270000.000001", messageTs: "1797276089.691759" },
+  );
+
+  // 2. Pure emoji normalization and reaction parsing (live text, multi-user, skin-tone, empty, JSON fallback)
+  assert.equal(normalizeEmojiName(":+1::skin-tone-3:"), "+1");
+  assert.equal(normalizeEmojiName(":WHITE_CHECK_MARK:"), "white_check_mark");
+  assert.deepEqual(
+    parseSlackReactions(
+      [
+        "Reactions on message:",
+        "",
+        ":+1::skin-tone-3: × 2 — Doe, Alice (Eng) (U_ALICE), Bob Smith (U_BOB)",
+        ":white_check_mark: × 1 — Carol (U_CAROL)",
+      ].join("\n"),
+    ),
+    [
+      {
+        emoji: "+1",
+        rawEmoji: "+1::skin-tone-3",
+        count: 2,
+        users: [
+          { id: "U_ALICE", name: "Doe, Alice (Eng)" },
+          { id: "U_BOB", name: "Bob Smith" },
+        ],
+      },
+      {
+        emoji: "white_check_mark",
+        rawEmoji: "white_check_mark",
+        count: 1,
+        users: [{ id: "U_CAROL", name: "Carol" }],
+      },
+    ],
+  );
+  assert.deepEqual(parseSlackReactions("No reactions found on this message."), []);
+  assert.deepEqual(
+    parseSlackReactions({
+      reactions: [{ name: "+1::skin-tone-2", count: 1, users: [{ id: "U_ALICE", name: "Alice" }] }],
+    }),
+    [{ emoji: "+1", rawEmoji: "+1::skin-tone-2", count: 1, users: [{ id: "U_ALICE", name: "Alice" }] }],
+  );
+
+  // 3. Schema validation rejects invalid watchReactions shapes
+  assert.throws(
+    () => parseWatchReactionsConfig({ id: "bad", watchReactions: "yes" }, { messageTs: "1797276000.000001" }),
+    /invalid watchReactions/i,
+  );
+  assert.throws(
+    () => parseWatchReactionsConfig({ id: "missing-ts", watchReactions: true }, { messageTs: "" }),
+    /no valid messageTs/i,
+  );
+  assert.throws(
+    () => parseWatchReactionsConfig({ id: "req-all", watchReactions: { users: [], requireAllUsers: true } }, { messageTs: "1797276000.000001" }),
+    /requireAllUsers=true/i,
+  );
+  assert.throws(
+    () => parseWatchReactionsConfig({ id: "bad-users", watchReactions: { users: [42] } }, { messageTs: "1797276000.000001" }),
+    /watchReactions\.users/i,
+  );
+
+  const root = mkdtempSync(join(tmpdir(), "pi-setup-slack-watch-rx-"));
+  const botDir = join(root, "backend-ops");
+  try {
+    mkdirSync(join(root, "_shared"), { recursive: true });
+    mkdirSync(botDir, { recursive: true });
+    writeFileSync(
+      join(root, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "U_OWNER",
+        ownerName: "Sam",
+        triage: { enabled: true, model: "mock/small", thinking: "off", fallbackModels: [] },
+      }),
+    );
+
+    // 4. Default-OFF + opt-in filtering + skin-tone + owner exclusion + requireAllUsers + combined message/reaction + pre-filter bypass + schema warning + pruning
+    writeFileSync(
+      join(botDir, "slack-watches.json"),
+      JSON.stringify([
+        {
+          id: "plain-no-rx",
+          kind: "channel",
+          link: "https://example.slack.com/archives/C101/p1797276000000001",
+          until: "done",
+          expiresAt: "2026-12-20T00:00:00Z",
+        },
+        {
+          id: "bad-rx-config",
+          kind: "channel",
+          channel_id: "C102",
+          watchReactions: true,
+          expiresAt: "2026-12-20T00:00:00Z",
+        },
+        {
+          id: "rx-signoff",
+          link: "https://example.slack.com/archives/C103/p1797276089691759",
+          until: "Both reviewers react +1",
+          expiresAt: "2026-12-20T00:00:00Z",
+          watchReactions: {
+            users: ["U_ALICE", "U_BOB"],
+            emojis: [":+1:", "white_check_mark"],
+            requireAllUsers: true,
+          },
+        },
+        {
+          id: "rx-combined",
+          link: "https://example.slack.com/archives/C104/p1797276089691800",
+          until: "Review done",
+          expiresAt: "2026-12-20T00:00:00Z",
+          watchReactions: true,
+        },
+        {
+          id: "expired-rx",
+          link: "https://example.slack.com/archives/C105/p1797276089691900",
+          watchReactions: true,
+          expiresAt: "2026-12-01T00:00:00Z",
+        },
+      ]),
+    );
+
+    let state = {
+      cursors: {
+        "plain-no-rx": "1797276000.000001",
+        "rx-signoff": "1797276089.691759",
+        "rx-combined": "1797276089.691800",
+        "expired-rx": "1797276089.691900",
+      },
+      reactions: {
+        "expired-rx": { messageTs: "1797276089.691900", keys: ["+1:U_ALICE"] },
+        "stale-removed": { messageTs: "1797276089.691999", keys: ["+1:U_BOB"] },
+      },
+    };
+    const emitted = [];
+    const rxCalls = [];
+    const preFilterSeen = [];
+    let signoffRx = "Reactions on message:\n\n:+1: × 1 — Alice (U_ALICE)";
+    let combinedRx = "Reactions on message:\n\n:+1: × 1 — Sam (U_OWNER)\n:+1::skin-tone-3: × 1 — Alice (U_ALICE)";
+    let combinedMsgTick = true;
+
+    const ctx = {
+      botsRoot: root,
+      bot: { id: "backend-ops", dir: botDir },
+      get state() { return state; },
+      async saveState(s) { state = s; },
+      emit(text) { emitted.push(text); },
+      mcp: {
+        async call(tool, args) {
+          if (tool === "slack_get_reactions") {
+            rxCalls.push(`${args.channel_id}:${args.message_ts}`);
+            if (args.channel_id === "C103") return signoffRx;
+            if (args.channel_id === "C104") return combinedRx;
+            return "No reactions.";
+          }
+          if (args.channel_id === "C101") {
+            return {
+              messages: `Channel: #plain (C101)\n\n=== Message from Bob (U_BOB) at 09:05 ===\nMessage TS: 1797276050.000001\n> ok cool`,
+            };
+          }
+          if (args.channel_id === "C104" && combinedMsgTick) {
+            return {
+              messages: `=== THREAD PARENT MESSAGE ===\nFrom: Sam (U_OWNER)\nTime: 09:00\nMessage TS: 1797276089.691800\n> React +1 if aligned\n=== THREAD REPLIES (1 total) ===\n--- Reply 1 of 1 ---\nFrom: Alice (U_ALICE)\nTime: 09:06\nMessage TS: 1797276095.000001\n> Aligned, ship it!`,
+            };
+          }
+          return { messages: "" };
+        },
+      },
+      now: () => Date.parse("2026-12-10T09:10:00Z"),
+    };
+    const invoke = async ({ userPrompt }) => {
+      preFilterSeen.push(userPrompt);
+      return {
+        text: JSON.stringify({ decisions: [{ id: "plain-no-rx", verdict: "skip", reason: "Pure ack" }] }),
+        usage: { totalTokens: 25 },
+        model: "mock/small",
+        serviceTier: "standard",
+      };
+    };
+
+    // Tick 1: plain-no-rx makes ZERO reaction calls and is skipped by pre-filter; bad-rx-config emits schema warning;
+    // rx-signoff stays quiet (1/2); rx-combined bypasses pre-filter, excludes owner reaction, and emits both message + Alice reaction;
+    // stale-removed and expired-rx are pruned from state.reactions.
+    await runSlackWatch(ctx, { invoke });
+    assert.deepEqual(rxCalls, ["C103:1797276089.691759", "C104:1797276089.691800"]);
+    assert.equal(preFilterSeen.length, 1);
+    assert.match(preFilterSeen[0], /plain-no-rx/);
+    assert.doesNotMatch(preFilterSeen[0], /rx-combined/);
+    assert.equal(emitted.length, 1);
+    assert.match(emitted[0], /Invalid Slack watch entry/i);
+    assert.match(emitted[0], /bad-rx-config/);
+    assert.match(emitted[0], /Watch "rx-combined"/);
+    assert.match(emitted[0], /Aligned, ship it!/);
+    assert.match(emitted[0], /:\+1: by Alice \(U_ALICE\)/);
+    assert.doesNotMatch(emitted[0], /Sam \(U_OWNER\)/);
+    assert.doesNotMatch(emitted[0], /Watch "rx-signoff"/);
+    assert.deepEqual(Object.keys(state.reactions).sort(), ["rx-combined", "rx-signoff"]);
+    assert.equal(state.reactions["rx-signoff"].allSatisfied, false);
+
+    // Tick 2: Bob reacts with skin-tone +1 -> rx-signoff wakes once with 2/2; rx-combined does NOT repeat
+    combinedMsgTick = false;
+    signoffRx = "Reactions on message:\n\n:+1: × 1 — Alice (U_ALICE)\n:+1::skin-tone-4: × 1 — Bob (U_BOB)";
+    await runSlackWatch(ctx, { invoke });
+    assert.equal(emitted.length, 2);
+    assert.match(emitted[1], /Watch "rx-signoff"/);
+    assert.match(emitted[1], /all 2\/2 required users reacted/);
+    assert.match(emitted[1], /:\+1: by Alice \(U_ALICE\)/);
+    assert.match(emitted[1], /:\+1: by Bob \(U_BOB\)/);
+    assert.doesNotMatch(emitted[1], /Watch "rx-combined"/);
+    assert.equal(state.reactions["rx-signoff"].allSatisfied, true);
+
+    // Tick 3: unchanged -> zero wakes
+    await runSlackWatch(ctx, { invoke });
+    assert.equal(emitted.length, 2);
+
+    // Tick 4: empty watches array clears state.reactions
+    writeFileSync(join(botDir, "slack-watches.json"), "[]");
+    await runSlackWatch(ctx, { invoke });
+    assert.deepEqual(state.reactions, {});
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
