@@ -2224,3 +2224,134 @@ test("fleetLease wake dedup edge cases: never-healthy initial outage, lease-cool
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// Enforces docs/adr/20261215-adaptive-fast-poller-trigger-backoff.md
+test("adaptive fast-poller error backoff: 25s poller uses 2m->5m->15m->60m cap while slow/cron triggers keep 15m->30m->60m", async () => {
+  const { TriggerScheduler, resolveTriggerErrorBackoffStepsMs } = await import("./triggers.ts");
+  const { FAST_TRIGGER_ERROR_BACKOFF_STEPS_MS, DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS } = await import("./types.ts");
+
+  const M = 60_000;
+  assert.deepEqual(FAST_TRIGGER_ERROR_BACKOFF_STEPS_MS, [2 * M, 5 * M, 15 * M, 60 * M]);
+  assert.deepEqual(DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS, [15 * M, 30 * M, 60 * M]);
+
+  // Pure ladder resolution across fast, medium, boundary, slow, cron, and explicit override triggers.
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 10_000 }), [2 * M, 5 * M, 15 * M, 60 * M]);
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 25_000 }), [2 * M, 5 * M, 15 * M, 60 * M]);
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 30_000 }), [2 * M, 5 * M, 15 * M, 60 * M]);
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 60_000 }), [4 * M, 5 * M, 15 * M, 60 * M]);
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 120_000 }), [8 * M, 15 * M, 60 * M]);
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 180_000 }), [12 * M, 15 * M, 60 * M]);
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 225_000 }), [15 * M, 30 * M, 60 * M]);
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 300_000 }), [15 * M, 30 * M, 60 * M]);
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 30 * M }), [30 * M, 30 * M, 60 * M]);
+  assert.deepEqual(resolveTriggerErrorBackoffStepsMs({ kind: "cron" }), [15 * M, 30 * M, 60 * M]);
+  assert.deepEqual(
+    resolveTriggerErrorBackoffStepsMs({ kind: "script", intervalMs: 2_500 }, [1_000, 2_000, 4_000]),
+    [2_500, 2_500, 4_000],
+  );
+
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-adaptive-backoff-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "adaptive", name: "Adaptive", role: "Tests adaptive backoff", cwd: workspace });
+  const bp = getSingleBotPaths(agentDir, "adaptive");
+  const failFlag = join(root, "fail.flag");
+  writeFileSync(failFlag, "1", "utf8");
+  writeFileSync(
+    join(bp.triggersDir, "boom.mjs"),
+    `import { existsSync } from "node:fs";
+export default async function() {
+  if (existsSync(${JSON.stringify(failFlag)})) throw new Error("blip");
+}
+`,
+    "utf8",
+  );
+
+  const cfg = store.requireConfig("adaptive");
+  cfg.triggers.push(
+    { id: "fast-25s", kind: "script", enabled: true, intervalMs: 25_000, scriptPath: "boom.mjs", pauseAfterErrors: 2 },
+    { id: "mid-2m", kind: "script", enabled: true, intervalMs: 120_000, scriptPath: "boom.mjs", pauseAfterErrors: 2 },
+    { id: "slow-5m", kind: "script", enabled: true, intervalMs: 300_000, scriptPath: "boom.mjs", pauseAfterErrors: 2 },
+    { id: "cron-job", kind: "script", enabled: true, cron: "*/5 * * * *", scriptPath: "boom.mjs", pauseAfterErrors: 2 },
+  );
+  store.saveBotConfig(cfg);
+
+  // Align start to an exact 5-minute boundary so cron */5 schedules cleanly.
+  let clock = Date.parse("2026-12-15T10:00:00.000Z");
+  const wakes: string[] = [];
+  const sched = new TriggerScheduler({
+    store,
+    botId: "adaptive",
+    events: { emit() {} },
+    notifier: { notify() {} },
+    now: () => clock,
+    tickMs: 60_000,
+    sleepJumpMs: 24 * 60 * 60_000,
+    onNotify: () => {},
+    deliver: (text) => {
+      wakes.push(text);
+      return true;
+    },
+  });
+
+  try {
+    sched.start();
+
+    // Drive fast-25s into backoff (2 errors at +25s, +50s) -> step 1 MUST be 2m (NOT 15m!).
+    for (let i = 1; i <= 2; i++) {
+      clock += 25_000;
+      await sched.tick();
+      await waitUntil(() => store.readTriggerState("adaptive", "fast-25s").errorStreak >= i);
+    }
+    const fast1 = store.readTriggerState("adaptive", "fast-25s");
+    assert.equal(fast1.pausedForErrors, true);
+    assert.equal(fast1.backoffAttempt, 1);
+    assert.equal(Date.parse(fast1.nextRetryAt ?? ""), clock + 2 * M, "25s fast poller must start backoff at 2m");
+    const fastWake = wakes.find((w) => w.includes('Trigger "fast-25s" entered error backoff')) ?? "";
+    assert.match(fastWake, /2m -> 5m -> 15m -> 60m cap \(next probe in 2m/);
+
+    // Advance fast-25s through 2m -> 5m -> 15m -> 60m -> 60m cap.
+    clock += 2 * M;
+    await sched.tick();
+    await waitUntil(() => store.readTriggerState("adaptive", "fast-25s").errorStreak >= 3);
+    assert.equal(Date.parse(store.readTriggerState("adaptive", "fast-25s").nextRetryAt ?? ""), clock + 5 * M);
+
+    clock += 5 * M;
+    await sched.tick();
+    await waitUntil(() => store.readTriggerState("adaptive", "fast-25s").errorStreak >= 4);
+    assert.equal(Date.parse(store.readTriggerState("adaptive", "fast-25s").nextRetryAt ?? ""), clock + 15 * M);
+
+    clock += 15 * M;
+    await sched.tick();
+    await waitUntil(() => store.readTriggerState("adaptive", "fast-25s").errorStreak >= 5);
+    assert.equal(Date.parse(store.readTriggerState("adaptive", "fast-25s").nextRetryAt ?? ""), clock + 60 * M);
+
+    clock += 60 * M;
+    await sched.tick();
+    await waitUntil(() => store.readTriggerState("adaptive", "fast-25s").errorStreak >= 6);
+    assert.equal(Date.parse(store.readTriggerState("adaptive", "fast-25s").nextRetryAt ?? ""), clock + 60 * M, "fast poller caps at 60m");
+
+    // Check mid-2m (120s * 4 = 8m -> 15m -> 60m), slow-5m (15m -> 30m -> 60m), and cron-job (15m -> 30m -> 60m)!
+    const midWake = wakes.find((w) => w.includes('Trigger "mid-2m" entered error backoff')) ?? "";
+    assert.match(midWake, /8m -> 15m -> 60m cap \(next probe in 8m/);
+    const slowWake = wakes.find((w) => w.includes('Trigger "slow-5m" entered error backoff')) ?? "";
+    assert.match(slowWake, /15m -> 30m -> 60m cap \(next probe in 15m/);
+    const cronWake = wakes.find((w) => w.includes('Trigger "cron-job" entered error backoff')) ?? "";
+    assert.match(cronWake, /15m -> 30m -> 60m cap \(next probe in 15m/);
+
+    // Verify fast-25s self-heals on first healthy probe and returns to normal cadence.
+    rmSync(failFlag, { force: true });
+    clock += 60 * M;
+    await sched.tick();
+    await waitUntil(() => store.readTriggerState("adaptive", "fast-25s").pausedForErrors === false);
+    assert.equal(store.readTriggerState("adaptive", "fast-25s").errorStreak, 0);
+    assert.equal(store.readTriggerState("adaptive", "fast-25s").backoffAttempt, undefined);
+  } finally {
+    sched.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

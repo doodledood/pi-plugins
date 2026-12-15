@@ -50,4 +50,5 @@
 | 2026-12-08 | [Hand off live bot workers across `/reload` via cross-module raw-process parking](20261208-hand-off-live-bot-workers-across-reload.md) | Accepted | bots |
 | 2026-12-08 | [Use an in-tab RPC worker console overlay instead of switching sessions](20261208-use-in-tab-rpc-worker-console-overlay.md) | Accepted | bots |
 | 2026-12-10 | [Freeze the bot `<pi_bots>` system section per cache epoch and deliver mid-session edits via tail deltas](20261210-freeze-bot-system-prompt-with-tail-deltas.md) | Accepted | bots |
-| 2026-12-10 | [Self-heal recurring bot triggers with bounded exponential backoff while preserving `pausedForErrors`](20261210-self-healing-trigger-backoff.md) | Accepted | bots |
+| 2026-12-10 | [Self-heal recurring bot triggers with bounded exponential backoff while preserving `pausedForErrors`](20261210-self-healing-trigger-backoff.md) | Accepted; amended by [20261215-adaptive-fast-poller-trigger-backoff](20261215-adaptive-fast-poller-trigger-backoff.md) (fast interval triggers adapt starting at `max(intervalMs * 4, 2m)` through `2m -> 5m -> 15m -> 60m` cap while slower interval and cron triggers keep `15m -> 30m -> 60m`) | bots |
+| 2026-12-15 | [Adapt self-healing trigger backoff for fast interval pollers (`2m -> 5m -> 15m -> 60m` cap)](20261215-adaptive-fast-poller-trigger-backoff.md) | Accepted | bots |

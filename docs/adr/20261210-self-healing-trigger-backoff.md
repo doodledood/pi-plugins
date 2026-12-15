@@ -1,7 +1,7 @@
 # ADR: Self-heal recurring bot triggers with bounded exponential backoff while preserving `pausedForErrors`
 
 ## Status
-Accepted
+Accepted; amended by 20261215-adaptive-fast-poller-trigger-backoff (fast interval triggers adapt starting at `max(intervalMs * 4, 2m)` through `2m -> 5m -> 15m -> 60m` cap while slower interval and cron triggers keep `15m -> 30m -> 60m`)
 
 ## Area
 bots

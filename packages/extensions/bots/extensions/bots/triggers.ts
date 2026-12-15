@@ -19,6 +19,7 @@ import {
   DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS,
   DEFAULT_TRIGGER_ERROR_PAUSE_STREAK,
   DEFAULT_TRIGGER_TIMEOUT_MS,
+  FAST_TRIGGER_ERROR_BACKOFF_STEPS_MS,
   formatDurationCompact,
   MAX_TRIGGER_HISTORY,
   ValidationError,
@@ -188,14 +189,45 @@ function isRecurringTrigger(trigger: BotTrigger): boolean {
   return trigger.kind !== "once";
 }
 
-function triggerBaseIntervalMs(trigger: BotTrigger): number {
+function triggerBaseIntervalMs(trigger: Pick<BotTrigger, "kind"> & { intervalMs?: number }): number {
   return "intervalMs" in trigger && typeof trigger.intervalMs === "number" ? trigger.intervalMs : 0;
 }
 
-function computeBackoffDelayMs(trigger: BotTrigger, attempt: number, stepsMs: readonly number[]): number {
-  const steps = stepsMs.length > 0 ? stepsMs : DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS;
+/**
+ * Resolves the effective bounded exponential error-backoff ladder for a trigger:
+ * - Explicit positive `overrideStepsMs` (e.g. deterministic test overrides) always win, floored by `intervalMs`.
+ * - Fast interval triggers (`intervalMs * 4 < 15m`) adapt starting at `max(intervalMs * 4, 2m)`
+ *   through the monotonic ladder `2m -> 5m -> 15m -> 60m` cap so interactive pollers (e.g. 25s)
+ *   self-heal in 2m instead of suffering a 15m blackout after a transient blip.
+ * - Slower interval triggers (`>= 3m45s`) and `cron` triggers keep `15m -> 30m -> 60m` cap
+ *   (each step floored by `intervalMs`).
+ */
+export function resolveTriggerErrorBackoffStepsMs(
+  trigger: Pick<BotTrigger, "kind"> & { intervalMs?: number },
+  overrideStepsMs?: readonly number[],
+): readonly number[] {
+  const baseInterval = triggerBaseIntervalMs(trigger);
+  const validOverride = (overrideStepsMs ?? []).filter((ms) => Number.isFinite(ms) && ms > 0);
+  if (validOverride.length > 0) {
+    return validOverride.map((ms) => Math.max(baseInterval, ms));
+  }
+  const slowFirstStep = DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS[0]!;
+  if (baseInterval > 0 && baseInterval * 4 < slowFirstStep) {
+    const fastFloor = FAST_TRIGGER_ERROR_BACKOFF_STEPS_MS[0]!;
+    const firstStep = Math.max(baseInterval * 4, fastFloor);
+    return [firstStep, ...FAST_TRIGGER_ERROR_BACKOFF_STEPS_MS.filter((ms) => ms > firstStep)];
+  }
+  return DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS.map((ms) => Math.max(baseInterval, ms));
+}
+
+function computeBackoffDelayMs(
+  trigger: BotTrigger,
+  attempt: number,
+  overrideStepsMs?: readonly number[],
+): number {
+  const steps = resolveTriggerErrorBackoffStepsMs(trigger, overrideStepsMs);
   const idx = Math.min(Math.max(0, attempt - 1), steps.length - 1);
-  return Math.max(triggerBaseIntervalMs(trigger), steps[idx]!);
+  return steps[idx]!;
 }
 
 function slotSignature(trigger: BotTrigger, state: TriggerRuntimeState): string {
@@ -381,7 +413,7 @@ export class TriggerScheduler {
   private readonly now: () => number;
   private readonly tickMs: number;
   private readonly sleepJumpMs: number;
-  private readonly errorBackoffStepsMs: readonly number[];
+  private readonly customErrorBackoffStepsMs?: readonly number[];
 
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
@@ -409,8 +441,7 @@ export class TriggerScheduler {
     this.tickMs = deps.tickMs ?? 1_000;
     this.sleepJumpMs = deps.sleepJumpMs ?? 60_000;
     const validCustomSteps = (deps.errorBackoffStepsMs ?? []).filter((ms) => Number.isFinite(ms) && ms > 0);
-    this.errorBackoffStepsMs =
-      validCustomSteps.length > 0 ? validCustomSteps : DEFAULT_TRIGGER_ERROR_BACKOFF_STEPS_MS;
+    this.customErrorBackoffStepsMs = validCustomSteps.length > 0 ? validCustomSteps : undefined;
     this.lastTickAt = this.now();
   }
 
@@ -471,7 +502,7 @@ export class TriggerScheduler {
         }
       }
       const attempt = Math.max(1, state.backoffAttempt ?? 1);
-      return fromMs + computeBackoffDelayMs(trigger, attempt, this.errorBackoffStepsMs);
+      return fromMs + computeBackoffDelayMs(trigger, attempt, this.customErrorBackoffStepsMs);
     }
 
     if (trigger.kind === "once") {
@@ -703,7 +734,7 @@ export class TriggerScheduler {
           const provisionalDelay = computeBackoffDelayMs(
             trigger,
             Math.max(1, st.backoffAttempt ?? 1),
-            this.errorBackoffStepsMs,
+            this.customErrorBackoffStepsMs,
           );
           this.nextRunAt.set(trigger.id, {
             dueAt: currentNow + provisionalDelay,
@@ -806,7 +837,7 @@ export class TriggerScheduler {
     } else if (isErroredAboveThreshold) {
       if (recurring) {
         nextBackoffAttempt = wasPaused ? (prev.backoffAttempt ?? 1) + 1 : 1;
-        nextBackoffDelayMs = computeBackoffDelayMs(trigger, nextBackoffAttempt, this.errorBackoffStepsMs);
+        nextBackoffDelayMs = computeBackoffDelayMs(trigger, nextBackoffAttempt, this.customErrorBackoffStepsMs);
         nextRetryAt = new Date(recordedNowMs + nextBackoffDelayMs).toISOString();
       } else {
         nextBackoffAttempt = undefined;
@@ -881,8 +912,8 @@ export class TriggerScheduler {
           }
         }
         if (!suppressFleetWake) {
-          const scheduleSteps = this.errorBackoffStepsMs
-            .map((ms) => formatDurationCompact(Math.max(triggerBaseIntervalMs(trigger), ms)))
+          const scheduleSteps = resolveTriggerErrorBackoffStepsMs(trigger, this.customErrorBackoffStepsMs)
+            .map((ms) => formatDurationCompact(ms))
             .join(" -> ");
           const scheduleDetail =
             recurring && nextBackoffDelayMs !== undefined
