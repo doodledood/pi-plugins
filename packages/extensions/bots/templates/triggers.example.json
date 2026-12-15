@@ -42,7 +42,7 @@
     "scriptPath": "slack-self-dm.mjs",
     "enabled": true,
     "timeoutMs": 60000,
-    "pauseAfterErrors": 5,
+    "pauseAfterErrors": 20,
     "fleetLease": true
   },
   {

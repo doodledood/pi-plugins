@@ -1907,3 +1907,320 @@ export default async function() {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("fleetLease outage-episode wake deduplication: at most 1 LLM wake per unrecovered episode across bots, preserves lease meta fields, and resets on healthy recovery", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-fleet-wake-dedup-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "alpha", name: "Alpha", role: "Primary", cwd: workspace });
+  store.createBot({ id: "beta", name: "Beta", role: "Secondary", cwd: workspace });
+
+  const modeFile = join(root, "mode.txt");
+  writeFileSync(modeFile, "ok", "utf8");
+  writeFileSync(
+    join(store.paths().sharedDir, "fleet-poller.mjs"),
+    `import { readFileSync } from "node:fs";
+export default async function() {
+  const mode = readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+  if (mode.startsWith("fail:")) throw new Error(mode.slice(5));
+}
+`,
+    "utf8",
+  );
+
+  store.writeSharedTriggers([
+    {
+      id: "fleet-poller",
+      kind: "script",
+      enabled: true,
+      intervalMs: 1_000,
+      scriptPath: "fleet-poller.mjs",
+      pauseAfterErrors: 2,
+      fleetLease: true,
+    },
+  ]);
+
+  let clock = 2_600_000_000_000;
+  let schedA: TriggerScheduler | undefined;
+  let schedB: TriggerScheduler | undefined;
+
+  const a = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "alpha").session,
+    overrides: {
+      now: () => clock,
+      lockDeps: { instanceId: "dedup-a" },
+      triggerTickMs: 60_000,
+      triggerSleepJumpMs: 24 * 60 * 60_000,
+      errorBackoffStepsMs: [15 * 60_000, 30 * 60_000, 60 * 60_000],
+      onScheduler: (s) => {
+        schedA = s;
+      },
+    },
+  });
+  const b = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "beta").session,
+    overrides: {
+      now: () => clock,
+      lockDeps: { instanceId: "dedup-b" },
+      triggerTickMs: 60_000,
+      triggerSleepJumpMs: 24 * 60 * 60_000,
+      errorBackoffStepsMs: [15 * 60_000, 30 * 60_000, 60 * 60_000],
+      onScheduler: (s) => {
+        schedB = s;
+      },
+    },
+  });
+
+  const leaseMetaPath = join(store.paths().sharedStateDir, "lease-fleet-poller.meta.json");
+  const readLeaseMeta = () => JSON.parse(readFileSync(leaseMetaPath, "utf8")) as Record<string, unknown>;
+  const backoffWakes = (h: typeof a) =>
+    h.calls
+      .map((c) => textOf((c.context.messages as any[]).at(-1)?.content))
+      .filter((t) => t.includes('Trigger "fleet-poller" entered error backoff'));
+
+  try {
+    assert.ok(schedA && schedB);
+
+    // 1. Healthy baseline run on Alpha records lastHealthyAt.
+    clock += 1_000;
+    await schedA!.tick();
+    await waitUntil(() => store.readTriggerState("alpha", "fleet-poller").lastRunAt !== undefined);
+    const healthyAt1 = clock;
+    const metaHealthy1 = readLeaseMeta();
+    assert.equal(metaHealthy1.holderBotId, "alpha");
+    assert.equal(metaHealthy1.lastStartedAt, healthyAt1);
+    assert.equal(metaHealthy1.lastCompletedAt, healthyAt1);
+    assert.equal(metaHealthy1.lastHealthyAt, healthyAt1);
+    assert.equal(metaHealthy1.lastBackoffAlertAt, undefined);
+    assert.equal(metaHealthy1.lastBackoffAlertBotId, undefined);
+
+    // 2. Outage Episode #1: Alpha fails twice -> enters pausedForErrors and wakes ONCE.
+    writeFileSync(modeFile, "fail:upstream MCP call_failed", "utf8");
+    for (let i = 1; i <= 2; i++) {
+      clock += 1_000;
+      await schedA!.tick();
+      await waitUntil(() => store.readTriggerState("alpha", "fleet-poller").errorStreak >= i);
+    }
+    assert.equal(store.readTriggerState("alpha", "fleet-poller").pausedForErrors, true);
+    await waitUntil(() => backoffWakes(a).length === 1, 2000);
+    assert.match(backoffWakes(a)[0]!, /upstream MCP call_failed/);
+
+    const alertAt1 = clock;
+    const metaAfterAlert1 = readLeaseMeta();
+    assert.equal(metaAfterAlert1.lastHealthyAt, healthyAt1, "lastCompletedAt write must preserve lastHealthyAt");
+    assert.equal(metaAfterAlert1.lastBackoffAlertAt, alertAt1, "lastCompletedAt write must preserve lastBackoffAlertAt");
+    assert.equal(metaAfterAlert1.lastBackoffAlertBotId, "alpha", "lastCompletedAt write must preserve lastBackoffAlertBotId");
+    assert.equal(metaAfterAlert1.lastStartedAt, alertAt1);
+    assert.equal(metaAfterAlert1.lastCompletedAt, alertAt1);
+
+    // 3. Failover to Beta during the SAME unrecovered outage: Beta picks up lease, fails twice,
+    // enters local backoff + UI/desktop notifications, and MUST NOT fire a second LLM wake!
+    for (let i = 1; i <= 2; i++) {
+      clock += 1_000;
+      await schedB!.tick();
+      await waitUntil(() => store.readTriggerState("beta", "fleet-poller").errorStreak >= i);
+    }
+    const betaSt = store.readTriggerState("beta", "fleet-poller");
+    assert.equal(betaSt.pausedForErrors, true, "Beta must still back off locally");
+    assert.equal(betaSt.backoffAttempt, 1);
+    assert.ok(betaSt.nextRetryAt, "Beta must schedule local backoff nextRetryAt");
+    assert.ok(
+      b.notices.some((n) => n.level === "error" && n.text.includes("fleet-poller")),
+      "Beta local UI error notice still fires on backoff entry",
+    );
+    assert.ok(
+      b.desktopAlerts.some((al) => al.body.includes("fleet-poller")),
+      "Beta local desktop alert still fires on backoff entry",
+    );
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(backoffWakes(b).length, 0, "Beta must skip LLM wake when Alpha already alerted for this outage episode");
+    assert.equal(backoffWakes(a).length, 1, "Alpha must still have exactly 1 LLM wake");
+
+    // Beta's lastStartedAt/lastCompletedAt writes MUST preserve Alpha's alert and prior lastHealthyAt!
+    const metaAfterBetaFail = readLeaseMeta();
+    assert.equal(metaAfterBetaFail.holderBotId, "beta");
+    assert.equal(metaAfterBetaFail.lastStartedAt, clock);
+    assert.equal(metaAfterBetaFail.lastCompletedAt, clock);
+    assert.equal(metaAfterBetaFail.lastHealthyAt, healthyAt1, "Beta start/complete writes must preserve lastHealthyAt");
+    assert.equal(metaAfterBetaFail.lastBackoffAlertAt, alertAt1, "Beta start/complete writes must preserve lastBackoffAlertAt");
+    assert.equal(metaAfterBetaFail.lastBackoffAlertBotId, "alpha", "Beta start/complete writes must preserve lastBackoffAlertBotId");
+
+    // 4. Manual reset on Beta while upstream is STILL failing must not re-fire a duplicate wake.
+    store.resetTriggerErrorState("beta", "fleet-poller");
+    schedB!.reload();
+    for (let i = 1; i <= 2; i++) {
+      clock += 1_000;
+      await schedB!.tick();
+      await waitUntil(() => store.readTriggerState("beta", "fleet-poller").errorStreak >= i);
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(backoffWakes(b).length, 0, "resetting while still unrecovered must not fire a duplicate fleet wake");
+
+    // 5. Healthy recovery on EITHER bot (Beta via runNow, then Alpha via backoff probe) advances lastHealthyAt
+    // past lastBackoffAlertAt and preserves historical alert metadata across subsequent ticks.
+    writeFileSync(modeFile, "ok", "utf8");
+    clock += 1_000;
+    const recB = await schedB!.runNow("fleet-poller");
+    assert.equal(recB.outcome, "skipped");
+    assert.equal(store.readTriggerState("beta", "fleet-poller").pausedForErrors, false);
+    const healthyAt2 = clock;
+    const metaAfterRecovery = readLeaseMeta();
+    assert.equal(metaAfterRecovery.lastHealthyAt, healthyAt2, "healthy run advances lastHealthyAt past lastBackoffAlertAt");
+    assert.ok((metaAfterRecovery.lastHealthyAt as number) > alertAt1);
+    assert.equal(metaAfterRecovery.lastBackoffAlertAt, alertAt1, "healthy run preserves lastBackoffAlertAt");
+    assert.equal(metaAfterRecovery.lastBackoffAlertBotId, "alpha", "healthy run preserves lastBackoffAlertBotId");
+
+    // Let Alpha recover on its 15m backoff probe too so both bots are healthy before Outage Episode #2.
+    clock += 15 * 60_000;
+    await schedA!.tick();
+    await waitUntil(() => store.readTriggerState("alpha", "fleet-poller").pausedForErrors === false);
+    const healthyAt3 = clock;
+    const metaAfterAlphaRecovery = readLeaseMeta();
+    assert.equal(metaAfterAlphaRecovery.lastHealthyAt, healthyAt3);
+    assert.equal(metaAfterAlphaRecovery.lastBackoffAlertAt, alertAt1, "subsequent healthy tick preserves lastBackoffAlertAt");
+    assert.equal(metaAfterAlphaRecovery.lastBackoffAlertBotId, "alpha", "subsequent healthy tick preserves lastBackoffAlertBotId");
+
+    // 6. Outage Episode #2 (genuinely new outage after recovery): Beta enters backoff -> wakes ONCE;
+    // Alpha takes over -> backs off locally with ZERO second wake!
+    writeFileSync(modeFile, "fail:second distinct outage", "utf8");
+    for (let i = 1; i <= 2; i++) {
+      clock += 1_000;
+      await schedB!.tick();
+      await waitUntil(() => store.readTriggerState("beta", "fleet-poller").errorStreak >= i);
+    }
+    await waitUntil(() => backoffWakes(b).length === 1, 2000);
+    assert.match(backoffWakes(b)[0]!, /second distinct outage/);
+    const alertAt2 = clock;
+    const metaAfterAlert2 = readLeaseMeta();
+    assert.equal(metaAfterAlert2.lastBackoffAlertAt, alertAt2);
+    assert.equal(metaAfterAlert2.lastBackoffAlertBotId, "beta");
+    assert.equal(metaAfterAlert2.lastHealthyAt, healthyAt3);
+
+    for (let i = 1; i <= 2; i++) {
+      clock += 1_000;
+      await schedA!.tick();
+      await waitUntil(() => store.readTriggerState("alpha", "fleet-poller").errorStreak >= i);
+    }
+    assert.equal(store.readTriggerState("alpha", "fleet-poller").pausedForErrors, true);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(backoffWakes(a).length, 1, "Alpha must NOT fire a second wake for Episode #2 after Beta already alerted");
+    assert.equal(backoffWakes(b).length, 1);
+  } finally {
+    await a.dispose();
+    await b.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fleetLease wake dedup edge cases: never-healthy initial outage, lease-cooldown skip never forges lastHealthyAt, and undelivered wake allows peer failover alert", async () => {
+  const { TriggerScheduler } = await import("./triggers.ts");
+  const { BotLockManager } = await import("./locks.ts");
+
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d3-fleet-wake-edges-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "alpha", name: "Alpha", role: "Primary", cwd: workspace });
+  store.createBot({ id: "beta", name: "Beta", role: "Secondary", cwd: workspace });
+  store.createBot({ id: "gamma", name: "Gamma", role: "Tertiary", cwd: workspace });
+
+  writeFileSync(
+    join(store.paths().sharedDir, "always-fail.mjs"),
+    `export default async function() { throw new Error("initial boot outage"); }\n`,
+    "utf8",
+  );
+  store.writeSharedTriggers([
+    {
+      id: "always-fail",
+      kind: "script",
+      enabled: true,
+      intervalMs: 1_000,
+      scriptPath: "always-fail.mjs",
+      pauseAfterErrors: 1,
+      fleetLease: true,
+    },
+  ]);
+
+  let clock = 2_700_000_000_000;
+  const wakes: Array<{ bot: string; text: string }> = [];
+  const makeScheduler = (botId: string, deliverReturn: boolean) =>
+    new TriggerScheduler({
+      store,
+      botId,
+      locks: new BotLockManager({ instanceId: `edge-${botId}`, now: () => clock }),
+      events: { emit() {} },
+      notifier: { notify() {} },
+      now: () => clock,
+      tickMs: 60_000,
+      sleepJumpMs: 24 * 60 * 60_000,
+      errorBackoffStepsMs: [15 * 60_000, 30 * 60_000, 60 * 60_000],
+      onNotify: () => {},
+      deliver: (text) => {
+        if (deliverReturn) wakes.push({ bot: botId, text });
+        return deliverReturn;
+      },
+    });
+
+  // Alpha fails to deliver (returns false, e.g. session closing), Beta & Gamma are live.
+  const schedA = makeScheduler("alpha", false);
+  const schedB = makeScheduler("beta", true);
+  const schedC = makeScheduler("gamma", true);
+  const leaseMetaPath = join(store.paths().sharedStateDir, "lease-always-fail.meta.json");
+
+  try {
+    schedA.start();
+    schedB.start();
+    schedC.start();
+
+    // 1. Alpha fails on a never-healthy trigger, but deliver() returns false -> MUST NOT record lastBackoffAlertAt!
+    clock += 1_000;
+    await schedA.tick();
+    await waitUntil(() => store.readTriggerState("alpha", "always-fail").pausedForErrors === true);
+    const metaAfterUndelivered = JSON.parse(readFileSync(leaseMetaPath, "utf8")) as Record<string, unknown>;
+    assert.equal(metaAfterUndelivered.lastHealthyAt, undefined, "failed run must not set lastHealthyAt");
+    assert.equal(metaAfterUndelivered.lastBackoffAlertAt, undefined, "undelivered wake must not record lastBackoffAlertAt");
+    assert.equal(wakes.length, 0);
+
+    // 2. Beta ticks within lease cooldown (+200ms < 800ms) -> skipped as "fleet lease recent", must NOT set lastHealthyAt!
+    clock += 200;
+    await schedB.tick();
+    await new Promise((r) => setTimeout(r, 30));
+    const metaAfterSkip = JSON.parse(readFileSync(leaseMetaPath, "utf8")) as Record<string, unknown>;
+    assert.equal(metaAfterSkip.lastHealthyAt, undefined, "fleet-lease cooldown skip must never set lastHealthyAt");
+    assert.equal(store.readTriggerState("beta", "always-fail").errorStreak, 0);
+
+    // 3. Beta runs after cooldown on never-healthy trigger -> delivers the single fleet wake & records alert!
+    clock += 1_000;
+    await schedB.tick();
+    await waitUntil(() => store.readTriggerState("beta", "always-fail").pausedForErrors === true);
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0]!.bot, "beta");
+    const metaAfterBetaAlert = JSON.parse(readFileSync(leaseMetaPath, "utf8")) as Record<string, unknown>;
+    assert.equal(metaAfterBetaAlert.lastHealthyAt, undefined);
+    assert.equal(metaAfterBetaAlert.lastBackoffAlertAt, clock);
+    assert.equal(metaAfterBetaAlert.lastBackoffAlertBotId, "beta");
+
+    // 4. Gamma runs after cooldown on the same never-healthy episode -> backs off locally, ZERO second wake!
+    clock += 1_000;
+    await schedC.tick();
+    await waitUntil(() => store.readTriggerState("gamma", "always-fail").pausedForErrors === true);
+    assert.equal(wakes.length, 1, "Gamma must be deduplicated on never-healthy outage episode after Beta alerted");
+  } finally {
+    schedA.stop();
+    schedB.stop();
+    schedC.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

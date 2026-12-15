@@ -359,6 +359,15 @@ interface ScheduledSlot {
   stateStat?: string;
 }
 
+interface FleetLeaseMeta {
+  holderBotId?: string;
+  lastStartedAt?: number;
+  lastCompletedAt?: number;
+  lastHealthyAt?: number;
+  lastBackoffAlertAt?: number;
+  lastBackoffAlertBotId?: string;
+}
+
 export class TriggerScheduler {
   private readonly store: BotStore;
   private readonly botId: string;
@@ -754,6 +763,7 @@ export class TriggerScheduler {
       completedRunAt?: string;
       expectedStateStamp?: string;
       initialPaused?: boolean;
+      fleetLeaseMetaPath?: string;
     },
   ): { pausedNow: boolean } {
     if (this.stopped) return { pausedNow: false };
@@ -860,24 +870,47 @@ export class TriggerScheduler {
       this.onNotify("error", msg);
       this.notifier.notify(`Pi bot trigger paused (${label})`, msg);
       if (!patch.deliveryFailed) {
-        const scheduleSteps = this.errorBackoffStepsMs
-          .map((ms) => formatDurationCompact(Math.max(triggerBaseIntervalMs(trigger), ms)))
-          .join(" -> ");
-        const scheduleDetail =
-          recurring && nextBackoffDelayMs !== undefined
-            ? `Backoff schedule: ${scheduleSteps} cap (next probe in ${formatDurationCompact(nextBackoffDelayMs)}${nextRetryAt ? ` at ${nextRetryAt}` : ""}).`
-            : "One-shot trigger paused until manually re-run or updated (no automatic retries).";
-        const wakeMsg = [
-          `[Trigger "${trigger.id}" entered error backoff]`,
-          `Trigger "${trigger.id}" (${trigger.kind}, ${entry.source}) transitioned to pausedForErrors after ${nextStreak} consecutive error(s).`,
-          `Last error: ${truncateForPrompt(patch.error ?? "unknown error")}`,
-          scheduleDetail,
-          "Inspect the trigger script, config, or watch file, root-cause and fix the failure (plus sibling watchers for the same defect class), then verify or re-arm via `bot_trigger`.",
-        ].join("\n");
-        try {
-          this.deliver(wakeMsg);
-        } catch {
-          // Best-effort bot wake; UI toast and desktop alert already fired above.
+        let suppressFleetWake = false;
+        if (trigger.fleetLease && patch.fleetLeaseMetaPath) {
+          const leaseMeta = this.readFleetLeaseMeta(patch.fleetLeaseMetaPath);
+          if (
+            leaseMeta.lastBackoffAlertAt !== undefined &&
+            leaseMeta.lastBackoffAlertAt >= (leaseMeta.lastHealthyAt ?? 0)
+          ) {
+            suppressFleetWake = true;
+          }
+        }
+        if (!suppressFleetWake) {
+          const scheduleSteps = this.errorBackoffStepsMs
+            .map((ms) => formatDurationCompact(Math.max(triggerBaseIntervalMs(trigger), ms)))
+            .join(" -> ");
+          const scheduleDetail =
+            recurring && nextBackoffDelayMs !== undefined
+              ? `Backoff schedule: ${scheduleSteps} cap (next probe in ${formatDurationCompact(nextBackoffDelayMs)}${nextRetryAt ? ` at ${nextRetryAt}` : ""}).`
+              : "One-shot trigger paused until manually re-run or updated (no automatic retries).";
+          const wakeMsg = [
+            `[Trigger "${trigger.id}" entered error backoff]`,
+            `Trigger "${trigger.id}" (${trigger.kind}, ${entry.source}) transitioned to pausedForErrors after ${nextStreak} consecutive error(s).`,
+            `Last error: ${truncateForPrompt(patch.error ?? "unknown error")}`,
+            scheduleDetail,
+            "Inspect the trigger script, config, or watch file, root-cause and fix the failure (plus sibling watchers for the same defect class), then verify or re-arm via `bot_trigger`.",
+          ].join("\n");
+          let delivered = false;
+          try {
+            delivered = this.deliver(wakeMsg);
+          } catch {
+            // Best-effort bot wake; UI toast and desktop alert already fired above.
+          }
+          if (delivered && trigger.fleetLease && patch.fleetLeaseMetaPath) {
+            try {
+              this.updateFleetLeaseMeta(patch.fleetLeaseMetaPath, {
+                lastBackoffAlertAt: recordedNowMs,
+                lastBackoffAlertBotId: this.botId,
+              });
+            } catch {
+              // Best-effort lease metadata update while lease lock is held.
+            }
+          }
         }
       }
     } else if (recoveredFromBackoff) {
@@ -900,17 +933,46 @@ export class TriggerScheduler {
     return 55_000;
   }
 
-  private readFleetLeaseMeta(metaPath: string): { lastStartedAt?: number; lastCompletedAt?: number } {
+  private readFleetLeaseMeta(metaPath: string): FleetLeaseMeta {
     if (!existsSync(metaPath)) return {};
     try {
-      const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(readFileSync(metaPath, "utf8"));
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+      const rec = parsed as Record<string, unknown>;
       return {
-        ...(typeof parsed.lastStartedAt === "number" ? { lastStartedAt: parsed.lastStartedAt } : {}),
-        ...(typeof parsed.lastCompletedAt === "number" ? { lastCompletedAt: parsed.lastCompletedAt } : {}),
+        ...(typeof rec.holderBotId === "string" && rec.holderBotId.length > 0 ? { holderBotId: rec.holderBotId } : {}),
+        ...(typeof rec.lastStartedAt === "number" && Number.isFinite(rec.lastStartedAt)
+          ? { lastStartedAt: rec.lastStartedAt }
+          : {}),
+        ...(typeof rec.lastCompletedAt === "number" && Number.isFinite(rec.lastCompletedAt)
+          ? { lastCompletedAt: rec.lastCompletedAt }
+          : {}),
+        ...(typeof rec.lastHealthyAt === "number" && Number.isFinite(rec.lastHealthyAt)
+          ? { lastHealthyAt: rec.lastHealthyAt }
+          : {}),
+        ...(typeof rec.lastBackoffAlertAt === "number" && Number.isFinite(rec.lastBackoffAlertAt)
+          ? { lastBackoffAlertAt: rec.lastBackoffAlertAt }
+          : {}),
+        ...(typeof rec.lastBackoffAlertBotId === "string" && rec.lastBackoffAlertBotId.length > 0
+          ? { lastBackoffAlertBotId: rec.lastBackoffAlertBotId }
+          : {}),
       };
     } catch {
       return {};
     }
+  }
+
+  private updateFleetLeaseMeta(metaPath: string, patch: Partial<FleetLeaseMeta>): FleetLeaseMeta {
+    const existing = this.readFleetLeaseMeta(metaPath);
+    const next: FleetLeaseMeta = { ...existing };
+    if (patch.holderBotId !== undefined) next.holderBotId = patch.holderBotId;
+    if (patch.lastStartedAt !== undefined) next.lastStartedAt = patch.lastStartedAt;
+    if (patch.lastCompletedAt !== undefined) next.lastCompletedAt = patch.lastCompletedAt;
+    if (patch.lastHealthyAt !== undefined) next.lastHealthyAt = patch.lastHealthyAt;
+    if (patch.lastBackoffAlertAt !== undefined) next.lastBackoffAlertAt = patch.lastBackoffAlertAt;
+    if (patch.lastBackoffAlertBotId !== undefined) next.lastBackoffAlertBotId = patch.lastBackoffAlertBotId;
+    writeJsonAtomic(metaPath, next);
+    return next;
   }
 
   private async executeTrigger(
@@ -932,6 +994,7 @@ export class TriggerScheduler {
     let leaseMetaPath: string | undefined;
     let leaseHeld = false;
     let leaseRan = false;
+    let leaseHealthy = false;
     let deliveryFailed = false;
     const deliverNow = (text: string): boolean => {
       try {
@@ -940,6 +1003,18 @@ export class TriggerScheduler {
         deliveryFailed = true;
         throw err;
       }
+    };
+    const recordOutcome = (
+      record: TriggerRunRecord,
+      patch: Omit<Parameters<TriggerScheduler["recordHistory"]>[2], "fleetLeaseMetaPath">,
+    ) => {
+      if (leaseRan && !patch.error) {
+        leaseHealthy = true;
+      }
+      return this.recordHistory(entry, record, {
+        ...patch,
+        ...(leaseRan && leaseMetaPath ? { fleetLeaseMetaPath: leaseMetaPath } : {}),
+      });
     };
 
     try {
@@ -960,7 +1035,7 @@ export class TriggerScheduler {
             return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "fleet lease recent" };
           }
         }
-        writeJsonAtomic(leaseMetaPath, { holderBotId: this.botId, lastStartedAt: startedAt });
+        this.updateFleetLeaseMeta(leaseMetaPath, { holderBotId: this.botId, lastStartedAt: startedAt });
         leaseRan = true;
       }
 
@@ -1015,8 +1090,7 @@ export class TriggerScheduler {
               completedRunAt = trigger.runAt;
             }
           }
-          this.recordHistory(
-            entry,
+          recordOutcome(
             { at: atIso, outcome: "woke", durationMs: this.now() - startedAt },
             {
               clearError: true,
@@ -1040,8 +1114,7 @@ export class TriggerScheduler {
           }
           // Exit 1 means "quiet / condition false" ONLY in mode="exit"; in mode="changed" any non-zero exit is an error.
           if (mode === "exit" && res.exitCode === 1) {
-            this.recordHistory(
-              entry,
+            recordOutcome(
               { at: atIso, outcome: "skipped", detail: "exit 1", durationMs: this.now() - startedAt },
               { clearError: true, expectedStateStamp, initialPaused },
             );
@@ -1054,8 +1127,7 @@ export class TriggerScheduler {
           const trimmed = res.stdout.trim();
           if (mode === "changed") {
             if (!trimmed) {
-              this.recordHistory(
-                entry,
+              recordOutcome(
                 { at: atIso, outcome: "skipped", detail: "empty output", durationMs: this.now() - startedAt },
                 { lastHash: null, clearError: true, expectedStateStamp, initialPaused },
               );
@@ -1064,8 +1136,7 @@ export class TriggerScheduler {
             const hash = sha256(trimmed);
             const prevHash = this.store.readTriggerState(this.botId, trigger.id).lastHash;
             if (hash === prevHash) {
-              this.recordHistory(
-                entry,
+              recordOutcome(
                 { at: atIso, outcome: "skipped", detail: "unchanged", durationMs: this.now() - startedAt },
                 { clearError: true, expectedStateStamp, initialPaused },
               );
@@ -1078,8 +1149,7 @@ export class TriggerScheduler {
               // Do not advance lastHash if delivery did not succeed (session shut down in flight).
               return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "session closed before delivery" };
             }
-            this.recordHistory(
-              entry,
+            recordOutcome(
               { at: atIso, outcome: "woke", durationMs: this.now() - startedAt },
               { lastHash: hash, clearError: true, expectedStateStamp, initialPaused },
             );
@@ -1091,8 +1161,7 @@ export class TriggerScheduler {
           if (this.stopped || !deliverNow(msg)) {
             return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "session closed before delivery" };
           }
-          this.recordHistory(
-            entry,
+          recordOutcome(
             { at: atIso, outcome: "woke", durationMs: this.now() - startedAt },
             { clearError: true, expectedStateStamp, initialPaused },
           );
@@ -1204,8 +1273,7 @@ export class TriggerScheduler {
             if (deliverNow(wrapped)) deliveredCount++;
           }
           const outcome = deliveredCount > 0 ? "woke" : "skipped";
-          this.recordHistory(
-            entry,
+          recordOutcome(
             { at: atIso, outcome, durationMs: this.now() - startedAt },
             { clearError: true, scriptState: currentScriptState, expectedStateStamp, initialPaused },
           );
@@ -1222,8 +1290,7 @@ export class TriggerScheduler {
         return { triggerId: trigger.id, outcome: "skipped", emittedCount: 0, detail: "aborted on shutdown" };
       }
       const message = error instanceof Error ? error.message : String(error);
-      this.recordHistory(
-        entry,
+      recordOutcome(
         { at: atIso, outcome: "error", detail: message.slice(0, 300), durationMs: this.now() - startedAt },
         { error: message, deliveryFailed, expectedStateStamp, initialPaused },
       );
@@ -1232,10 +1299,12 @@ export class TriggerScheduler {
       if (leaseHeld && leaseLockPath) {
         if (leaseRan && leaseMetaPath && !this.stopped && !controller.signal.aborted) {
           try {
-            writeJsonAtomic(leaseMetaPath, {
+            const completedAt = this.now();
+            this.updateFleetLeaseMeta(leaseMetaPath, {
               holderBotId: this.botId,
               lastStartedAt: startedAt,
-              lastCompletedAt: this.now(),
+              lastCompletedAt: completedAt,
+              ...(leaseHealthy ? { lastHealthyAt: completedAt } : {}),
             });
           } catch {
             // Best-effort lease metadata update on release.
