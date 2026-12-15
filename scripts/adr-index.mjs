@@ -56,8 +56,25 @@ export function readRecords(adrDir) {
     });
 }
 
+function compareCodePoints(a, b) {
+  const ai = a[Symbol.iterator]();
+  const bi = b[Symbol.iterator]();
+  while (true) {
+    const an = ai.next();
+    const bn = bi.next();
+    if (an.done && bn.done) return 0;
+    if (an.done) return -1;
+    if (bn.done) return 1;
+    const diff = an.value.codePointAt(0) - bn.value.codePointAt(0);
+    if (diff !== 0) return diff;
+  }
+}
+
 export function buildIndex(records) {
-  const rows = records.map((record) => {
+  const ordered = [...records].sort(
+    (a, b) => compareCodePoints(a.title.toLowerCase(), b.title.toLowerCase()) || compareCodePoints(a.file, b.file),
+  );
+  const rows = ordered.map((record) => {
     if (!record.area) throw new Error(`${record.file}: no "## Area" — add the field rather than leaving the column empty`);
     const date = `${record.file.slice(0, 4)}-${record.file.slice(4, 6)}-${record.file.slice(6, 8)}`;
     const status = record.status ? linkTokens(record.status) : "—";
