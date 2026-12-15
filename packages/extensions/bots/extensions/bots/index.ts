@@ -20,12 +20,14 @@ import {
   evaluatePolicy,
   formatMcpToolName,
   formatRuleReason,
+  hasArgumentMatch,
   isMcpWrapperToolName,
   isProtectedRulesPath,
   loadEffectivePolicy,
   MCP_RUNTIME_TOOL_CALL_EVENT,
   MCP_TOOL_APPROVAL_REQUEST_EVENT,
   mcpToolCandidates,
+  type RuleDecision,
 } from "./rules.ts";
 import { botIdFromSessionFile, BotStore, normalizePath } from "./store.ts";
 import { registerBotTools } from "./tools.ts";
@@ -704,6 +706,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     toolLabel: string,
     argsSummary: string,
     ctx: ExtensionContext,
+    decision?: RuleDecision,
     signal?: AbortSignal,
   ): Promise<{ allowed: boolean; reason?: string }> => {
     const cfg = safeGetConfig(botId);
@@ -737,12 +740,23 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
     if (picked === "Allow once") {
       return { allowed: true };
     }
+    const notifyScopedGuardPreserved = () => {
+      if (decision?.matchedRule && hasArgumentMatch(decision.matchedRule)) {
+        notify(
+          "info",
+          `Saved unscoped allow for ${toolLabel}; argument-scoped ${decision.source} rule "${decision.matchedRule.id}" still applies to matching arguments.`,
+          ctx,
+        );
+      }
+    };
     if (picked === choices[1]) {
       store.addRule("bot", botId, { id: randomUUID().slice(0, 8), tool: toolLabel, effect: "allow", note: "Approved in prompt" });
+      notifyScopedGuardPreserved();
       return { allowed: true };
     }
     if (picked === choices[2]) {
       store.addRule("shared", undefined, { id: randomUUID().slice(0, 8), tool: toolLabel, effect: "allow", note: "Approved in prompt" });
+      notifyScopedGuardPreserved();
       return { allowed: true };
     }
     if (picked === choices[4]) {
@@ -815,7 +829,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
 
     const preview = stripControlChars(JSON.stringify(args ?? {})).slice(0, 180);
     const callSignal = "signal" in ctx && ctx.signal instanceof AbortSignal ? ctx.signal : undefined;
-    const approval = await promptToolApproval(activeBotId, toolName, preview, ctx, callSignal);
+    const approval = await promptToolApproval(activeBotId, toolName, preview, ctx, decision, callSignal);
     if (!approval.allowed) {
       return { block: true, reason: approval.reason ?? `Owner denied "${toolName}".` };
     }
@@ -875,7 +889,7 @@ export function activate(pi: ExtensionAPI, overrides: BotsOverrides = {}): void 
         return denyWith(`Tool "${canonical}" requires owner approval, but no UI context is available.`);
       }
       const preview = stripControlChars(JSON.stringify(req.args ?? {})).slice(0, 180);
-      const approval = await promptToolApproval(botId, canonical, preview, currentCtx, req.signal);
+      const approval = await promptToolApproval(botId, canonical, preview, currentCtx, decision, req.signal);
       if (approval.allowed) return "allow_once";
       return denyWith(approval.reason ?? `Owner denied "${canonical}".`);
     });

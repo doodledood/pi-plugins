@@ -41,6 +41,14 @@ export function isEffectWider(next: RuleEffect, prev: RuleEffect): boolean {
   return EFFECT_RANK[next] > EFFECT_RANK[prev];
 }
 
+export function isEffectStricter(next: RuleEffect, prev: RuleEffect): boolean {
+  return EFFECT_RANK[next] < EFFECT_RANK[prev];
+}
+
+export function hasArgumentMatch(rule: Pick<PolicyRule, "match">): boolean {
+  return Boolean(rule.match && rule.match !== "*");
+}
+
 export function globMatch(pattern: string, input: string): boolean {
   if (pattern === "*") return true;
   let regex = "^";
@@ -53,6 +61,93 @@ export function globMatch(pattern: string, input: string): boolean {
   }
   regex += "$";
   return new RegExp(regex).test(input);
+}
+
+/**
+ * Exact non-empty language intersection test for two `*`/`?` glob patterns.
+ * Returns true iff there exists at least one string matched by both `a` and `b`.
+ */
+export function globsOverlap(a: string, b: string): boolean {
+  if (a === "*" || b === "*") return true;
+  const n = a.length;
+  const m = b.length;
+  const memo = new Int8Array((n + 1) * (m + 1)); // 0 = unknown, 1 = false, 2 = true
+  const stride = m + 1;
+
+  const visit = (i: number, j: number): boolean => {
+    const key = i * stride + j;
+    const cached = memo[key]!;
+    if (cached !== 0) return cached === 2;
+    let res = false;
+    if (i === n && j === m) {
+      res = true;
+    } else if (i < n && a[i] === "*") {
+      res = visit(i + 1, j) || (j < m && visit(i, j + 1));
+    } else if (j < m && b[j] === "*") {
+      res = visit(i, j + 1) || (i < n && visit(i + 1, j));
+    } else if (i < n && j < m && (a[i] === "?" || b[j] === "?" || a[i] === b[j])) {
+      res = visit(i + 1, j + 1);
+    }
+    memo[key] = res ? 2 : 1;
+    return res;
+  };
+
+  return visit(0, 0);
+}
+
+function expandToolPatternAliases(pattern: string): string[] {
+  const out = [pattern];
+  const canonical = /^mcp:([^/*?]+)\/([^/*?]+)$/.exec(pattern);
+  if (canonical) {
+    const [, server, tool] = canonical;
+    out.push(tool!, `mcp__${server!}__${tool!}`);
+    return out;
+  }
+  const wrapped = /^mcp__([^_*?]+)__([^/*?]+)$/.exec(pattern);
+  if (wrapped) {
+    const [, server, tool] = wrapped;
+    out.push(`mcp:${server!}/${tool!}`, tool!);
+  }
+  return out;
+}
+
+/**
+ * Returns true if two rule `tool` globs can match the same tool call, including canonical
+ * `mcp:<server>/<tool>`, unprefixed `<tool>`, and `mcp__<server>__<tool>` alias forms.
+ */
+export function toolPatternsOverlap(patternA: string, patternB: string): boolean {
+  const aliasesA = expandToolPatternAliases(patternA);
+  const aliasesB = expandToolPatternAliases(patternB);
+  for (const a of aliasesA) {
+    for (const b of aliasesB) {
+      if (globsOverlap(a, b)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes the insertion index for `next` in an existing rule list so that unscoped `allow`/`ask`
+ * rules land AFTER any leading overlapping argument-scoped (`match`) stricter guards and BEFORE
+ * any overlapping unscoped stricter fallback rule. Argument-scoped rules and `deny` rules insert
+ * at index 0.
+ */
+export function findRuleInsertIndex(existingRules: readonly PolicyRule[], next: PolicyRule): number {
+  if (hasArgumentMatch(next) || next.effect === "deny") return 0;
+  let insertIdx = 0;
+  for (let i = 0; i < existingRules.length; i++) {
+    const cur = existingRules[i]!;
+    if (!toolPatternsOverlap(cur.tool, next.tool)) continue;
+    if (!isEffectStricter(cur.effect, next.effect)) continue;
+    if (hasArgumentMatch(cur)) {
+      insertIdx = i + 1;
+    } else {
+      // Stop before an overlapping unscoped stricter fallback (e.g. `mcp:service/* -> ask`)
+      // so the new unscoped allow/ask still takes effect for unguarded targets.
+      break;
+    }
+  }
+  return insertIdx;
 }
 
 export function extractMatchSubject(toolName: string, args: unknown): string {
@@ -107,20 +202,44 @@ export function evaluatePolicy(
   args: unknown,
   nowMs = Date.now(),
 ): RuleDecision {
-  for (const rule of policy.botRules.rules) {
-    if (isRuleExpired(rule, nowMs)) continue;
-    if (ruleMatchesCall(rule, candidateToolNames, args)) {
-      return { effect: rule.effect, source: "bot", matchedRule: rule };
-    }
-  }
+  const scopes: Array<{ source: "bot" | "shared"; rules: readonly PolicyRule[] }> = [
+    { source: "bot", rules: policy.botRules.rules },
+  ];
   if (policy.inheritSharedRules) {
-    for (const rule of policy.sharedRules.rules) {
+    scopes.push({ source: "shared", rules: policy.sharedRules.rules });
+  }
+
+  let unscopedMatch: RuleDecision | undefined;
+  for (const { source, rules } of scopes) {
+    for (const rule of rules) {
       if (isRuleExpired(rule, nowMs)) continue;
-      if (ruleMatchesCall(rule, candidateToolNames, args)) {
-        return { effect: rule.effect, source: "shared", matchedRule: rule };
+      if (!ruleMatchesCall(rule, candidateToolNames, args)) continue;
+
+      if (!unscopedMatch) {
+        // Argument-scoped rules and `deny` rules always win immediately on first match.
+        // An unscoped `allow` or `ask` never silently shadows a stricter argument-scoped
+        // guard below it (within the same scope or in inherited shared rules).
+        if (hasArgumentMatch(rule) || rule.effect === "deny") {
+          return { effect: rule.effect, source, matchedRule: rule };
+        }
+        unscopedMatch = { effect: rule.effect, source, matchedRule: rule };
+        continue;
+      }
+
+      if (hasArgumentMatch(rule)) {
+        // First matching argument-scoped rule below the unscoped match determines whether
+        // a stricter guard applies (preserving scoped `allow` exceptions placed ahead of
+        // scoped `ask`/`deny` guards while never letting a lower scoped `allow` weaken
+        // an unscoped `ask`).
+        if (isEffectStricter(rule.effect, unscopedMatch.effect)) {
+          return { effect: rule.effect, source, matchedRule: rule };
+        }
+        return unscopedMatch;
       }
     }
   }
+
+  if (unscopedMatch) return unscopedMatch;
   return { effect: policy.defaultEffect, source: "default" };
 }
 
@@ -185,9 +304,9 @@ export function sharedPolicySnapshot(shared: SharedRulesFile, nowMs = Date.now()
  * Classifies whether a `bot_rule` mutation widens permissions against the TARGET scope's policy
  * (requiring owner approval when the caller's `allowSelfRuleEdit` is false).
  *
- * Because `add` prepends (`unshift`) ahead of existing rules, adding `"allow"` always widens, and
- * adding `"ask"` widens whenever the target scope defaults to `"deny"` OR holds any `"deny"` rule
- * (closing both argument-scoped and wildcard `"*"` prepend bypasses).
+ * Adding `"allow"` always widens, and adding `"ask"` conservatively widens whenever the target
+ * scope defaults to `"deny"` OR holds any `"deny"` rule (closing both argument-scoped and
+ * wildcard `"*"` bypasses).
  */
 export function isRuleMutationWidening(
   target: PolicyTargetSnapshot | EffectivePolicy,

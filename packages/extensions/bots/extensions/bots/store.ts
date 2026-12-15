@@ -18,6 +18,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { nextCronTime, parseCronExpression } from "./cron.ts";
 import { BotLockManager, type LockDeps } from "./locks.ts";
 import { DEFAULT_SHARED_INSTRUCTIONS } from "./prompt.ts";
+import { findRuleInsertIndex } from "./rules.ts";
 import {
   assertNonEmptyString,
   assertOptionalBoolean,
@@ -812,14 +813,16 @@ export class BotStore {
     if (scope === "shared") {
       const shared = this.readSharedRules();
       shared.rules = shared.rules.filter((r) => !isRuleExpired(r, nowMs));
-      shared.rules.unshift(parsed);
+      const insertIdx = findRuleInsertIndex(shared.rules, parsed);
+      shared.rules.splice(insertIdx, 0, parsed);
       this.writeSharedRules(shared);
       return parsed;
     }
     if (!botId) throw new ValidationError("botId is required for bot-scoped rules.");
     const botRules = this.readBotRules(botId);
     botRules.rules = botRules.rules.filter((r) => !isRuleExpired(r, nowMs));
-    botRules.rules.unshift(parsed);
+    const insertIdx = findRuleInsertIndex(botRules.rules, parsed);
+    botRules.rules.splice(insertIdx, 0, parsed);
     this.writeBotRules(botId, botRules);
     return parsed;
   }

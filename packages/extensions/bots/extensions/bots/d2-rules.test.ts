@@ -343,3 +343,164 @@ test("allowSelfRuleEdit=false blocks direct rules.json write and gates widening;
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Always allow ("for this bot" and "for all bots") allows unguarded targets while keeping match-scoped ask/deny rules enforced', async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-d2-always-allow-"));
+  const agentDir = join(root, "agent");
+  const workspace = join(root, "proj");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+
+  const store = new BotStore(agentDir);
+  store.createBot({ id: "ops", name: "Ops", role: "Ops bot", cwd: workspace });
+  store.writeSharedRules({
+    schemaVersion: 1,
+    defaultEffect: "ask",
+    allowSelfRuleEdit: false,
+    rules: [
+      { id: "allow-self-dm", tool: "*slack_send_message", match: '*"channel_id":"D_SELF"*', effect: "allow" },
+      { id: "deny-ceo", tool: "*slack_send_message*", match: '*"channel_id":"D_CEO"*', effect: "deny", note: "Never DM CEO" },
+      { id: "ask-announce", tool: "*slack_send_message*", match: '*"channel_id":"C_ANN"*', effect: "ask", note: "Confirm announcements" },
+      { id: "ask-slack-other", tool: "*slack_send_message*", effect: "ask" },
+      { id: "deny-rm", tool: "bash", match: "*rm -rf*", effect: "deny", note: "No destructive rm" },
+    ],
+  });
+
+  // 1. "Always allow for this bot" (writes to ops/rules.json) against match-scoped rules in _shared/rules.json.
+  const executed: string[] = [];
+  const brokerDecisions: unknown[] = [];
+  let step = 0;
+  let selectIdx = 0;
+  const botChoiceHarness = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "ops").session,
+    extraExtensions: [makeFakeMcpAdapter(executed, brokerDecisions)],
+    ui: {
+      onSelect: (_title, options) => {
+        selectIdx++;
+        // Prompt 1 (C_TEAM slack send): Always allow for this bot.
+        if (selectIdx === 1) return options.find((o) => o === "Always allow for this bot");
+        // Prompt 2 (C_ANN slack send — MUST still prompt!): Deny!
+        if (selectIdx === 2) return options.find((o) => o === "Deny");
+        // Prompt 3 (bash git status): Always allow for this bot.
+        if (selectIdx === 3) return options.find((o) => o === "Always allow for this bot");
+        return options.find((o) => o === "Deny");
+      },
+    },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_TEAM", text: "1" } } };
+      if (step === 2) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_TEAM", text: "2" } } };
+      if (step === 3) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_ANN", text: "broadcast" } } };
+      if (step === 4) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "D_CEO", text: "secret" } } };
+      if (step === 5) return { kind: "tool", name: "bash", args: { command: "echo safe1" } };
+      if (step === 6) return { kind: "tool", name: "bash", args: { command: "echo safe2" } };
+      if (step === 7) return { kind: "tool", name: "bash", args: { command: "rm -rf /tmp/never" } };
+      return { kind: "text", text: "done" };
+    },
+  });
+
+  try {
+    await botChoiceHarness.prompt("Exercise Always allow for this bot");
+    // Only the two C_TEAM calls ran via slack_send_message; C_ANN prompted & was denied; D_CEO was hard-denied without prompting!
+    assert.deepEqual(executed, ["slack/slack_send_message", "slack/slack_send_message"]);
+    assert.equal(botChoiceHarness.selectCalls.length, 3, "prompts for: 1st C_TEAM, C_ANN (still guarded!), and 1st bash");
+    assert.match(botChoiceHarness.selectCalls[1]!.title, /C_ANN/, "match-scoped ask rule must still fire after Always allow");
+
+    const toolResults = (botChoiceHarness.calls.at(-1)!.context.messages as any[])
+      .filter((m) => m.role === "toolResult")
+      .map((m) => textOf(m.content));
+    assert.ok(toolResults.some((t) => t.includes("Never DM CEO")), "match-scoped deny rule on slack_send_message must still fire");
+    assert.ok(toolResults.some((t) => t.includes("No destructive rm")), "match-scoped deny rule on bash must still fire");
+  } finally {
+    await botChoiceHarness.dispose();
+  }
+
+  // 2. "Always allow for all bots" (writes to _shared/rules.json alongside existing match-scoped ask/deny rules).
+  store.writeBotRules("ops", { schemaVersion: 1, rules: [] });
+  executed.length = 0;
+  brokerDecisions.length = 0;
+  step = 0;
+  selectIdx = 0;
+  const sharedChoiceHarness = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "ops").session,
+    extraExtensions: [makeFakeMcpAdapter(executed, brokerDecisions)],
+    ui: {
+      onSelect: (_title, options) => {
+        selectIdx++;
+        if (selectIdx === 1) return options.find((o) => o === "Always allow for all bots");
+        return options.find((o) => o === "Deny");
+      },
+    },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_TEAM", text: "a" } } };
+      if (step === 2) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_TEAM", text: "b" } } };
+      if (step === 3) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_ANN", text: "broadcast" } } };
+      if (step === 4) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "D_CEO", text: "nope" } } };
+      return { kind: "text", text: "done" };
+    },
+  });
+
+  try {
+    await sharedChoiceHarness.prompt("Exercise Always allow for all bots");
+    assert.deepEqual(executed, ["slack/slack_send_message", "slack/slack_send_message"]);
+    assert.equal(sharedChoiceHarness.selectCalls.length, 2, "1st C_TEAM prompts once; 2nd C_TEAM allowed; C_ANN still prompts; D_CEO hard-denied");
+    assert.match(sharedChoiceHarness.selectCalls[1]!.title, /C_ANN/);
+
+    const sharedRules = store.readSharedRules().rules;
+    const allowIdx = sharedRules.findIndex((r) => r.tool === "mcp:slack/slack_send_message" && r.effect === "allow");
+    const denyCeoIdx = sharedRules.findIndex((r) => r.id === "deny-ceo");
+    const askAnnIdx = sharedRules.findIndex((r) => r.id === "ask-announce");
+    const askOtherIdx = sharedRules.findIndex((r) => r.id === "ask-slack-other");
+    assert.ok(allowIdx > denyCeoIdx && allowIdx > askAnnIdx, "persisted unscoped allow must sit after match-scoped deny/ask guards");
+    assert.ok(allowIdx < askOtherIdx, "persisted unscoped allow must sit before unscoped ask fallback");
+  } finally {
+    await sharedChoiceHarness.dispose();
+  }
+
+  // 3. Selecting "Always allow" directly on a prompt triggered by a match-scoped ask rule allows this
+  //    invocation, saves the unscoped allow, informs the user that the scoped rule still applies,
+  //    and continues prompting on subsequent calls matching that scoped rule!
+  store.writeBotRules("ops", { schemaVersion: 1, rules: [] });
+  executed.length = 0;
+  brokerDecisions.length = 0;
+  step = 0;
+  selectIdx = 0;
+  const scopedPromptHarness = await createBotHarness({
+    agentDir,
+    workspace,
+    sessionFile: getSingleBotPaths(agentDir, "ops").session,
+    extraExtensions: [makeFakeMcpAdapter(executed, brokerDecisions)],
+    ui: {
+      onSelect: (_title, options) => {
+        selectIdx++;
+        if (selectIdx === 1) return options.find((o) => o === "Always allow for this bot");
+        return options.find((o) => o === "Deny");
+      },
+    },
+    replies: () => {
+      step++;
+      if (step === 1) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_ANN", text: "first" } } };
+      if (step === 2) return { kind: "tool", name: "mcp", args: { server: "slack", tool: "slack_send_message", args: { channel_id: "C_ANN", text: "second" } } };
+      return { kind: "text", text: "done" };
+    },
+  });
+  try {
+    await scopedPromptHarness.prompt("Always allow on match-scoped ask");
+    assert.deepEqual(executed, ["slack/slack_send_message"], "1st C_ANN allowed once via prompt; 2nd C_ANN prompted again and denied");
+    assert.equal(scopedPromptHarness.selectCalls.length, 2, "match-scoped ask rule must keep prompting on subsequent matching calls");
+    assert.ok(
+      scopedPromptHarness.notices.some(
+        (n) => n.level === "info" && n.text.includes("ask-announce") && n.text.includes("still applies"),
+      ),
+      "informs user when Always allow is picked on an argument-scoped ask rule",
+    );
+  } finally {
+    await scopedPromptHarness.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

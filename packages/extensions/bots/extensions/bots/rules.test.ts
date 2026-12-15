@@ -5,12 +5,15 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   evaluatePolicy,
+  findRuleInsertIndex,
   formatMcpToolName,
   globMatch,
+  globsOverlap,
   isProtectedRulesPath,
   isRuleMutationWidening,
   loadEffectivePolicy,
   mcpToolCandidates,
+  toolPatternsOverlap,
 } from "./rules.ts";
 import { BotStore } from "./store.ts";
 
@@ -23,6 +26,29 @@ test("globMatch handles exact, *, ?, and regex special characters safely", () =>
   assert.equal(globMatch("git status*", "git status --short"), true);
   assert.equal(globMatch("a.b+c(1)?", "a.b+c(1)x"), true);
   assert.equal(globMatch("a.b+c(1)?", "axb+c(1)x"), false);
+
+  assert.equal(globsOverlap("mcp:slack/slack_send_message", "*slack_send_message*"), true);
+  assert.equal(globsOverlap("mcp:slack/*", "*slack_send_message"), true);
+  assert.equal(globsOverlap("mcp:slack/*", "mcp:github/*"), false);
+  assert.equal(globsOverlap("*a", "*b"), false);
+  assert.equal(globsOverlap("a?c", "ab?"), true);
+  assert.equal(globsOverlap("a?c", "a*d"), false);
+
+  assert.equal(toolPatternsOverlap("mcp:slack/slack_send_message", "slack_send_message"), true);
+  assert.equal(toolPatternsOverlap("mcp:slack/slack_send_message", "mcp__slack__slack_send_message"), true);
+  assert.equal(toolPatternsOverlap("mcp:slack/*", "bash"), false, "wildcard MCP tool must not falsely overlap unrelated built-in tool");
+  assert.equal(toolPatternsOverlap("mcp:slack/*", "mcp:github/create_pr"), false, "wildcard MCP server must not falsely overlap another MCP server");
+  assert.equal(
+    findRuleInsertIndex(
+      [
+        { id: "deny-bash", tool: "bash", match: "*rm -rf*", effect: "deny" },
+        { id: "ask-slack", tool: "*slack_send_message*", effect: "ask" },
+      ],
+      { id: "allow-slack", tool: "mcp:slack/slack_send_message", effect: "allow" },
+    ),
+    0,
+    "unrelated tool's scoped deny rule must not push unscoped allow past its own tool's unscoped ask rule",
+  );
 });
 
 test("rule precedence: bot rules > shared rules > defaultEffect (allow/ask/deny)", () => {
@@ -205,6 +231,173 @@ test("temporary rules with expiresAt stop matching after expiry, reject invalid 
     assert.deepEqual(
       remaining.map((r) => r.id),
       ["newer"],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("unscoped allow never shadows stricter match-scoped ask/deny rules (same scope, cross-scope, hand-ordered, and MCP aliases)", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-bots-rules-shadow-"));
+  try {
+    const agentDir = join(root, "agent");
+    const cwd = join(root, "proj");
+    mkdirSync(cwd, { recursive: true });
+    const store = new BotStore(agentDir);
+    store.createBot({ id: "ops", name: "Ops", role: "Ops", cwd });
+
+    // 1. Same-scope shared rules: adding unscoped allow places it AFTER overlapping match-scoped ask/deny
+    //    and BEFORE overlapping unscoped ask, keeping unrelated tools unaffected.
+    store.writeSharedRules({
+      schemaVersion: 1,
+      defaultEffect: "allow",
+      allowSelfRuleEdit: false,
+      rules: [
+        { id: "allow-self-dm", tool: "*slack_send_message", match: '*"channel_id":"D_SELF"*', effect: "allow" },
+        { id: "deny-ceo", tool: "*slack_send_message*", match: '*"channel_id":"D_CEO"*', effect: "deny" },
+        { id: "ask-announce", tool: "slack_send_message", match: '*"channel_id":"C_ANN"*', effect: "ask" },
+        { id: "ask-slack-other", tool: "*slack_send_message*", effect: "ask" },
+        { id: "deny-rm", tool: "bash", match: "*rm -rf*", effect: "deny" },
+      ],
+    });
+
+    store.addRule("shared", undefined, {
+      id: "always-allow-slack",
+      tool: "mcp:slack/slack_send_message",
+      effect: "allow",
+      note: "Approved in prompt",
+    });
+
+    const sharedIds = store.readSharedRules().rules.map((r) => r.id);
+    assert.deepEqual(
+      sharedIds,
+      ["allow-self-dm", "deny-ceo", "ask-announce", "always-allow-slack", "ask-slack-other", "deny-rm"],
+      "unscoped allow must land after overlapping match-scoped ask/deny guards and before unscoped ask fallback",
+    );
+
+    const pSame = loadEffectivePolicy(store, "ops");
+    const slackCands = mcpToolCandidates("slack", "slack_send_message");
+    assert.equal(evaluatePolicy(pSame, slackCands, { channel_id: "C_TEAM", text: "hi" }).effect, "allow");
+    assert.equal(evaluatePolicy(pSame, slackCands, { channel_id: "D_SELF", text: "hi" }).effect, "allow");
+    assert.equal(evaluatePolicy(pSame, slackCands, { channel_id: "C_ANN", text: "hi" }).effect, "ask");
+    assert.equal(evaluatePolicy(pSame, slackCands, { channel_id: "C_ANN", text: "hi" }).matchedRule?.id, "ask-announce");
+    assert.equal(evaluatePolicy(pSame, slackCands, { channel_id: "D_CEO", text: "hi" }).effect, "deny");
+    assert.equal(evaluatePolicy(pSame, slackCands, { channel_id: "D_CEO", text: "hi" }).matchedRule?.id, "deny-ceo");
+
+    // 2. Cross-scope: bot-level unscoped allow (e.g. "Always allow for this bot") MUST NOT shadow
+    //    match-scoped ask/deny rules in _shared/rules.json, while still allowing unguarded targets!
+    store.writeSharedRules({
+      schemaVersion: 1,
+      defaultEffect: "ask",
+      allowSelfRuleEdit: false,
+      rules: [
+        { id: "allow-safe-rm", tool: "bash", match: "rm -rf ./dist", effect: "allow" },
+        { id: "deny-rm", tool: "bash", match: "*rm -rf*", effect: "deny" },
+        { id: "ask-announce", tool: "*slack_send_message*", match: '*"channel_id":"C_ANN"*', effect: "ask" },
+        { id: "deny-ceo", tool: "*slack_send_message*", match: '*"channel_id":"D_CEO"*', effect: "deny" },
+        { id: "ask-slack-other", tool: "*slack_send_message*", effect: "ask" },
+      ],
+    });
+    store.writeBotRules("ops", { schemaVersion: 1, rules: [] });
+    store.addRule("bot", "ops", { id: "bot-allow-slack", tool: "mcp:slack/slack_send_message", effect: "allow" });
+    store.addRule("bot", "ops", { id: "bot-allow-bash", tool: "bash", effect: "allow" });
+
+    const pCross = loadEffectivePolicy(store, "ops");
+    // Unguarded targets allowed by bot unscoped allow (overriding shared unscoped ask & defaultEffect=ask).
+    assert.equal(evaluatePolicy(pCross, slackCands, { channel_id: "C_TEAM" }).effect, "allow");
+    assert.equal(evaluatePolicy(pCross, ["bash"], { command: "git status" }).effect, "allow");
+    // Shared match-scoped allow exception ordered ahead of shared match-scoped deny stays allowed!
+    assert.equal(evaluatePolicy(pCross, ["bash"], { command: "rm -rf ./dist" }).effect, "allow");
+    // Shared match-scoped ask/deny guards STILL fire!
+    assert.equal(evaluatePolicy(pCross, ["bash"], { command: "rm -rf /" }).effect, "deny");
+    assert.equal(evaluatePolicy(pCross, ["bash"], { command: "rm -rf /" }).matchedRule?.id, "deny-rm");
+    assert.equal(evaluatePolicy(pCross, slackCands, { channel_id: "C_ANN" }).effect, "ask");
+    assert.equal(evaluatePolicy(pCross, slackCands, { channel_id: "C_ANN" }).matchedRule?.id, "ask-announce");
+    assert.equal(evaluatePolicy(pCross, slackCands, { channel_id: "D_CEO" }).effect, "deny");
+    assert.equal(evaluatePolicy(pCross, slackCands, { channel_id: "D_CEO" }).matchedRule?.id, "deny-ceo");
+
+    // 3. Hand-edited / pre-existing file with unscoped allow (or match: "*") placed ABOVE match-scoped deny/ask
+    //    is STILL safely enforced at evaluation time!
+    store.writeBotRules("ops", {
+      schemaVersion: 1,
+      rules: [
+        { id: "hand-allow", tool: "mcp:slack/slack_send_message", effect: "allow" },
+        { id: "hand-star", tool: "bash", match: "*", effect: "allow" },
+        { id: "hand-ask", tool: "mcp:slack/slack_send_message", match: '*"channel_id":"C_PRIVATE"*', effect: "ask" },
+        { id: "hand-deny", tool: "bash", match: "*sudo*", effect: "deny" },
+      ],
+    });
+    const pHand = loadEffectivePolicy(store, "ops");
+    assert.equal(evaluatePolicy(pHand, slackCands, { channel_id: "C_PRIVATE" }).effect, "ask");
+    assert.equal(evaluatePolicy(pHand, slackCands, { channel_id: "C_OPEN" }).effect, "allow");
+    assert.equal(evaluatePolicy(pHand, ["bash"], { command: "sudo reboot" }).effect, "deny");
+    assert.equal(evaluatePolicy(pHand, ["bash"], { command: "echo ok" }).effect, "allow");
+
+    // 4. Negative security check: unscoped deny (e.g. "Always deny for this bot") MUST NOT be bypassed
+    //    by a lower match-scoped allow in _shared/rules.json, and unscoped ask must NOT be weakened by
+    //    a lower match-scoped allow either (while still yielding to a lower match-scoped deny!).
+    store.writeSharedRules({
+      schemaVersion: 1,
+      defaultEffect: "allow",
+      allowSelfRuleEdit: false,
+      rules: [
+        { id: "allow-self-dm", tool: "*slack_send_message", match: '*"channel_id":"D_SELF"*', effect: "allow" },
+        { id: "deny-ceo", tool: "*slack_send_message*", match: '*"channel_id":"D_CEO"*', effect: "deny" },
+      ],
+    });
+    store.writeBotRules("ops", {
+      schemaVersion: 1,
+      rules: [{ id: "deny-all-slack", tool: "mcp:slack/*", effect: "deny" }],
+    });
+    const pDeny = loadEffectivePolicy(store, "ops");
+    assert.equal(
+      evaluatePolicy(pDeny, slackCands, { channel_id: "D_SELF" }).effect,
+      "deny",
+      "bot unscoped deny must never be bypassed by a shared match-scoped allow",
+    );
+
+    store.writeBotRules("ops", {
+      schemaVersion: 1,
+      rules: [{ id: "ask-all-slack", tool: "mcp:slack/*", effect: "ask" }],
+    });
+    const pAsk = loadEffectivePolicy(store, "ops");
+    assert.equal(
+      evaluatePolicy(pAsk, slackCands, { channel_id: "D_SELF" }).effect,
+      "ask",
+      "bot unscoped ask must not be weakened to allow by a shared match-scoped allow",
+    );
+    assert.equal(
+      evaluatePolicy(pAsk, slackCands, { channel_id: "D_CEO" }).effect,
+      "deny",
+      "bot unscoped ask must not weaken a shared match-scoped deny",
+    );
+
+    // 5. Bot-level match-scoped allow (e.g. explicit thread opt-in) STILL overrides a shared match-scoped ask/deny!
+    store.writeSharedRules({
+      schemaVersion: 1,
+      defaultEffect: "allow",
+      allowSelfRuleEdit: false,
+      rules: [{ id: "ask-channel", tool: "*slack_send_message*", match: '*"channel_id":"C_TEAM"*', effect: "ask" }],
+    });
+    store.writeBotRules("ops", {
+      schemaVersion: 1,
+      rules: [
+        {
+          id: "opt-in-thread",
+          tool: "*slack_send_message*",
+          match: '*"channel_id":"C_TEAM"*"thread_ts":"111.222"*',
+          effect: "allow",
+        },
+      ],
+    });
+    const pScopedOverride = loadEffectivePolicy(store, "ops");
+    assert.equal(
+      evaluatePolicy(pScopedOverride, slackCands, { channel_id: "C_TEAM", thread_ts: "111.222" }).effect,
+      "allow",
+    );
+    assert.equal(
+      evaluatePolicy(pScopedOverride, slackCands, { channel_id: "C_TEAM", thread_ts: "999.000" }).effect,
+      "ask",
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
