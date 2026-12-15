@@ -1735,6 +1735,8 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
     assert.equal(entry.scriptPath.startsWith("/"), false, "portable shared trigger template uses relative scriptPath");
     assert.equal(existsSync(join(BOT_TEMPLATES_DIR, entry.scriptPath)), true, `missing ${entry.scriptPath}`);
   }
+  const selfDmTrigger = entries.find((e) => e.id === "slack-self-dm");
+  assert.equal(selfDmTrigger?.pauseAfterErrors, 20, "slack-self-dm (25s cadence) keeps ~8.3m transient-blip patience");
 
   const exampleJsonFiles = readdirSync(BOT_TEMPLATES_DIR).filter((f) => f.endsWith(".example.json")).sort();
   assert.deepEqual(exampleJsonFiles, [
