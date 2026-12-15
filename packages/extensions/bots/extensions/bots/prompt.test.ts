@@ -67,6 +67,10 @@ test("prompt snapshot includes base guidance, editable _shared/INSTRUCTIONS.md, 
     );
     assert.match(
       snap1.sectionText,
+      /\*\*Principles-first framing & fresh-context gate:\*\* Put every incoming message, question, spec, or checklist through repo principles[\s\S]*never answer point-by-point inside a wrong-layer premise[\s\S]*On decision forks only[\s\S]*stripping your own draft and framing[\s\S]*Skip on routine, reversible, or mechanical turns\./i,
+    );
+    assert.match(
+      snap1.sectionText,
       /never bake test\/QA modes into production domains, and treat stacked defensive guards or error codes on one flag as a signal to delete or relocate it — raising prior ADRs — rather than adding another guard/,
     );
     assert.match(
