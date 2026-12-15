@@ -91,6 +91,31 @@ const DEFAULT_USERNOTED_DB = join(homedir(), "Library", "Group Containers", "gro
 const SEEN_RETENTION_MS = 24 * 3600 * 1000;
 const BOT_PARTICIPATED_RETENTION_MS = 14 * 24 * 3600 * 1000;
 const SEARCH_OVERLAP_SEC = 60;
+const SLACK_POLL_CONCURRENCY = 5;
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  let fatal = null;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!fatal) {
+        const idx = nextIdx++;
+        if (idx >= items.length) return;
+        try {
+          results[idx] = await fn(items[idx], idx);
+        } catch (err) {
+          fatal ??= err;
+          return;
+        }
+      }
+    }),
+  );
+  if (fatal) throw fatal;
+  return results;
+}
 
 // ---------------------------------------------------------------------------
 // macOS Notification Center supplement (darwin only; no-op on non-macOS hosts)
@@ -841,35 +866,52 @@ export async function run(ctx, deps = {}) {
 
     const logRecords = [];
 
+    const pollConcurrency = typeof deps.concurrency === "number" ? deps.concurrency : SLACK_POLL_CONCURRENCY;
+
     if (state.tickCount % Math.max(1, Number(config.trackedThreadsPollEveryNTicks || 2)) === 0) {
-      for (const [tKey, info] of Object.entries(state.trackedThreads)) {
-        if (watchedSet.has(`${info.channelId}:*`) || watchedSet.has(tKey)) continue;
+      const threadsToPoll = Object.entries(state.trackedThreads).filter(
+        ([tKey, info]) => !watchedSet.has(`${info.channelId}:*`) && !watchedSet.has(tKey),
+      );
+      const threadResults = await mapWithConcurrency(threadsToPoll, pollConcurrency, async ([tKey, info]) => {
         try {
-          const msgs = parseThreadMessages(await ctx.mcp.call("slack_read_thread", { channel_id: info.channelId, message_ts: info.threadTs, oldest: info.lastTs, limit: 20, response_format: "detailed" }, "slack"));
-          let newestTs = info.lastTs;
-          for (const m of msgs) {
-            if (m.isParent) continue;
-            if (compareSlackTs(m.ts, newestTs) > 0) newestTs = m.ts;
-            if (compareSlackTs(m.ts, info.lastTs) <= 0) continue;
-            if (m.senderId === ownerId) {
-              const ck = makeConvKey(info.channelId, info.threadTs);
-              if (!state.myLastReplyByConv[ck] || compareSlackTs(m.ts, state.myLastReplyByConv[ck]) > 0) state.myLastReplyByConv[ck] = m.ts;
-              if (state.pendingDigests[ck] && compareSlackTs(m.ts, state.pendingDigests[ck].latestTs) > 0) delete state.pendingDigests[ck];
-              if (isRobotPrefixed(m.text)) state.botParticipatedThreads[ck] = nowMs;
-              continue;
-            }
-            pushCandidate({ channelId: info.channelId, channelName: info.channelName, rawChannelName: info.rawChannelName, isDm: false, participants: "", senderId: m.senderId, senderName: m.senderName, isBot: false, time: m.time, ts: m.ts, threadTs: info.threadTs, permalink: buildSlackPermalink(workspaceUrl, info.channelId, m.ts, info.threadTs), text: m.text, source: "mcp_tracked_thread" });
-          }
-          info.lastTs = newestTs;
-          info.updatedAtMs = Math.max(info.updatedAtMs, slackTsToMs(newestTs) || nowMs);
+          const raw = await ctx.mcp.call(
+            "slack_read_thread",
+            { channel_id: info.channelId, message_ts: info.threadTs, oldest: info.lastTs, limit: 20, response_format: "detailed" },
+            "slack",
+          );
+          return { ok: true, tKey, info, msgs: parseThreadMessages(raw) };
         } catch (err) {
+          if (ctx.signal?.aborted) throw err;
+          return { ok: false, tKey, info, err };
+        }
+      });
+      for (const res of threadResults) {
+        const { tKey, info } = res;
+        if (!res.ok) {
           logRecords.push({
             kind: "tracked_thread_error",
             loggedAt: new Date(nowMs).toISOString(),
             convKey: tKey,
-            error: String(err instanceof Error ? err.message : err).slice(0, 200),
+            error: String(res.err instanceof Error ? res.err.message : res.err).slice(0, 200),
           });
+          continue;
         }
+        let newestTs = info.lastTs;
+        for (const m of res.msgs) {
+          if (m.isParent) continue;
+          if (compareSlackTs(m.ts, newestTs) > 0) newestTs = m.ts;
+          if (compareSlackTs(m.ts, info.lastTs) <= 0) continue;
+          if (m.senderId === ownerId) {
+            const ck = makeConvKey(info.channelId, info.threadTs);
+            if (!state.myLastReplyByConv[ck] || compareSlackTs(m.ts, state.myLastReplyByConv[ck]) > 0) state.myLastReplyByConv[ck] = m.ts;
+            if (state.pendingDigests[ck] && compareSlackTs(m.ts, state.pendingDigests[ck].latestTs) > 0) delete state.pendingDigests[ck];
+            if (isRobotPrefixed(m.text)) state.botParticipatedThreads[ck] = nowMs;
+            continue;
+          }
+          pushCandidate({ channelId: info.channelId, channelName: info.channelName, rawChannelName: info.rawChannelName, isDm: false, participants: "", senderId: m.senderId, senderName: m.senderName, isBot: false, time: m.time, ts: m.ts, threadTs: info.threadTs, permalink: buildSlackPermalink(workspaceUrl, info.channelId, m.ts, info.threadTs), text: m.text, source: "mcp_tracked_thread" });
+        }
+        info.lastTs = newestTs;
+        info.updatedAtMs = Math.max(info.updatedAtMs, slackTsToMs(newestTs) || nowMs);
       }
     }
 
@@ -890,11 +932,18 @@ export async function run(ctx, deps = {}) {
 
     // Enrich empty-text DM hits (Block Kit integration DMs)
     const enriched = new Set();
+    const toEnrich = [];
     for (const ev of rawEvents) {
       if (ev.text || !ev.isDm || !ev.channelId.startsWith("D") || enriched.has(ev.channelId)) continue;
       enriched.add(ev.channelId);
-      const { msgs } = await fetchSlackContext(ctx.mcp, ev.channelId, "", 4);
-      const match = msgs.find((m) => m.ts === ev.ts) || msgs.at(-1);
+      toEnrich.push(ev);
+    }
+    const enrichedResults = await mapWithConcurrency(toEnrich, pollConcurrency, async (ev) => ({
+      ev,
+      fetched: await fetchSlackContext(ctx.mcp, ev.channelId, "", 4),
+    }));
+    for (const { ev, fetched } of enrichedResults) {
+      const match = fetched.msgs.find((m) => m.ts === ev.ts) || fetched.msgs.at(-1);
       if (match?.text) ev.text = match.text;
     }
 
@@ -956,15 +1005,19 @@ export async function run(ctx, deps = {}) {
       const prefetchedInfo = new Map();
       const burstsToTriage = [];
 
-      for (const burst of readyBursts) {
+      const prefetchedContexts = await mapWithConcurrency(readyBursts, pollConcurrency, async (burst) => {
         const shouldPrefetch =
           burst.hasHumanMessage &&
           burst.channelId &&
           !burst.channelId.startsWith("usernoted:") &&
           (burst.isDm || Boolean(burst.threadTs) || burst.botParticipated);
+        if (!shouldPrefetch) return { burst, fetched: null };
+        const fetched = await fetchSlackContext(ctx.mcp, burst.channelId, burst.threadTs, burst.threadTs ? 8 : 6);
+        return { burst, fetched };
+      });
 
-        if (shouldPrefetch) {
-          const fetched = await fetchSlackContext(ctx.mcp, burst.channelId, burst.threadTs, burst.threadTs ? 8 : 6);
+      for (const { burst, fetched } of prefetchedContexts) {
+        if (fetched) {
           const info = interpretFetchedContext(fetched, burst);
           prefetchedInfo.set(burst.convKey, info);
           burst.botParticipated = info.botParticipated;

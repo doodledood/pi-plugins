@@ -18,7 +18,7 @@
     "intervalMs": 120000,
     "scriptPath": "slack-watch.mjs",
     "enabled": true,
-    "timeoutMs": 75000,
+    "timeoutMs": 90000,
     "pauseAfterErrors": 5
   },
   {
@@ -53,7 +53,7 @@
     "intervalMs": 180000,
     "scriptPath": "pr-watch.mjs",
     "enabled": true,
-    "timeoutMs": 60000,
+    "timeoutMs": 120000,
     "pauseAfterErrors": 5
   }
 ]

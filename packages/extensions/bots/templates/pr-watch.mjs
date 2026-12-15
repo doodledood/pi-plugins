@@ -15,6 +15,56 @@ const PR_URL_RE = /github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/i;
 const DEFAULT_AUTO_UNSUBSCRIBE_ON = ["merged", "closed"];
 const RULES_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const ERROR_ALERT_THRESHOLD = 2;
+const PR_POLL_CONCURRENCY = 6;
+const GH_PR_VIEW_TIMEOUT_MS = 25_000;
+const GH_API_TIMEOUT_MS = 15_000;
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  let fatal = null;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!fatal) {
+        const idx = nextIdx++;
+        if (idx >= items.length) return;
+        try {
+          results[idx] = await fn(items[idx], idx);
+        } catch (err) {
+          fatal ??= err;
+          return;
+        }
+      }
+    }),
+  );
+  if (fatal) throw fatal;
+  return results;
+}
+
+export function formatExecError(cmdLabel, err, timeoutMs, signal) {
+  if (!err || typeof err !== "object") return new Error(`${cmdLabel} failed: ${String(err)}`);
+  const parts = [];
+  if (signal?.aborted || err.name === "AbortError" || err.code === "ABORT_ERR") {
+    parts.push("aborted");
+  } else if (err.killed && (err.signal || timeoutMs)) {
+    parts.push(`timed out after ${timeoutMs}ms${err.signal ? ` (${err.signal})` : ""}`);
+  } else if (err.code !== undefined && err.code !== null && err.code !== "") {
+    parts.push(`exit ${err.code}`);
+  } else if (err.signal) {
+    parts.push(`signal ${err.signal}`);
+  }
+  const stderr = typeof err.stderr === "string" ? err.stderr.replace(/\s+/g, " ").trim().slice(0, 300) : "";
+  const fallback = typeof err.message === "string" ? err.message.replace(/\s+/g, " ").trim().slice(0, 300) : String(err);
+  const detail = stderr || fallback;
+  const prefix = parts.length > 0 ? `${cmdLabel} failed (${parts.join(", ")})` : `${cmdLabel} failed`;
+  const formatted = new Error(detail ? `${prefix}: ${detail}` : prefix, { cause: err });
+  if (err.code !== undefined) formatted.code = err.code;
+  if (err.killed !== undefined) formatted.killed = err.killed;
+  if (err.signal !== undefined) formatted.signal = err.signal;
+  return formatted;
+}
 
 export const KNOWN_EVENTS = new Set([
   "merged",
@@ -49,7 +99,7 @@ export function findInvalidEvents(watch) {
 export async function defaultFetchRequiredChecks(repo, base, signal) {
   try {
     const { stdout } = await execFileAsync("gh", ["api", `repos/${repo}/rules/branches/${encodeURIComponent(base)}`], {
-      timeout: 15_000,
+      timeout: GH_API_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
       signal,
     });
@@ -73,7 +123,7 @@ export async function defaultFetchRequiredChecks(repo, base, signal) {
     const { stdout } = await execFileAsync(
       "gh",
       ["api", `repos/${repo}/branches/${encodeURIComponent(base)}/protection/required_status_checks`],
-      { timeout: 15_000, maxBuffer: 1024 * 1024, signal },
+      { timeout: GH_API_TIMEOUT_MS, maxBuffer: 1024 * 1024, signal },
     );
     const prot = JSON.parse(stdout || "{}");
     const contexts = [
@@ -329,19 +379,24 @@ function removeWatchesSafely(filePath, removeIds) {
 }
 
 async function defaultFetchPr(repo, number, signal) {
-  const { stdout } = await execFileAsync(
-    "gh",
-    [
-      "pr",
-      "view",
-      String(number),
-      "--repo",
-      repo,
-      "--json",
-      "number,title,state,reviewDecision,mergeable,mergeStateStatus,headRefOid,baseRefName,url,latestReviews,statusCheckRollup",
-    ],
-    { timeout: 25_000, maxBuffer: 4 * 1024 * 1024, signal },
-  );
+  let stdout;
+  try {
+    ({ stdout } = await execFileAsync(
+      "gh",
+      [
+        "pr",
+        "view",
+        String(number),
+        "--repo",
+        repo,
+        "--json",
+        "number,title,state,reviewDecision,mergeable,mergeStateStatus,headRefOid,baseRefName,url,latestReviews,statusCheckRollup",
+      ],
+      { timeout: GH_PR_VIEW_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, signal },
+    ));
+  } catch (err) {
+    throw formatExecError(`gh pr view ${repo}#${number}`, err, GH_PR_VIEW_TIMEOUT_MS, signal);
+  }
   return JSON.parse(stdout);
 }
 
@@ -440,7 +495,45 @@ export async function run(ctx, deps = {}) {
   const configWarnings = [];
   const fetchErrorAlerts = [];
 
-  for (const { watch, target } of active) {
+  const pollConcurrency = typeof deps.concurrency === "number" ? deps.concurrency : PR_POLL_CONCURRENCY;
+  const inFlightRules = new Map();
+  const resolveRequiredChecks = async (repo, base) => {
+    const cacheKey = `${repo}:${base}`;
+    const cached = rulesCache[cacheKey];
+    if (cached && Array.isArray(cached.checks) && nowMs - Number(cached.fetchedAtMs || 0) < RULES_CACHE_TTL_MS) {
+      return cached.checks;
+    }
+    if (!inFlightRules.has(cacheKey)) {
+      const pending = Promise.resolve()
+        .then(() => fetchRequiredChecks(repo, base, ctx.signal))
+        .then((checks) => {
+          rulesCache[cacheKey] = { checks, fetchedAtMs: nowMs };
+          return checks;
+        })
+        .finally(() => {
+          inFlightRules.delete(cacheKey);
+        });
+      inFlightRules.set(cacheKey, pending);
+    }
+    return inFlightRules.get(cacheKey);
+  };
+
+  const fetchedEntries = await mapWithConcurrency(active, pollConcurrency, async ({ watch, target }) => {
+    try {
+      const pr = await fetchPr(target.repo, target.number, ctx.signal);
+      let requiredChecks = Array.isArray(watch.requiredChecks) ? watch.requiredChecks : null;
+      if (requiredChecks === null && pr.baseRefName) {
+        requiredChecks = await resolveRequiredChecks(target.repo, pr.baseRefName);
+      }
+      return { ok: true, watch, target, pr, requiredChecks };
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      return { ok: false, watch, target, err };
+    }
+  });
+
+  for (const entry of fetchedEntries) {
+    const { watch, target } = entry;
     const invalidEvents = findInvalidEvents(watch);
     if (invalidEvents.length > 0) {
       const sig = invalidEvents.join(",");
@@ -456,24 +549,8 @@ export async function run(ctx, deps = {}) {
       ? prevSnapshots[target.id]
       : null;
 
-    let pr;
-    let requiredChecks;
-    try {
-      pr = await fetchPr(target.repo, target.number, ctx.signal);
-      requiredChecks = Array.isArray(watch.requiredChecks) ? watch.requiredChecks : null;
-      if (requiredChecks === null && pr.baseRefName) {
-        const cacheKey = `${target.repo}:${pr.baseRefName}`;
-        const cached = rulesCache[cacheKey];
-        if (cached && Array.isArray(cached.checks) && nowMs - Number(cached.fetchedAtMs || 0) < RULES_CACHE_TTL_MS) {
-          requiredChecks = cached.checks;
-        } else {
-          requiredChecks = await fetchRequiredChecks(target.repo, pr.baseRefName, ctx.signal);
-          rulesCache[cacheKey] = { checks: requiredChecks, fetchedAtMs: nowMs };
-        }
-      }
-    } catch (err) {
-      if (ctx.signal?.aborted) throw err;
-      const message = err instanceof Error ? err.message : String(err);
+    if (!entry.ok) {
+      const message = entry.err instanceof Error ? entry.err.message : String(entry.err);
       if (prev) nextSnapshots[target.id] = prev;
       const prevErr = prevWatchErrors[target.id];
       const count = Number(prevErr?.count || 0) + 1;
@@ -487,6 +564,8 @@ export async function run(ctx, deps = {}) {
       }
       continue;
     }
+
+    const { pr, requiredChecks } = entry;
     const curr = buildSnapshot(pr, requiredChecks || []);
 
     const events = detectEvents(prev, curr);

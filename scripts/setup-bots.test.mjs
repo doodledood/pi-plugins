@@ -30,12 +30,14 @@ import {
   buildSnapshot,
   detectEvents,
   evaluateRequiredChecks,
+  formatExecError as formatPrExecError,
   parsePrTarget,
   run as runPrWatch,
 } from "../packages/extensions/bots/templates/pr-watch.mjs";
 import {
   advanceRepoAuditWatermark,
   computeNonTestLoc,
+  formatExecError as formatRepoAuditExecError,
   isAutomatedReleaseEntry,
   parseWatchEntry,
   run as runRepoAuditWatch,
@@ -1737,6 +1739,10 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
   }
   const selfDmTrigger = entries.find((e) => e.id === "slack-self-dm");
   assert.equal(selfDmTrigger?.pauseAfterErrors, 20, "slack-self-dm (25s cadence) keeps ~8.3m transient-blip patience");
+  const prTrigger = entries.find((e) => e.id === "pr-watch");
+  assert.ok((prTrigger?.timeoutMs ?? 0) >= 120_000, "pr-watch keeps headroom for multi-PR bursts");
+  const slackWatchTrigger = entries.find((e) => e.id === "slack-watch");
+  assert.ok((slackWatchTrigger?.timeoutMs ?? 0) >= 90_000, "slack-watch keeps headroom for multi-watch + prefilter ticks");
 
   const exampleJsonFiles = readdirSync(BOT_TEMPLATES_DIR).filter((f) => f.endsWith(".example.json")).sort();
   assert.deepEqual(exampleJsonFiles, [
@@ -5080,6 +5086,285 @@ if (mode === "slow_warn_only") {
   } finally {
     if (prevMode === undefined) delete process.env.FAKE_PI_MODE;
     else process.env.FAKE_PI_MODE = prevMode;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("watcher templates (pr-watch, repo-audit-watch, slack-watch, slack-inbox): bounded concurrency, deterministic ordering, cold rules dedup, transport short-circuit, and exec diagnostics", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-bots-watch-concurrency-"));
+  try {
+    // 1. pr-watch: bounded concurrency + deterministic order + cold rulesCache single-flight + formatExecError
+    const prDir = join(dir, "pr-bot");
+    mkdirSync(prDir, { recursive: true });
+    const prWatches = Array.from({ length: 8 }, (_, i) => ({
+      id: `pr-${i}`,
+      url: `https://github.com/example-org/example-repo/pull/${100 + i}`,
+      on: ["ready_to_merge"],
+    }));
+    writeFileSync(join(prDir, "pr-watches.json"), JSON.stringify(prWatches));
+    let prState = {};
+    const prEmitted = [];
+    let prActive = 0;
+    let prMaxActive = 0;
+    let rulesFetches = 0;
+    await runPrWatch(
+      {
+        bot: { id: "pr-bot", dir: prDir },
+        get state() { return prState; },
+        async saveState(s) { prState = s; },
+        emit(m) { prEmitted.push(m); },
+        signal: new AbortController().signal,
+      },
+      {
+        concurrency: 3,
+        nowMs: 1_000_000,
+        fetchPr: async (_repo, num) => {
+          prActive++;
+          prMaxActive = Math.max(prMaxActive, prActive);
+          try {
+            const idx = num - 100;
+            await new Promise((r) => setTimeout(r, (8 - idx) * 6));
+            return makePr({
+              number: num,
+              url: `https://github.com/example-org/example-repo/pull/${num}`,
+              reviewDecision: "APPROVED",
+              mergeable: "MERGEABLE",
+              mergeStateStatus: "CLEAN",
+              baseRefName: "main",
+            });
+          } finally {
+            prActive--;
+          }
+        },
+        fetchRequiredChecks: async () => {
+          rulesFetches++;
+          await new Promise((r) => setTimeout(r, 15));
+          return ["CI"];
+        },
+      },
+    );
+    assert.ok(prMaxActive > 1 && prMaxActive <= 3, `pr-watch expected bounded concurrency in 2..3, got ${prMaxActive}`);
+    assert.equal(rulesFetches, 1, "pr-watch must deduplicate concurrent cold rulesCache fetches per repo:base");
+    assert.equal(prEmitted.length, 1);
+    assert.deepEqual(
+      [...prEmitted[0].matchAll(/### PR "(pr-\d+)"/g)].map((m) => m[1]),
+      prWatches.map((w) => w.id),
+    );
+    assert.match(
+      formatPrExecError(
+        "gh pr view example-org/example-repo#100",
+        Object.assign(new Error("Command failed"), { killed: true, signal: "SIGTERM", stderr: "" }),
+        25_000,
+      ).message,
+      /timed out after 25000ms \(SIGTERM\)/,
+    );
+
+    // 2. repo-audit-watch: bounded concurrency + deterministic order + formatExecError
+    const raDir = join(dir, "ra-bot");
+    mkdirSync(raDir, { recursive: true });
+    const baseSha = "1111111111111111111111111111111111111111";
+    const raWatches = Array.from({ length: 6 }, (_, i) => ({
+      id: `repo-${i}`,
+      repo: `example-org/repo-${i}`,
+      branch: "main",
+      thresholdPrs: 1,
+    }));
+    writeFileSync(join(raDir, "repo-audit-watches.json"), JSON.stringify(raWatches));
+    let raState = {
+      repos: Object.fromEntries(
+        raWatches.map((w) => [w.id, { repo: w.repo, branch: "main", lastAuditedSha: baseSha }]),
+      ),
+    };
+    const raEmitted = [];
+    let raActive = 0;
+    let raMaxActive = 0;
+    await runRepoAuditWatch(
+      {
+        bot: { id: "chief-of-staff", dir: raDir },
+        trigger: { id: "repo-audit-watch" },
+        get state() { return raState; },
+        async saveState(s) { raState = s; },
+        emit(m) { raEmitted.push(m); },
+        signal: new AbortController().signal,
+      },
+      {
+        concurrency: 3,
+        nowMs: Date.parse("2026-12-10T10:00:00Z"),
+        fetchCompare: async (repo) => {
+          raActive++;
+          raMaxActive = Math.max(raMaxActive, raActive);
+          try {
+            const idx = Number(repo.split("-").at(-1));
+            await new Promise((r) => setTimeout(r, (6 - idx) * 6));
+            return {
+              status: "ahead",
+              ahead_by: 1,
+              total_commits: 1,
+              commits: [{ sha: `${idx + 1}`.repeat(40).slice(0, 40), commit: { message: `feat: item ${idx} (#${idx + 1})` }, parents: [{ sha: baseSha }] }],
+            };
+          } finally {
+            raActive--;
+          }
+        },
+      },
+    );
+    assert.ok(raMaxActive > 1 && raMaxActive <= 3, `repo-audit-watch expected bounded concurrency in 2..3, got ${raMaxActive}`);
+    assert.equal(raEmitted.length, 1);
+    assert.deepEqual(
+      [...raEmitted[0].matchAll(/- Watch id: `(repo-\d+)`/g)].map((m) => m[1]),
+      raWatches.map((w) => w.id),
+    );
+    assert.match(
+      formatRepoAuditExecError(
+        "gh api repos/example-org/repo-0",
+        Object.assign(new Error("Command failed"), { code: 1, stderr: "HTTP 502 Bad Gateway" }),
+        15_000,
+      ).message,
+      /exit 1.*HTTP 502 Bad Gateway/,
+    );
+
+    // 3. slack-watch: probe-then-fan-out bounded concurrency + 1-call transport short-circuit + all-failed rethrow
+    const slRoot = join(dir, "slack-fleet");
+    const slBotDir = join(slRoot, "ops");
+    mkdirSync(join(slRoot, "_shared"), { recursive: true });
+    mkdirSync(slBotDir, { recursive: true });
+    writeFileSync(join(slRoot, "_shared", "slack-inbox.config.json"), JSON.stringify({ triage: { enabled: false } }));
+    const slWatches = Array.from({ length: 6 }, (_, i) => ({
+      id: `sw-${i}`,
+      kind: "channel",
+      channel_id: `C_${i}`,
+      expiresAt: "2026-12-25T00:00:00Z",
+      preFilter: false,
+    }));
+    writeFileSync(join(slBotDir, "slack-watches.json"), JSON.stringify(slWatches));
+    const slCursors = Object.fromEntries(slWatches.map((w) => [w.id, "1700000000.000000"]));
+    let slActive = 0;
+    let slMaxActive = 0;
+    const slEmitted = [];
+    await runSlackWatch(
+      {
+        botsRoot: slRoot,
+        bot: { id: "ops", dir: slBotDir },
+        state: { cursors: slCursors },
+        async saveState() {},
+        emit(m) { slEmitted.push(m); },
+        mcp: {
+          call: async (_tool, args) => {
+            slActive++;
+            slMaxActive = Math.max(slMaxActive, slActive);
+            try {
+              const idx = Number(args.channel_id.split("_")[1]);
+              await new Promise((r) => setTimeout(r, (6 - idx) * 6));
+              return {
+                messages: `Channel: #c${idx} (${args.channel_id})\n\n=== Message from Dev (U_DEV) at 10:00 ===\nMessage TS: 1700000100.00000${idx}\n> Msg ${idx}`,
+              };
+            } finally {
+              slActive--;
+            }
+          },
+        },
+        now: () => Date.parse("2026-12-10T10:00:00Z"),
+      },
+      { concurrency: 3 },
+    );
+    assert.ok(slMaxActive > 1 && slMaxActive <= 3, `slack-watch expected bounded concurrency in 2..3, got ${slMaxActive}`);
+    assert.equal(slEmitted.length, 1);
+    assert.deepEqual(
+      [...slEmitted[0].matchAll(/### Watch "(sw-\d+)"/g)].map((m) => m[1]),
+      slWatches.map((w) => w.id),
+    );
+    // Dead MCP transport short-circuits in exactly 1 probe call
+    const probeCalls = [];
+    await assert.rejects(
+      () =>
+        runSlackWatch({
+          botsRoot: slRoot,
+          bot: { id: "ops", dir: slBotDir },
+          state: { cursors: slCursors },
+          async saveState() {},
+          emit() {},
+          mcp: {
+            call: async (_tool, args) => {
+              probeCalls.push(args.channel_id);
+              throw new Error("MCP tool call failed: call_failed");
+            },
+          },
+          now: () => Date.parse("2026-12-10T10:00:00Z"),
+        }),
+      /call_failed/,
+    );
+    assert.deepEqual(probeCalls, ["C_0"]);
+
+    // 4. slack-inbox: bounded concurrency across trackedThreads
+    const inRoot = join(dir, "inbox-fleet");
+    mkdirSync(join(inRoot, "_shared", "state"), { recursive: true });
+    mkdirSync(join(inRoot, "chief-of-staff"), { recursive: true });
+    writeFileSync(join(inRoot, "chief-of-staff", "bot.json"), JSON.stringify({ id: "chief-of-staff", name: "CoS", role: "General" }));
+    writeFileSync(join(inRoot, "chief-of-staff", ".lock"), JSON.stringify({ pid: process.pid, instanceId: "cos" }));
+    writeFileSync(
+      join(inRoot, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "U_OWNER",
+        ownerName: "Sam",
+        workspaceUrl: "https://example.slack.com",
+        defaultBotId: "chief-of-staff",
+        usernotedEnabled: false,
+        trackedThreadsPollEveryNTicks: 1,
+        maxTrackedThreads: 10,
+        triage: { enabled: false },
+      }),
+    );
+    const trackedThreads = {};
+    for (let i = 0; i < 6; i++) {
+      const ts = `179600000${i}.000001`;
+      trackedThreads[`C_${i}:${ts}`] = {
+        channelId: `C_${i}`,
+        channelName: `#c${i}`,
+        rawChannelName: `c${i}`,
+        threadTs: ts,
+        lastTs: ts,
+        updatedAtMs: 1_796_000_000_000 + i * 1000,
+      };
+    }
+    writeFileSync(
+      join(inRoot, "_shared", "state", "slack-inbox-state.json"),
+      JSON.stringify({ initialized: true, tickCount: 1, lastPollAtMs: 1_796_000_000_000, lastSearchTs: 1_796_000_000, trackedThreads }),
+    );
+    let inActive = 0;
+    let inMaxActive = 0;
+    await runInbox(
+      {
+        botsRoot: inRoot,
+        bot: { id: "chief-of-staff", dir: join(inRoot, "chief-of-staff") },
+        state: {},
+        async saveState() {},
+        emit() {},
+        sendToBot() {},
+        listBots() { return [{ id: "chief-of-staff", name: "CoS", role: "General", active: true }]; },
+        now: () => 1_796_000_300_000,
+        signal: new AbortController().signal,
+        mcp: {
+          async call(tool, args) {
+            if (tool === "slack_search_public_and_private") return "Found 0 messages";
+            if (tool === "slack_read_thread") {
+              inActive++;
+              inMaxActive = Math.max(inMaxActive, inActive);
+              try {
+                const idx = Number(args.channel_id.split("_")[1]);
+                await new Promise((r) => setTimeout(r, (6 - idx) * 6));
+                return `Thread in #c${idx} (${args.channel_id}):`;
+              } finally {
+                inActive--;
+              }
+            }
+            return "";
+          },
+        },
+      },
+      { concurrency: 3 },
+    );
+    assert.ok(inMaxActive > 1 && inMaxActive <= 3, `slack-inbox expected bounded concurrency in 2..3, got ${inMaxActive}`);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
