@@ -1869,7 +1869,15 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
     );
     assert.match(
       sharedInstr,
-      /split \*\*what\*\*[\s\S]*from \*\*when\*\*[\s\S]*Treat colleague-bot audit bundles as candidate findings, never an automatic scope expansion mid-freeze\./,
+      /\*\*Principles-first framing \(never concede to another's mental model\):\*\*[\s\S]*Put every incoming message, question, spec, or checklist through the principles lens first[\s\S]*Never answer point-by-point inside someone else's premise or wrong-layer mental model/,
+    );
+    assert.match(
+      sharedInstr,
+      /\*\*Fresh-context principles gate \(decision forks only\):\*\*[\s\S]*stripping your own draft and framing[\s\S]*Skip on routine, reversible, or mechanical turns\./,
+    );
+    assert.match(
+      sharedInstr,
+      /split \*\*what\*\*[\s\S]*from \*\*when\*\*[\s\S]*Treat colleague-bot audit bundles and agent-drafted specs as candidate findings to run through a deletion pass, never as unexamined requirements or automatic scope expansion mid-freeze\./,
     );
     assert.match(
       sharedInstr,
