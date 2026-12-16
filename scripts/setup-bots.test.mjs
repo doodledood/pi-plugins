@@ -5801,3 +5801,339 @@ test("pr-watch evaluateRequiredChecks: duplicate check runs follow pending > pas
   assert.equal(finishedFail.requiredChecksFailed, true);
   assert.ok(detectEvents(inFlight, finishedFail).includes("ci_failed"));
 });
+
+test("slack-inbox & slack-watch & slack-self-dm: derive tickDeadlineMs from ctx.trigger.timeoutMs, cap polling/prefetch before triage reserve, and defer once on <15s budget before failing open", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-slack-budget-"));
+  try {
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    mkdirSync(join(dir, "chief-of-staff"), { recursive: true });
+    mkdirSync(join(dir, "backend-ops"), { recursive: true });
+    writeFileSync(join(dir, "chief-of-staff", "bot.json"), JSON.stringify({ id: "chief-of-staff", name: "CoS", role: "General" }));
+    writeFileSync(join(dir, "chief-of-staff", ".lock"), JSON.stringify({ pid: process.pid, instanceId: "cos" }));
+    writeFileSync(join(dir, "backend-ops", "bot.json"), JSON.stringify({ id: "backend-ops", name: "Backend Ops", role: "API services" }));
+    writeFileSync(join(dir, "backend-ops", ".lock"), JSON.stringify({ pid: process.pid, instanceId: "be" }));
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "UOWNER1",
+        ownerName: "Owner",
+        workspaceUrl: "https://example.slack.com",
+        selfDmChannelId: "DSELF1",
+        defaultBotId: "chief-of-staff",
+        usernotedEnabled: false,
+        trackedThreadsPollEveryNTicks: 1,
+        maxTrackedThreads: 10,
+        settleWindowMs: 0,
+        minPollIntervalMs: 0,
+        selfDmMinPollIntervalMs: 0,
+        triage: { enabled: true, model: "mock/small", thinking: "off", fallbackModels: [] },
+      }),
+    );
+
+    // 1. slack-inbox: trackedThreads caps at 40s reserve, optional prefetch caps at 25s reserve, triage still gets >=15s
+    {
+      const trackedThreads = {};
+      for (let i = 0; i < 6; i++) {
+        const ts = `179600000${i}.000001`;
+        trackedThreads[`C00${i}:${ts}`] = {
+          channelId: `C00${i}`,
+          channelName: `#c${i}`,
+          rawChannelName: `c${i}`,
+          threadTs: ts,
+          lastTs: ts,
+          updatedAtMs: 1_796_000_000_000 + i * 1000,
+        };
+      }
+      writeFileSync(
+        join(dir, "_shared", "state", "slack-inbox-state.json"),
+        JSON.stringify({
+          initialized: true,
+          tickCount: 1,
+          lastPollAtMs: 1_796_000_000_000,
+          lastSearchTs: 1_796_000_000,
+          trackedThreads,
+        }),
+      );
+
+      let wallClock = 1_000_000;
+      let threadReads = 0;
+      let dmContextReads = 0;
+      const seenTriageTimeouts = [];
+      const emitted = [];
+      const dmResp = `# Search Results for:
+## Messages (1 results)
+### Result 1 of 1
+Channel: DM (ID: DCAP1)
+Participants: Alice (ID: UALICE1), Owner (ID: UOWNER1)
+From: Alice (ID: UALICE1)
+Time: 10:00
+Message_ts: 1796000200.000001
+Permalink: [link](https://example.slack.com/archives/DCAP1/p1796000200000001)
+Text:
+> thanks!
+---`;
+
+      await runInbox(
+        {
+          botsRoot: dir,
+          bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+          trigger: { id: "slack-inbox", timeoutMs: 90_000 },
+          state: {},
+          async saveState() {},
+          emit: (m) => emitted.push(m),
+          listBots: () => [{ id: "chief-of-staff", name: "CoS", role: "General", active: true }],
+          now: () => 1_796_000_300_000,
+          signal: new AbortController().signal,
+          mcp: {
+            async call(tool, args) {
+              if (tool === "slack_search_public_and_private") return args.filters === "to:me" ? dmResp : "Found 0 messages";
+              if (tool === "slack_read_thread") {
+                threadReads++;
+                wallClock += 20_000;
+                return `Thread in ${args.channel_id}`;
+              }
+              if (tool === "slack_read_channel") {
+                dmContextReads++;
+                return "";
+              }
+              return "";
+            },
+          },
+        },
+        {
+          concurrency: 1,
+          wallNow: () => wallClock,
+          invoke: async ({ timeoutMs }) => {
+            seenTriageTimeouts.push(timeoutMs);
+            return {
+              text: JSON.stringify({
+                decisions: [{ convKey: "DCAP1:root", priority: "log", targetBot: "chief-of-staff", reason: "ack", hasActionRequest: false }],
+              }),
+              usage: { totalTokens: 20 },
+              model: "mock/small",
+              serviceTier: "standard",
+            };
+          },
+        },
+      );
+
+      assert.equal(threadReads, 3);
+      assert.equal(dmContextReads, 0);
+      assert.equal(seenTriageTimeouts.length, 1);
+      assert.ok(seenTriageTimeouts[0] >= 15_000);
+      assert.equal(emitted.length, 0);
+      const logs = readFileSync(join(dir, "_shared", "state", "slack-inbox.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.ok(logs.some((r) => r.kind === "tracked_threads_budget_capped" && r.skippedCount === 3));
+      assert.ok(logs.some((r) => r.kind === "context_prefetch_budget_capped"));
+    }
+
+    // 2. slack-inbox: <15s triage budget defers fresh bursts once, then fails open on second consecutive low-budget tick,
+    //    and ctx.trigger.timeoutMs (120s) flows into tickDeadlineMs cleanly
+    {
+      writeFileSync(
+        join(dir, "_shared", "state", "slack-inbox-state.json"),
+        JSON.stringify({
+          initialized: true,
+          tickCount: 1,
+          lastPollAtMs: 1_796_000_000_000,
+          lastSearchTs: 1_796_000_000,
+          trackedThreads: {},
+          pendingBursts: {},
+        }),
+      );
+      writeFileSync(join(dir, "_shared", "state", "slack-inbox.jsonl"), "");
+
+      let dmResp = `# Search Results for:
+## Messages (1 results)
+### Result 1 of 1
+Channel: DM (ID: DLOW1)
+Participants: Bob (ID: UBOB1), Owner (ID: UOWNER1)
+From: Bob (ID: UBOB1)
+Time: 10:05
+Message_ts: 1796000500.000001
+Permalink: [link](https://example.slack.com/archives/DLOW1/p1796000500000001)
+Text:
+> Quick release timing question
+---`;
+      let invokeCalls = 0;
+      const emitted = [];
+      const makeCtx = (nowMs, timeoutMs = 90_000) => ({
+        botsRoot: dir,
+        bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+        trigger: { id: "slack-inbox", timeoutMs },
+        state: {},
+        async saveState() {},
+        emit: (m) => emitted.push(m),
+        listBots: () => [{ id: "chief-of-staff", name: "CoS", role: "General", active: true }],
+        now: () => nowMs,
+        signal: new AbortController().signal,
+        mcp: {
+          async call(tool, args) {
+            if (tool === "slack_search_public_and_private") return args.filters === "to:me" ? dmResp : "Found 0 messages";
+            return "";
+          },
+        },
+      });
+
+      await runInbox(makeCtx(1_796_000_600_000), {
+        tickBudgetMs: 10_000,
+        invoke: async () => { invokeCalls++; throw new Error("unexpected"); },
+      });
+      assert.equal(invokeCalls, 0);
+      assert.equal(emitted.length, 0);
+      const deferredState = JSON.parse(readFileSync(join(dir, "_shared", "state", "slack-inbox-state.json"), "utf8"));
+      assert.equal(deferredState.pendingBursts["DLOW1:root"]?.budgetDeferred, true);
+      const deferLogs = readFileSync(join(dir, "_shared", "state", "slack-inbox.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.ok(deferLogs.some((r) => r.kind === "triage_deferred_low_budget" && r.convKeys?.includes("DLOW1:root")));
+
+      dmResp = "";
+      await runInbox(makeCtx(1_796_000_720_000), {
+        tickBudgetMs: 4_000,
+        invoke: async () => { invokeCalls++; throw new Error("unexpected"); },
+      });
+      assert.equal(emitted.length, 1);
+      assert.match(emitted[0], /Quick release timing question/);
+      const clearedState = JSON.parse(readFileSync(join(dir, "_shared", "state", "slack-inbox-state.json"), "utf8"));
+      assert.deepEqual(clearedState.pendingBursts, {});
+
+      // Verify 120_000ms trigger timeout survives 65s MCP poll without starving triage
+      let wallClock = 2_000_000;
+      const seenTimeouts = [];
+      dmResp = `# Search Results for:
+## Messages (1 results)
+### Result 1 of 1
+Channel: DM (ID: DTIMEOUT1)
+Participants: Cara (ID: UCARA1), Owner (ID: UOWNER1)
+From: Cara (ID: UCARA1)
+Time: 10:15
+Message_ts: 1796001100.000001
+Permalink: [link](https://example.slack.com/archives/DTIMEOUT1/p1796001100000001)
+Text:
+> ok thanks
+---`;
+      await runInbox(
+        {
+          ...makeCtx(1_796_001_200_000, 120_000),
+          mcp: {
+            async call(tool, args) {
+              if (tool === "slack_search_public_and_private") {
+                wallClock += 65_000 / 3;
+                return args.filters === "to:me" ? dmResp : "Found 0 messages";
+              }
+              return "";
+            },
+          },
+        },
+        {
+          wallNow: () => wallClock,
+          invoke: async ({ timeoutMs }) => {
+            seenTimeouts.push(timeoutMs);
+            return {
+              text: JSON.stringify({
+                decisions: [{ convKey: "DTIMEOUT1:root", priority: "log", targetBot: "chief-of-staff", reason: "ack", hasActionRequest: false }],
+              }),
+              usage: { totalTokens: 20 },
+              model: "mock/small",
+              serviceTier: "standard",
+            };
+          },
+        },
+      );
+      assert.deepEqual(seenTimeouts, [20_000]);
+    }
+
+    // 3. slack-watch: defers low-budget pre-filter once (preserving cursor), fails open on second tick, and respects ctx.trigger.timeoutMs
+    {
+      writeFileSync(
+        join(dir, "chief-of-staff", "slack-watches.json"),
+        JSON.stringify([
+          { id: "w-chat", kind: "channel", channel_id: "CCHAT1", expiresAt: "2099-01-01T00:00:00Z" },
+          { id: "w-bypass", kind: "channel", channel_id: "CBYP1", expiresAt: "2099-01-01T00:00:00Z", preFilter: false },
+        ]),
+      );
+      let swState = { cursors: { "w-chat": "1796734000.000000", "w-bypass": "1796734000.000000" } };
+      const swEmitted = [];
+      let swWall = 3_000_000;
+      const baseSwMcp = async (_tool, args) =>
+        args.channel_id === "CCHAT1"
+          ? { messages: `Channel: #chat (CCHAT1)\n\n=== Message from Dev (U1) at 10:00 ===\nMessage TS: 1796735000.000001\n> cool thanks` }
+          : { messages: `Channel: #byp (CBYP1)\n\n=== Message from Dev (U2) at 10:00 ===\nMessage TS: 1796735001.000001\n> urgent` };
+
+      await runSlackWatch(
+        {
+          botsRoot: dir,
+          bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+          trigger: { id: "slack-watch", timeoutMs: 90_000 },
+          get state() { return swState; },
+          async saveState(s) { swState = s; },
+          emit: (m) => swEmitted.push(m),
+          mcp: {
+            call: async (t, a) => {
+              const res = await baseSwMcp(t, a);
+              swWall += a.channel_id === "CCHAT1" ? 30_000 : 42_000;
+              return res;
+            },
+          },
+          now: () => Date.parse("2026-12-10T08:05:00Z"),
+        },
+        { wallNow: () => swWall, invoke: async () => { throw new Error("should not invoke on first low-budget defer"); } },
+      );
+      assert.equal(swEmitted.length, 1);
+      assert.match(swEmitted[0], /Watch "w-bypass"/);
+      assert.doesNotMatch(swEmitted[0], /Watch "w-chat"/);
+      assert.equal(swState.cursors["w-chat"], "1796734000.000000");
+      assert.ok(swState.budgetDeferredWatches?.["w-chat"]);
+
+      await runSlackWatch(
+        {
+          botsRoot: dir,
+          bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+          trigger: { id: "slack-watch", timeoutMs: 90_000 },
+          get state() { return swState; },
+          async saveState(s) { swState = s; },
+          emit: (m) => swEmitted.push(m),
+          mcp: { call: baseSwMcp },
+          now: () => Date.parse("2026-12-10T08:07:00Z"),
+        },
+        { tickBudgetMs: 4_000, invoke: async () => { throw new Error("should skip model when <5s"); } },
+      );
+      assert.equal(swEmitted.length, 2);
+      assert.match(swEmitted[1], /Watch "w-chat"/);
+      assert.equal(swState.cursors["w-chat"], "1796735000.000001");
+      assert.equal(swState.cursors["w-bypass"], "1796735001.000001");
+      assert.equal(swState.budgetDeferredWatches, undefined);
+    }
+
+    // 4. slack-self-dm: bounds routeWithFlash by tickDeadlineMs derived from ctx.trigger.timeoutMs
+    {
+      const dmEmitted = [];
+      let channelPayload = JSON.stringify({
+        messages: `Channel: DM (DSELF1)\n\n=== Message from Owner (UOWNER1) at 09:00 ===\nMessage TS: 1796900000.000001\n> init`,
+      });
+      const dmCtx = {
+        botsRoot: dir,
+        force: true,
+        bot: { id: "chief-of-staff", name: "CoS", dir: join(dir, "chief-of-staff") },
+        trigger: { id: "slack-self-dm", timeoutMs: 60_000 },
+        state: {},
+        saveState: async () => {},
+        emit: (m) => dmEmitted.push(m),
+        mcp: { call: async () => channelPayload },
+      };
+      await runSelfDm(dmCtx);
+
+      let dmInvoke = 0;
+      channelPayload = JSON.stringify({
+        messages: `Channel: DM (DSELF1)\n\n=== Message from Owner (UOWNER1) at 09:01 ===\nMessage TS: 1796900060.000001\n> hey bot check backend logs`,
+      });
+      await runSelfDm(dmCtx, {
+        tickBudgetMs: 3_000,
+        invoke: async () => { dmInvoke++; return { text: '{"targetBot":"backend-ops"}' }; },
+      });
+      assert.equal(dmInvoke, 0);
+      assert.equal(dmEmitted.length, 1);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

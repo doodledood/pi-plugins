@@ -624,6 +624,7 @@ export async function run(ctx) {
     manual: ctx.manual,
     force: ctx.force,
     botsRoot: ctx.botsRoot,
+    timeoutMs: ctx.trigger.timeoutMs,
   }));
 }\n`,
     "utf8",
@@ -635,6 +636,7 @@ export async function run(ctx) {
     kind: "script",
     enabled: true,
     intervalMs: 1_000,
+    timeoutMs: 95_000,
     scriptPath: entryPath,
   });
   store.saveBotConfig(cfg);
@@ -668,6 +670,7 @@ export async function run(ctx) {
       manual: false,
       force: false,
       botsRoot: store.paths().root,
+      timeoutMs: 95_000,
     });
 
     // 2. Manual runNow -> manual=true, force=true

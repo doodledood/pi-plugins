@@ -21,6 +21,7 @@ const {
   appendJsonlRolling,
   buildSlackPermalink,
   compareSlackTs,
+  computeTickDeadlineMs,
   deliverToBot,
   discoverBots,
   eventMatchesTargetSet,
@@ -29,6 +30,7 @@ const {
   extractThreadTsFromPermalink,
   fetchSlackContext,
   hasBotParticipated,
+  hasConfiguredTriageModel,
   isBotAuthoredText,
   isBotOnline,
   isBotSlackWatchHealthy,
@@ -39,6 +41,7 @@ const {
   loadMutedTargets,
   loadSlackConfig,
   makeConvKey,
+  MIN_FAIR_SHARE_MS,
   notifySlackWebhookSafe,
   parseChannelMessages,
   parseSearchResults,
@@ -92,6 +95,10 @@ const SEEN_RETENTION_MS = 24 * 3600 * 1000;
 const BOT_PARTICIPATED_RETENTION_MS = 14 * 24 * 3600 * 1000;
 const SEARCH_OVERLAP_SEC = 60;
 const SLACK_POLL_CONCURRENCY = 5;
+const TRACKED_THREADS_RESERVE_MS = 40_000;
+const PREFETCH_RESERVE_MS = 25_000;
+const POST_TRIAGE_CONTEXT_RESERVE_MS = 3_000;
+const MIN_TRIAGE_BUDGET_MS = MIN_FAIR_SHARE_MS;
 
 async function mapWithConcurrency(items, concurrency, fn) {
   if (items.length === 0) return [];
@@ -272,9 +279,7 @@ export async function triageWithFlash(bursts, bots, config, signal, deps = {}) {
   const defaultBotId = config.defaultBotId || "chief-of-staff";
   const validBotIds = new Set([...bots.map((b) => b.id), defaultBotId]);
   const totalBudgetMs = deps.totalBudgetMs ?? 50_000;
-  const hasConfiguredModel =
-    Boolean(String(config.triage?.model || "").trim()) ||
-    (Array.isArray(config.triage?.fallbackModels) && config.triage.fallbackModels.length > 0);
+  const hasConfiguredModel = hasConfiguredTriageModel(config);
   if (!config.triage?.enabled || bursts.length === 0 || (!hasConfiguredModel && typeof deps.invoke !== "function")) {
     return {
       decisions: buildFallbackDecisions(bursts, defaultBotId, config.triage?.enabled ? "triage unconfigured" : "triage disabled"),
@@ -295,6 +300,7 @@ export async function triageWithFlash(bursts, bots, config, signal, deps = {}) {
       totalBudgetMs,
       perAttemptMaxMs: deps.perAttemptMaxMs ?? 20_000,
       ...(typeof deps.invoke === "function" ? { invoke: deps.invoke } : {}),
+      ...(typeof deps.wallNow === "function" ? { now: deps.wallNow } : {}),
     });
     const decisions = parseFlashTriageOutput(text, bursts, validBotIds, defaultBotId);
     return decisions ? { decisions, usedFlash: true, usage } : { decisions: buildFallbackDecisions(bursts, defaultBotId, "triage unparseable JSON"), usedFlash: false, error: text.slice(0, 200) };
@@ -457,9 +463,7 @@ export async function summarizeAndRenderDigest(items, config, signal, deps = {})
   let usedFlash = false;
   let error = "";
   const totalBudgetMs = deps.totalBudgetMs ?? 35_000;
-  const hasConfiguredModel =
-    Boolean(String(config.triage?.model || "").trim()) ||
-    (Array.isArray(config.triage?.fallbackModels) && config.triage.fallbackModels.length > 0);
+  const hasConfiguredModel = hasConfiguredTriageModel(config);
   if (config.triage?.enabled && items.length > 0 && totalBudgetMs >= 5_000 && (hasConfiguredModel || typeof deps.invoke === "function")) {
     const { sysPrompt, userPrompt } = buildDigestSummaryPrompt(items, config);
     try {
@@ -472,6 +476,7 @@ export async function summarizeAndRenderDigest(items, config, signal, deps = {})
         totalBudgetMs,
         perAttemptMaxMs: deps.perAttemptMaxMs ?? 18_000,
         ...(typeof deps.invoke === "function" ? { invoke: deps.invoke } : {}),
+        ...(typeof deps.wallNow === "function" ? { now: deps.wallNow } : {}),
       });
       summaryMap = parseDigestSummaryOutput(text);
       if (summaryMap) {
@@ -486,7 +491,7 @@ export async function summarizeAndRenderDigest(items, config, signal, deps = {})
   return { message: renderDigestMessage(items, summaryMap, config), usedFlash, ...(error ? { error } : {}) };
 }
 
-async function filterAnsweredDigestItems(items, { state, search, mcp, ownerId, workspaceUrl, nowMs, tickDeadlineMs = 0 }) {
+async function filterAnsweredDigestItems(items, { state, search, mcp, ownerId, workspaceUrl, nowMs, tickDeadlineMs = 0, wallNow = Date.now }) {
   const dropped = [];
   const afterState = [];
 
@@ -500,7 +505,7 @@ async function filterAnsweredDigestItems(items, { state, search, mcp, ownerId, w
   }
   if (afterState.length === 0) return { surviving: [], dropped };
 
-  const hasBudget = () => !tickDeadlineMs || Date.now() < tickDeadlineMs - 12_000;
+  const hasBudget = () => !tickDeadlineMs || wallNow() < tickDeadlineMs - 12_000;
 
   // Quick batched live from:<@ownerId> check since the earliest queued item.
   if (hasBudget()) {
@@ -625,7 +630,7 @@ function classifyStage2Status(ev, { mutedSet, watchedSet, myReply, noiseCheck })
   return "queued";
 }
 
-async function flushPendingDigest({ botsRoot, state, statePath, config, ctx, deps, search, ownerId, workspaceUrl, nowMs, tickDeadlineMs, logRecords, deliveries }) {
+async function flushPendingDigest({ botsRoot, state, statePath, config, ctx, deps, search, ownerId, workspaceUrl, nowMs, tickDeadlineMs, wallNow = Date.now, logRecords, deliveries }) {
   if (
     !isDigestFlushDue({
       nowMs,
@@ -646,6 +651,7 @@ async function flushPendingDigest({ botsRoot, state, statePath, config, ctx, dep
     workspaceUrl,
     nowMs,
     tickDeadlineMs,
+    wallNow,
   });
   for (const d of dropped) {
     delete state.pendingDigests[d.item.convKey];
@@ -653,7 +659,7 @@ async function flushPendingDigest({ botsRoot, state, statePath, config, ctx, dep
   }
   if (surviving.length === 0) return;
 
-  const remainingBudgetMs = Math.max(0, Math.min(35_000, tickDeadlineMs - Date.now()));
+  const remainingBudgetMs = Math.max(0, Math.min(35_000, tickDeadlineMs - wallNow()));
   const digest = await summarizeAndRenderDigest(surviving, config, ctx.signal, {
     ...deps,
     totalBudgetMs: remainingBudgetMs,
@@ -708,7 +714,8 @@ export async function run(ctx, deps = {}) {
   const replyPolicyMode = resolveReplyPolicyMode(config.replyPolicyMode);
   const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
   const nowSec = Math.floor(nowMs / 1000);
-  const tickDeadlineMs = Date.now() + 70_000;
+  const wallNow = typeof deps.wallNow === "function" ? deps.wallNow : Date.now;
+  const tickDeadlineMs = computeTickDeadlineMs(ctx, deps, 90_000);
   const isManual = Boolean(ctx.force || ctx.manual);
 
   if (!acquirePollLease(lockPath, ctx.bot.id, nowMs)) return;
@@ -827,7 +834,7 @@ export async function run(ctx, deps = {}) {
       } else {
         let targetBotId = wake.explicitBotId;
         if (!targetBotId) {
-          const takeoverBudgetMs = Math.max(0, Math.min(35_000, tickDeadlineMs - Date.now()));
+          const takeoverBudgetMs = Math.max(0, Math.min(35_000, tickDeadlineMs - wallNow()));
           const r = await triageWithFlash([{ convKey, channelName: item.channelName, isDm: item.isDm, botParticipated: false, hasHumanMessage: true, messages: [{ source: "owner_in_channel", senderName: ownerName, isBot: false, text: wake.body || item.text }] }], bots, config, ctx.signal, { ...deps, totalBudgetMs: takeoverBudgetMs });
           targetBotId = r.decisions?.[0]?.targetBot || config.defaultBotId || "chief-of-staff";
         }
@@ -873,6 +880,9 @@ export async function run(ctx, deps = {}) {
         ([tKey, info]) => !watchedSet.has(`${info.channelId}:*`) && !watchedSet.has(tKey),
       );
       const threadResults = await mapWithConcurrency(threadsToPoll, pollConcurrency, async ([tKey, info]) => {
+        if (tickDeadlineMs - wallNow() < TRACKED_THREADS_RESERVE_MS) {
+          return { skippedBudget: true, tKey, info };
+        }
         try {
           const raw = await ctx.mcp.call(
             "slack_read_thread",
@@ -885,7 +895,12 @@ export async function run(ctx, deps = {}) {
           return { ok: false, tKey, info, err };
         }
       });
+      let skippedTrackedCount = 0;
       for (const res of threadResults) {
+        if (res.skippedBudget) {
+          skippedTrackedCount++;
+          continue;
+        }
         const { tKey, info } = res;
         if (!res.ok) {
           logRecords.push({
@@ -913,6 +928,16 @@ export async function run(ctx, deps = {}) {
         info.lastTs = newestTs;
         info.updatedAtMs = Math.max(info.updatedAtMs, slackTsToMs(newestTs) || nowMs);
       }
+      if (skippedTrackedCount > 0) {
+        logRecords.push({
+          kind: "tracked_threads_budget_capped",
+          loggedAt: new Date(nowMs).toISOString(),
+          polledCount: threadsToPoll.length - skippedTrackedCount,
+          skippedCount: skippedTrackedCount,
+          totalCount: threadsToPoll.length,
+          remainingMs: Math.max(0, Math.floor(tickDeadlineMs - wallNow())),
+        });
+      }
     }
 
     if (config.usernotedEnabled) {
@@ -938,11 +963,17 @@ export async function run(ctx, deps = {}) {
       enriched.add(ev.channelId);
       toEnrich.push(ev);
     }
-    const enrichedResults = await mapWithConcurrency(toEnrich, pollConcurrency, async (ev) => ({
-      ev,
-      fetched: await fetchSlackContext(ctx.mcp, ev.channelId, "", 4),
-    }));
+    const enrichedResults = await mapWithConcurrency(toEnrich, Math.min(pollConcurrency, 3), async (ev) => {
+      if (tickDeadlineMs - wallNow() < PREFETCH_RESERVE_MS) {
+        return { ev, fetched: null };
+      }
+      return {
+        ev,
+        fetched: await fetchSlackContext(ctx.mcp, ev.channelId, "", 4),
+      };
+    });
     for (const { ev, fetched } of enrichedResults) {
+      if (!fetched) continue;
       const match = fetched.msgs.find((m) => m.ts === ev.ts) || fetched.msgs.at(-1);
       if (match?.text) ev.text = match.text;
     }
@@ -981,7 +1012,7 @@ export async function run(ctx, deps = {}) {
       }
       burst.urgent = isImmediateUrgent(burst, config) || Boolean(burst.brokeThroughAlert);
       burst.botParticipated = Boolean(state.botParticipatedThreads[convKey]);
-      if (burst.urgent || nowMs - burst.lastEventAtMs >= (config.settleWindowMs ?? 120_000) || nowMs - burst.firstEventAtMs >= (config.maxBurstWaitMs ?? 300_000)) {
+      if (burst.urgent || burst.budgetDeferred || nowMs - burst.lastEventAtMs >= (config.settleWindowMs ?? 120_000) || nowMs - burst.firstEventAtMs >= (config.maxBurstWaitMs ?? 300_000)) {
         readyBursts.push(burst);
         delete state.pendingBursts[convKey];
       }
@@ -1005,16 +1036,29 @@ export async function run(ctx, deps = {}) {
       const prefetchedInfo = new Map();
       const burstsToTriage = [];
 
-      const prefetchedContexts = await mapWithConcurrency(readyBursts, pollConcurrency, async (burst) => {
+      let skippedPrefetchCount = 0;
+      const prefetchedContexts = await mapWithConcurrency(readyBursts, Math.min(pollConcurrency, 3), async (burst) => {
         const shouldPrefetch =
           burst.hasHumanMessage &&
           burst.channelId &&
           !burst.channelId.startsWith("usernoted:") &&
           (burst.isDm || Boolean(burst.threadTs) || burst.botParticipated);
         if (!shouldPrefetch) return { burst, fetched: null };
+        if (tickDeadlineMs - wallNow() < PREFETCH_RESERVE_MS) {
+          skippedPrefetchCount++;
+          return { burst, fetched: null };
+        }
         const fetched = await fetchSlackContext(ctx.mcp, burst.channelId, burst.threadTs, burst.threadTs ? 8 : 6);
         return { burst, fetched };
       });
+      if (skippedPrefetchCount > 0) {
+        logRecords.push({
+          kind: "context_prefetch_budget_capped",
+          loggedAt: new Date(nowMs).toISOString(),
+          skippedCount: skippedPrefetchCount,
+          remainingMs: Math.max(0, Math.floor(tickDeadlineMs - wallNow())),
+        });
+      }
 
       for (const { burst, fetched } of prefetchedContexts) {
         if (fetched) {
@@ -1031,56 +1075,87 @@ export async function run(ctx, deps = {}) {
       }
 
       if (burstsToTriage.length > 0) {
-        const triageBudgetMs = Math.max(0, Math.min(50_000, tickDeadlineMs - Date.now()));
-        const triage = await triageWithFlash(burstsToTriage, bots, config, ctx.signal, {
-          ...deps,
-          totalBudgetMs: triageBudgetMs,
-        });
-        // Sticky routing: a thread already routed to a bot stays with that bot, so one conversation never pings two bots.
-        state.routeByConv = state.routeByConv || {};
-        for (const d of triage.decisions) {
-          const prev = state.routeByConv[d.convKey];
-          if (prev && bots.some((b) => b.id === prev.bot) && !d.convKey.endsWith(":root")) d.targetBot = prev.bot;
-          if (d.priority === "now" || d.priority === "digest") state.routeByConv[d.convKey] = { bot: d.targetBot, atMs: nowMs };
-        }
-        const decisionMap = new Map(triage.decisions.map((d) => [d.convKey, d]));
-
-        for (const burst of burstsToTriage) {
-          const decision = decisionMap.get(burst.convKey) || { convKey: burst.convKey, priority: "log", targetBot: config.defaultBotId || "chief-of-staff", reason: "default", hasActionRequest: false };
-          logRecords.push({ kind: "triage", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, channelName: burst.channelName, messageCount: burst.messages.length, ...decision, usedFlash: triage.usedFlash, ...(triage.error ? { flashError: triage.error } : {}) });
-
-          if (decision.priority === "digest") {
-            upsertPendingDigest(state.pendingDigests, burst, decision, nowMs);
-            continue;
+        const triageBudgetMs = Math.max(0, Math.min(50_000, tickDeadlineMs - wallNow()));
+        const triageActive =
+          Boolean(config.triage?.enabled) && (hasConfiguredTriageModel(config) || typeof deps.invoke === "function");
+        let activeBursts = burstsToTriage;
+        if (triageActive && triageBudgetMs < MIN_TRIAGE_BUDGET_MS) {
+          const deferrable = [];
+          const mustAttemptNow = [];
+          for (const burst of burstsToTriage) {
+            if (burst.budgetDeferred) mustAttemptNow.push(burst);
+            else deferrable.push(burst);
           }
-          if (decision.priority !== "now") continue;
-
-          delete state.pendingDigests[burst.convKey];
-
-          let info = prefetchedInfo.get(burst.convKey);
-          if (!info && burst.channelId && !burst.channelId.startsWith("usernoted:")) {
-            const fetched = await fetchSlackContext(ctx.mcp, burst.channelId, burst.threadTs, burst.threadTs ? 8 : 6);
-            info = interpretFetchedContext(fetched, burst);
+          if (deferrable.length > 0) {
+            for (const burst of deferrable) {
+              const requeued = { ...burst, budgetDeferred: true };
+              delete requeued.recentContext;
+              state.pendingBursts[burst.convKey] = requeued;
+            }
+            logRecords.push({
+              kind: "triage_deferred_low_budget",
+              loggedAt: new Date(nowMs).toISOString(),
+              triageBudgetMs: Math.floor(triageBudgetMs),
+              minTriageBudgetMs: MIN_TRIAGE_BUDGET_MS,
+              deferredCount: deferrable.length,
+              mustAttemptCount: mustAttemptNow.length,
+              convKeys: deferrable.map((b) => b.convKey),
+            });
           }
-          const contextText = info?.contextText || "";
-          const botParticipated = info ? info.botParticipated : Boolean(burst.botParticipated || state.botParticipatedThreads[burst.convKey]);
-          if (info?.ownerRepliedLive) {
-            logRecords.push({ kind: "burst_dropped", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, reason: "owner_replied_confirmed_in_context" });
-            continue;
-          }
-          const bucket = nowBatchesByBot.get(decision.targetBot) || [];
-          bucket.push({ convKey: burst.convKey, formatted: formatNowNotification({ burst, decision, contextText, botParticipated, ownerName, replyPolicyMode }) });
-          nowBatchesByBot.set(decision.targetBot, bucket);
+          activeBursts = mustAttemptNow;
         }
 
-        for (const [targetBotId, entries] of nowBatchesByBot.entries()) {
-          deliveries.push({ convKeys: entries.map((e) => e.convKey), ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: entries.map((e) => e.formatted).join("\n\n---\n\n"), priority: "now", nowMs }) });
+        if (activeBursts.length > 0) {
+          const triage = await triageWithFlash(activeBursts, bots, config, ctx.signal, {
+            ...deps,
+            totalBudgetMs: triageBudgetMs,
+          });
+          // Sticky routing: a thread already routed to a bot stays with that bot, so one conversation never pings two bots.
+          state.routeByConv = state.routeByConv || {};
+          for (const d of triage.decisions) {
+            const prev = state.routeByConv[d.convKey];
+            if (prev && bots.some((b) => b.id === prev.bot) && !d.convKey.endsWith(":root")) d.targetBot = prev.bot;
+            if (d.priority === "now" || d.priority === "digest") state.routeByConv[d.convKey] = { bot: d.targetBot, atMs: nowMs };
+          }
+          const decisionMap = new Map(triage.decisions.map((d) => [d.convKey, d]));
+
+          for (const burst of activeBursts) {
+            const decision = decisionMap.get(burst.convKey) || { convKey: burst.convKey, priority: "log", targetBot: config.defaultBotId || "chief-of-staff", reason: "default", hasActionRequest: false };
+            logRecords.push({ kind: "triage", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, channelName: burst.channelName, messageCount: burst.messages.length, ...decision, usedFlash: triage.usedFlash, ...(triage.error ? { flashError: triage.error } : {}) });
+
+            if (decision.priority === "digest") {
+              upsertPendingDigest(state.pendingDigests, burst, decision, nowMs);
+              continue;
+            }
+            if (decision.priority !== "now") continue;
+
+            delete state.pendingDigests[burst.convKey];
+
+            let info = prefetchedInfo.get(burst.convKey);
+            if (!info && burst.channelId && !burst.channelId.startsWith("usernoted:") && tickDeadlineMs - wallNow() >= POST_TRIAGE_CONTEXT_RESERVE_MS) {
+              const fetched = await fetchSlackContext(ctx.mcp, burst.channelId, burst.threadTs, burst.threadTs ? 8 : 6);
+              info = interpretFetchedContext(fetched, burst);
+            }
+            const contextText = info?.contextText || "";
+            const botParticipated = info ? info.botParticipated : Boolean(burst.botParticipated || state.botParticipatedThreads[burst.convKey]);
+            if (info?.ownerRepliedLive) {
+              logRecords.push({ kind: "burst_dropped", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, reason: "owner_replied_confirmed_in_context" });
+              continue;
+            }
+            const bucket = nowBatchesByBot.get(decision.targetBot) || [];
+            bucket.push({ convKey: burst.convKey, formatted: formatNowNotification({ burst, decision, contextText, botParticipated, ownerName, replyPolicyMode }) });
+            nowBatchesByBot.set(decision.targetBot, bucket);
+          }
+
+          for (const [targetBotId, entries] of nowBatchesByBot.entries()) {
+            deliveries.push({ convKeys: entries.map((e) => e.convKey), ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: entries.map((e) => e.formatted).join("\n\n---\n\n"), priority: "now", nowMs }) });
+          }
         }
       }
     }
 
     // Stage 4b: Read-only 2-3h work-hours self-DM digest flush (0 beast tokens)
-    await flushPendingDigest({ botsRoot, state, statePath, config, ctx, deps, search, ownerId, workspaceUrl, nowMs, tickDeadlineMs, logRecords, deliveries });
+    await flushPendingDigest({ botsRoot, state, statePath, config, ctx, deps, search, ownerId, workspaceUrl, nowMs, tickDeadlineMs, wallNow, logRecords, deliveries });
 
     appendJsonlRolling(logPath, logRecords, config.maxLogLines || 5000);
     state.lastPollAtMs = nowMs;

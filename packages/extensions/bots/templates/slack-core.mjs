@@ -800,7 +800,28 @@ export async function invokePiOnce({
   return { text, usage, model, serviceTier: tier || "standard" };
 }
 
-const MIN_FAIR_SHARE_MS = 15_000;
+export const MIN_FAIR_SHARE_MS = 15_000;
+export const TICK_DEADLINE_SAFETY_MARGIN_MS = 8_000;
+export const MIN_TICK_BUDGET_MS = 30_000;
+
+export function computeTickDeadlineMs(ctx, deps = {}, defaultTimeoutMs = 90_000) {
+  const wallNow = typeof deps?.wallNow === "function" ? deps.wallNow : Date.now;
+  const rawTimeout = Number(ctx?.trigger?.timeoutMs);
+  const triggerTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : defaultTimeoutMs;
+  const budgetMs =
+    typeof deps?.tickBudgetMs === "number"
+      ? deps.tickBudgetMs
+      : Math.max(MIN_TICK_BUDGET_MS, triggerTimeoutMs - TICK_DEADLINE_SAFETY_MARGIN_MS);
+  return wallNow() + budgetMs;
+}
+
+export function hasConfiguredTriageModel(config) {
+  return (
+    Boolean(String(config?.triage?.model || "").trim()) ||
+    (Array.isArray(config?.triage?.fallbackModels) && config.triage.fallbackModels.length > 0)
+  );
+}
+
 const TRANSPORT_UNREACHABLE_RE =
   /\b(?:UND_ERR_CONNECT_TIMEOUT|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN)\b|Connect Timeout Error/i;
 
