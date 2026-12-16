@@ -18,6 +18,7 @@ const {
   acquirePollLease,
   buildSlackPermalink,
   compareSlackTs,
+  computeTickDeadlineMs,
   deliverToBot,
   extractSlackLinkTarget,
   fetchSlackContext,
@@ -254,10 +255,11 @@ function findTopLevelReplyTarget(rootMsgs, idx, { ownerId, bots, activeThreads, 
   return null;
 }
 
-export async function routeWithFlash(promptText, bots, config, signal) {
+export async function routeWithFlash(promptText, bots, config, signal, deps = {}) {
   const defaultBotId = config.defaultBotId || "chief-of-staff";
   const validBotIds = new Set(bots.map((b) => b.id));
-  if (!config.triage?.enabled || bots.length <= 1 || !promptText) {
+  const totalBudgetMs = deps.totalBudgetMs ?? 35_000;
+  if (!config.triage?.enabled || bots.length <= 1 || !promptText || totalBudgetMs < 5_000) {
     return { targetBotId: defaultBotId, usedFlash: false };
   }
 
@@ -272,8 +274,10 @@ export async function routeWithFlash(promptText, bots, config, signal) {
       config,
       signal,
       maxTimeoutMs: 35_000,
-      totalBudgetMs: 35_000,
-      perAttemptMaxMs: 18_000,
+      totalBudgetMs,
+      perAttemptMaxMs: deps.perAttemptMaxMs ?? 18_000,
+      ...(typeof deps.invoke === "function" ? { invoke: deps.invoke } : {}),
+      ...(typeof deps.wallNow === "function" ? { now: deps.wallNow } : {}),
     });
     const m = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").match(/\{[\s\S]*\}/);
     if (m) {
@@ -341,13 +345,15 @@ async function handleSelfDmStop({ cmd, botsRoot, channelId, msgTs, mcp, nowMs, b
   await sendSelfDmMessage(mcp, channelId, ack, msgTs, { bot: botId, botsRoot });
 }
 
-export async function run(ctx) {
+export async function run(ctx, deps = {}) {
   const botsRoot = resolveBotsRoot(ctx);
   const stateDir = join(botsRoot, "_shared", "state");
   const statePath = join(stateDir, "slack-self-dm-state.json");
   const lockPath = join(stateDir, "slack-self-dm.lock");
   const config = loadSlackConfig(botsRoot);
   const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
+  const wallNow = typeof deps.wallNow === "function" ? deps.wallNow : Date.now;
+  const tickDeadlineMs = computeTickDeadlineMs(ctx, deps, 60_000);
   const isManual = Boolean(ctx.force || ctx.manual);
 
   if (!acquirePollLease(lockPath, ctx.bot.id, nowMs, 90_000)) return;
@@ -560,7 +566,10 @@ export async function run(ctx) {
         continue;
       }
 
-      const targetBotId = wake.explicitBotId || (await routeWithFlash(wake.body || msg.text, bots, config, ctx.signal)).targetBotId;
+      const routeBudgetMs = Math.max(0, Math.min(35_000, tickDeadlineMs - wallNow()));
+      const targetBotId =
+        wake.explicitBotId ||
+        (await routeWithFlash(wake.body || msg.text, bots, config, ctx.signal, { ...deps, totalBudgetMs: routeBudgetMs })).targetBotId;
 
       if (cmd.kind === "takeover" && cmd.linkTarget) {
         const scope = await resolveLinkScope(cmd.linkTarget, ctx.mcp);

@@ -73,7 +73,7 @@ export interface TriggerSendToBotResult {
 
 export interface TriggerScriptContext {
   bot: { id: string; name: string; role: string; cwd: string; dir: string };
-  trigger: { id: string; name?: string };
+  trigger: { id: string; name?: string; timeoutMs: number };
   /** Absolute path to the bots root directory (`~/.pi/agent/bots` or `$PI_CODING_AGENT_DIR/bots`). */
   botsRoot: string;
   /** True when invoked manually via `bot_trigger({ action: "run_now" })` or `/bots` `r`. */
@@ -1221,7 +1221,7 @@ export class TriggerScheduler {
 
           const scriptCtx: TriggerScriptContext = {
             bot: { id: cfg.id, name: cfg.name, role: cfg.role, cwd: cfg.cwd, dir: bp.dir },
-            trigger: { id: trigger.id, ...(trigger.name ? { name: trigger.name } : {}) },
+            trigger: { id: trigger.id, ...(trigger.name ? { name: trigger.name } : {}), timeoutMs },
             botsRoot: this.store.paths().root,
             manual,
             force: manual,

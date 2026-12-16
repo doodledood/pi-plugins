@@ -17,9 +17,12 @@ const fresh = (rel) => {
 const {
   appendJsonlRolling,
   compareSlackTs,
+  computeTickDeadlineMs,
+  hasConfiguredTriageModel,
   isBotAuthoredText,
   isRobotPrefixed,
   loadSlackConfig,
+  MIN_FAIR_SHARE_MS,
   parseChannelMessages,
   parseThreadMessages,
   resolveBotsRoot,
@@ -37,6 +40,8 @@ const REACTION_USER_BARE_RE = /^(?:<@)?([UWB][A-Z0-9_]+)(?:\|([^>]+))?>?$/;
 const MAX_RECENT_SKIPS = 20;
 const ERROR_ALERT_THRESHOLD = 2;
 const SLACK_POLL_CONCURRENCY = 5;
+const WATCH_POLL_RESERVE_MS = 35_000;
+const MIN_PREFILTER_BUDGET_MS = MIN_FAIR_SHARE_MS;
 const MCP_TRANSPORT_ERROR_RE =
   /\b(?:call_failed|connect_failed|server_backoff|server_not_connected|auth_required|server_disabled|server_not_found)\b|MCP initialization is still in progress|MCP is not initialized|pi-mcp-adapter is not installed or not active/i;
 
@@ -462,9 +467,7 @@ export async function preFilterWatchUpdates(updates, config, signal, deps = {}) 
     ...(error ? { error } : {}),
   });
   const totalBudgetMs = deps.totalBudgetMs ?? 35_000;
-  const hasConfiguredModel =
-    Boolean(String(config.triage?.model || "").trim()) ||
-    (Array.isArray(config.triage?.fallbackModels) && config.triage.fallbackModels.length > 0);
+  const hasConfiguredModel = hasConfiguredTriageModel(config);
   if (!updates.length || config.triage?.enabled === false || (!hasConfiguredModel && typeof deps.invoke !== "function")) {
     return failOpen(config.triage?.enabled === false ? "prefilter disabled" : "prefilter unconfigured (no triage.model)");
   }
@@ -482,6 +485,7 @@ export async function preFilterWatchUpdates(updates, config, signal, deps = {}) 
       totalBudgetMs,
       perAttemptMaxMs: deps.perAttemptMaxMs ?? 18_000,
       ...(typeof deps.invoke === "function" ? { invoke: deps.invoke } : {}),
+      ...(typeof deps.wallNow === "function" ? { now: deps.wallNow } : {}),
     });
     const decisions = parseWatchPreFilterOutput(text, updates);
     if (!decisions) {
@@ -495,7 +499,8 @@ export async function preFilterWatchUpdates(updates, config, signal, deps = {}) 
 }
 
 export async function run(ctx, deps = {}) {
-  const tickDeadlineMs = Date.now() + 70_000;
+  const wallNow = typeof deps.wallNow === "function" ? deps.wallNow : Date.now;
+  const tickDeadlineMs = computeTickDeadlineMs(ctx, deps, 90_000);
   const watchesFile = join(ctx.bot.dir, "slack-watches.json");
   if (!existsSync(watchesFile)) return;
 
@@ -516,9 +521,10 @@ export async function run(ctx, deps = {}) {
       (ctx.state?.cursors && Object.keys(ctx.state.cursors).length > 0) ||
       (ctx.state?.reactions && Object.keys(ctx.state.reactions).length > 0) ||
       (ctx.state?.schemaErrors && Object.keys(ctx.state.schemaErrors).length > 0) ||
-      (ctx.state?.watchErrors && Object.keys(ctx.state.watchErrors).length > 0);
+      (ctx.state?.watchErrors && Object.keys(ctx.state.watchErrors).length > 0) ||
+      (ctx.state?.budgetDeferredWatches && Object.keys(ctx.state.budgetDeferredWatches).length > 0);
     if (hasStaleState) {
-      await ctx.saveState({ ...(ctx.state ?? {}), cursors: {}, reactions: {}, schemaErrors: {}, watchErrors: {} });
+      await ctx.saveState({ ...(ctx.state ?? {}), cursors: {}, reactions: {}, schemaErrors: {}, watchErrors: {}, budgetDeferredWatches: undefined });
     }
     return;
   }
@@ -586,17 +592,29 @@ export async function run(ctx, deps = {}) {
     ctx.state && typeof ctx.state.reactions === "object" && ctx.state.reactions !== null
       ? ctx.state.reactions
       : {};
+  const prevBudgetDeferred =
+    ctx.state && typeof ctx.state.budgetDeferredWatches === "object" && ctx.state.budgetDeferredWatches !== null
+      ? ctx.state.budgetDeferredWatches
+      : {};
   const nextCursors = {};
   const nextReactions = {};
+  const nextBudgetDeferred = {};
   const updates = [];
+  const logRecords = [];
+  const nowIso = new Date(nowMs).toISOString();
   let succeededCount = 0;
   let failedCount = 0;
+  let skippedBudgetCount = 0;
   let firstFetchError = null;
 
   const pollConcurrency = typeof deps.concurrency === "number" ? deps.concurrency : SLACK_POLL_CONCURRENCY;
-  const pollOneWatch = async ({ watch: w, target, rxConfig }) => {
+  const pollOneWatch = async ({ watch: w, target, rxConfig }, { respectBudget = false } = {}) => {
     const id = String(w.id || w.link || w.channel_id || "watch");
     const prev = typeof prevCursors[id] === "string" ? prevCursors[id] : "";
+
+    if (respectBudget && tickDeadlineMs - wallNow() < WATCH_POLL_RESERVE_MS) {
+      return { skippedBudget: true, watch: w, target, rxConfig, id, prev };
+    }
 
     // Always request "detailed" format so Slack MCP includes `Message TS:` for every message
     // ("concise" strips timestamps, which silently broke cursor advancement).
@@ -636,14 +654,26 @@ export async function run(ctx, deps = {}) {
   // Probe the first watch before fanning out so a dead Slack MCP transport short-circuits in 1 call.
   const polled = [];
   if (active.length > 0) {
-    polled.push(await pollOneWatch(active[0]));
+    polled.push(await pollOneWatch(active[0], { respectBudget: false }));
     if (active.length > 1) {
-      polled.push(...(await mapWithConcurrency(active.slice(1), pollConcurrency, pollOneWatch)));
+      polled.push(
+        ...(await mapWithConcurrency(active.slice(1), pollConcurrency, (entry) =>
+          pollOneWatch(entry, { respectBudget: true }),
+        )),
+      );
     }
   }
 
   for (const item of polled) {
     const { watch: w, target, rxConfig, id, prev } = item;
+    if (item.skippedBudget) {
+      skippedBudgetCount++;
+      if (prev) nextCursors[id] = prev;
+      if (rxConfig && prevReactions[id]) nextReactions[id] = prevReactions[id];
+      if (prevWatchErrors[id]) nextWatchErrors[id] = prevWatchErrors[id];
+      if (prevBudgetDeferred[id]) nextBudgetDeferred[id] = prevBudgetDeferred[id];
+      continue;
+    }
     if (!item.ok) {
       failedCount++;
       if (!firstFetchError) firstFetchError = item.err;
@@ -709,6 +739,7 @@ export async function run(ctx, deps = {}) {
         watch: w,
         id,
         target,
+        prev,
         newest: latestTs || rxConfig?.messageTs || "",
         body,
         hasReactionUpdate: Boolean(rxBody),
@@ -716,12 +747,24 @@ export async function run(ctx, deps = {}) {
     }
   }
 
-  // If every active watch failed in the same tick, rethrow so the trigger scheduler's
+  if (skippedBudgetCount > 0) {
+    logRecords.push({
+      kind: "slack_watch_poll_budget_capped",
+      loggedAt: nowIso,
+      botId: ctx.bot?.id || "unknown",
+      polledCount: active.length - skippedBudgetCount,
+      skippedCount: skippedBudgetCount,
+      totalCount: active.length,
+      remainingMs: Math.max(0, Math.floor(tickDeadlineMs - wallNow())),
+    });
+  }
+
+  // If every attempted active watch failed in the same tick, rethrow so the trigger scheduler's
   // self-healing backoff handles the outage rather than emitting bogus isolated-watch alerts.
-  if (active.length > 0 && succeededCount === 0 && failedCount === active.length) {
+  if (active.length > 0 && succeededCount === 0 && failedCount > 0 && failedCount === active.length - skippedBudgetCount) {
     throw firstFetchError instanceof Error
       ? firstFetchError
-      : new Error(`All ${active.length} active Slack watch(es) failed: ${String(firstFetchError ?? "unknown error")}`);
+      : new Error(`All ${failedCount} active Slack watch(es) failed: ${String(firstFetchError ?? "unknown error")}`);
   }
 
   if (expired.length > 0) {
@@ -731,21 +774,55 @@ export async function run(ctx, deps = {}) {
   // Batched read-only small-model pre-filter (fail-open on error, disabled triage, or preFilter: false)
   let wakeUpdates = updates;
   const skippedEntries = [];
-  const logRecords = [];
-  const nowIso = new Date(nowMs).toISOString();
 
   if (updates.length > 0 && config.triage?.enabled !== false) {
     // Explicit opt-in reaction wakes bypass the message-chatter flash pre-filter so
     // emoji sign-offs are never dropped by the pre-filter's "emoji-only" skip rule.
     const candidates = updates.filter((u) => u.watch?.preFilter !== false && !u.hasReactionUpdate);
     if (candidates.length > 0) {
-      const preFilterBudgetMs = deps.totalBudgetMs ?? Math.max(0, Math.min(35_000, tickDeadlineMs - Date.now()));
-      const pre = await preFilterWatchUpdates(candidates, config, ctx.signal, {
-        ...deps,
-        totalBudgetMs: preFilterBudgetMs,
-      });
+      const preFilterBudgetMs = deps.totalBudgetMs ?? Math.max(0, Math.min(35_000, tickDeadlineMs - wallNow()));
+      const preFilterActive = hasConfiguredTriageModel(config) || typeof deps.invoke === "function";
+      const deferredIds = new Set();
+      let activeCandidates = candidates;
+
+      if (preFilterActive && preFilterBudgetMs < MIN_PREFILTER_BUDGET_MS) {
+        const deferrable = [];
+        const mustAttemptNow = [];
+        for (const u of candidates) {
+          if (prevBudgetDeferred[u.id]) mustAttemptNow.push(u);
+          else deferrable.push(u);
+        }
+        if (deferrable.length > 0) {
+          for (const u of deferrable) {
+            deferredIds.add(u.id);
+            if (u.prev) nextCursors[u.id] = u.prev;
+            else delete nextCursors[u.id];
+            nextBudgetDeferred[u.id] = u.newest || true;
+          }
+          logRecords.push({
+            kind: "slack_watch_prefilter_deferred_low_budget",
+            loggedAt: nowIso,
+            botId: ctx.bot?.id || "unknown",
+            preFilterBudgetMs: Math.floor(preFilterBudgetMs),
+            minBudgetMs: MIN_PREFILTER_BUDGET_MS,
+            deferredCount: deferrable.length,
+            mustAttemptCount: mustAttemptNow.length,
+            watchIds: deferrable.map((u) => u.id),
+          });
+        }
+        activeCandidates = mustAttemptNow;
+      }
+
+      const pre =
+        activeCandidates.length > 0
+          ? await preFilterWatchUpdates(activeCandidates, config, ctx.signal, {
+              ...deps,
+              totalBudgetMs: preFilterBudgetMs,
+            })
+          : { decisions: new Map(), usedFlash: false };
       wakeUpdates = [];
       for (const u of updates) {
+        if (deferredIds.has(u.id)) continue;
         if (u.watch?.preFilter === false || u.hasReactionUpdate) {
           wakeUpdates.push(u);
           continue;
@@ -781,7 +858,7 @@ export async function run(ctx, deps = {}) {
           kind: "slack_watch_prefilter_error",
           loggedAt: nowIso,
           botId: ctx.bot?.id || "unknown",
-          watchIds: candidates.map((u) => u.id),
+          watchIds: activeCandidates.map((u) => u.id),
           error: pre.error,
         });
       }
@@ -802,6 +879,7 @@ export async function run(ctx, deps = {}) {
     watchErrors: nextWatchErrors,
     checkedAt: nowIso,
     ...(recentSkips.length > 0 ? { recentSkips } : {}),
+    ...(Object.keys(nextBudgetDeferred).length > 0 ? { budgetDeferredWatches: nextBudgetDeferred } : {}),
   });
 
   const sections = [];
