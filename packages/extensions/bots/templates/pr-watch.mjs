@@ -162,24 +162,30 @@ export function parsePrTarget(watch) {
   return { id, key, repo, number, url: url || `https://github.com/${repo}/pull/${number}` };
 }
 
+function classifyRollupEntry(c) {
+  if (c?.__typename === "CheckRun") {
+    if (c.status !== "COMPLETED") return "pending";
+    if (c.conclusion === "SKIPPED") return "skipped";
+    if (c.conclusion === "SUCCESS" || c.conclusion === "NEUTRAL") return "pass";
+    return "fail";
+  }
+  if (c?.__typename === "StatusContext") {
+    if (c.state === "SUCCESS") return "pass";
+    if (c.state === "PENDING") return "pending";
+    return "fail";
+  }
+  return null;
+}
+
 export function summarizeChecks(rollup = []) {
   let pass = 0;
   let pending = 0;
   let fail = 0;
   for (const c of rollup || []) {
-    if (c.__typename === "CheckRun") {
-      if (c.status !== "COMPLETED") {
-        pending++;
-      } else if (["SUCCESS", "NEUTRAL", "SKIPPED"].includes(c.conclusion)) {
-        pass++;
-      } else {
-        fail++;
-      }
-    } else if (c.__typename === "StatusContext") {
-      if (c.state === "SUCCESS") pass++;
-      else if (c.state === "PENDING") pending++;
-      else fail++;
-    }
+    const state = classifyRollupEntry(c);
+    if (state === "pending") pending++;
+    else if (state === "pass" || state === "skipped") pass++;
+    else if (state === "fail") fail++;
   }
   return { pass, pending, fail, summary: `pass:${pass},pending:${pending},fail:${fail}` };
 }
@@ -188,30 +194,31 @@ export function evaluateRequiredChecks(rollup = [], requiredChecks = []) {
   if (!Array.isArray(requiredChecks) || requiredChecks.length === 0) {
     return { hasRequired: false, allGreen: false, anyFailed: false, summary: "" };
   }
-  const byName = new Map();
+  const statesByName = new Map();
   for (const c of rollup || []) {
-    const name = c.__typename === "CheckRun" ? c.name : c.__typename === "StatusContext" ? c.context : "";
+    const name = c?.__typename === "CheckRun" ? c.name : c?.__typename === "StatusContext" ? c.context : "";
     if (!name) continue;
-    let state = "pending";
-    if (c.__typename === "CheckRun") {
-      if (c.status !== "COMPLETED") state = "pending";
-      else if (["SUCCESS", "NEUTRAL", "SKIPPED"].includes(c.conclusion)) state = "pass";
-      else state = "fail";
-    } else if (c.__typename === "StatusContext") {
-      if (c.state === "SUCCESS") state = "pass";
-      else if (c.state === "PENDING") state = "pending";
-      else state = "fail";
+    const state = classifyRollupEntry(c);
+    if (!state) continue;
+    let states = statesByName.get(name);
+    if (!states) {
+      states = new Set();
+      statesByName.set(name, states);
     }
-    const prev = byName.get(name);
-    if (!prev || prev === "pending" || state === "pass") {
-      byName.set(name, state);
-    }
+    states.add(state);
   }
   let allGreen = true;
   let anyFailed = false;
   const parts = [];
   for (const req of requiredChecks) {
-    const st = byName.get(req) || "missing";
+    const states = statesByName.get(req);
+    let st = "missing";
+    if (states) {
+      if (states.has("pending")) st = "pending";
+      else if (states.has("pass")) st = "pass";
+      else if (states.has("fail")) st = "fail";
+      else if (states.has("skipped")) st = "pass";
+    }
     if (st !== "pass") allGreen = false;
     if (st === "fail") anyFailed = true;
     parts.push(`${req}:${st}`);
