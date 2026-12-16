@@ -5615,3 +5615,189 @@ test("slack-watch watchReactions: parser, default-OFF, filtering, skin tones, re
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("pr-watch evaluateRequiredChecks: duplicate check runs follow pending > pass > fail > skipped precedence without premature ci_green", () => {
+  const name = "automated-pr-review / Review PR";
+
+  // SKIPPED + IN_PROGRESS (both orders) -> pending, allGreen: false, anyFailed: false
+  for (const rollup of [
+    [
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" },
+      { __typename: "CheckRun", name, status: "IN_PROGRESS", conclusion: null },
+    ],
+    [
+      { __typename: "CheckRun", name, status: "IN_PROGRESS", conclusion: null },
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" },
+    ],
+  ]) {
+    assert.deepEqual(evaluateRequiredChecks(rollup, [name]), {
+      hasRequired: true,
+      allGreen: false,
+      anyFailed: false,
+      summary: `${name}:pending`,
+    });
+  }
+
+  // SKIPPED + FAILURE (both orders) -> fail, anyFailed: true, allGreen: false
+  for (const rollup of [
+    [
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" },
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "FAILURE" },
+    ],
+    [
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "FAILURE" },
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" },
+    ],
+  ]) {
+    assert.deepEqual(evaluateRequiredChecks(rollup, [name]), {
+      hasRequired: true,
+      allGreen: false,
+      anyFailed: true,
+      summary: `${name}:fail`,
+    });
+  }
+
+  // SKIPPED + SUCCESS / NEUTRAL (both orders) -> pass, allGreen: true, anyFailed: false
+  for (const conclusion of ["SUCCESS", "NEUTRAL"]) {
+    for (const rollup of [
+      [
+        { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" },
+        { __typename: "CheckRun", name, status: "COMPLETED", conclusion },
+      ],
+      [
+        { __typename: "CheckRun", name, status: "COMPLETED", conclusion },
+        { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" },
+      ],
+    ]) {
+      assert.deepEqual(evaluateRequiredChecks(rollup, [name]), {
+        hasRequired: true,
+        allGreen: true,
+        anyFailed: false,
+        summary: `${name}:pass`,
+      });
+    }
+  }
+
+  // SKIPPED alone -> pass, allGreen: true, anyFailed: false
+  assert.deepEqual(
+    evaluateRequiredChecks(
+      [{ __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" }],
+      [name],
+    ),
+    {
+      hasRequired: true,
+      allGreen: true,
+      anyFailed: false,
+      summary: `${name}:pass`,
+    },
+  );
+
+  // FAILURE + re-run IN_PROGRESS (both orders) -> pending
+  for (const rollup of [
+    [
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "FAILURE" },
+      { __typename: "CheckRun", name, status: "IN_PROGRESS", conclusion: null },
+    ],
+    [
+      { __typename: "CheckRun", name, status: "IN_PROGRESS", conclusion: null },
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "FAILURE" },
+    ],
+  ]) {
+    assert.deepEqual(evaluateRequiredChecks(rollup, [name]), {
+      hasRequired: true,
+      allGreen: false,
+      anyFailed: false,
+      summary: `${name}:pending`,
+    });
+  }
+
+  // FAILURE + re-run SUCCESS (both orders) -> pass
+  for (const rollup of [
+    [
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "FAILURE" },
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SUCCESS" },
+    ],
+    [
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SUCCESS" },
+      { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "FAILURE" },
+    ],
+  ]) {
+    assert.deepEqual(evaluateRequiredChecks(rollup, [name]), {
+      hasRequired: true,
+      allGreen: true,
+      anyFailed: false,
+      summary: `${name}:pass`,
+    });
+  }
+
+  // StatusContext duplicates: PENDING beats SUCCESS; SUCCESS beats FAILURE
+  assert.deepEqual(
+    evaluateRequiredChecks(
+      [
+        { __typename: "StatusContext", context: "ci/deploy", state: "SUCCESS" },
+        { __typename: "StatusContext", context: "ci/deploy", state: "PENDING" },
+      ],
+      ["ci/deploy"],
+    ),
+    {
+      hasRequired: true,
+      allGreen: false,
+      anyFailed: false,
+      summary: "ci/deploy:pending",
+    },
+  );
+  assert.deepEqual(
+    evaluateRequiredChecks(
+      [
+        { __typename: "StatusContext", context: "ci/deploy", state: "FAILURE" },
+        { __typename: "StatusContext", context: "ci/deploy", state: "SUCCESS" },
+      ],
+      ["ci/deploy"],
+    ),
+    {
+      hasRequired: true,
+      allGreen: true,
+      anyFailed: false,
+      summary: "ci/deploy:pass",
+    },
+  );
+
+  // Snapshot + event transitions: SKIPPED + IN_PROGRESS must NOT fire premature ci_green
+  const inFlight = buildSnapshot(
+    makePr({
+      statusCheckRollup: [
+        { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" },
+        { __typename: "CheckRun", name, status: "IN_PROGRESS", conclusion: null },
+      ],
+    }),
+    [name],
+  );
+  assert.equal(inFlight.requiredChecksGreen, false);
+  assert.equal(inFlight.checksReady, false);
+  assert.ok(!detectEvents(null, inFlight).includes("ci_green"));
+
+  const finishedGreen = buildSnapshot(
+    makePr({
+      statusCheckRollup: [
+        { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" },
+        { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SUCCESS" },
+      ],
+    }),
+    [name],
+  );
+  assert.equal(finishedGreen.requiredChecksGreen, true);
+  assert.ok(detectEvents(inFlight, finishedGreen).includes("ci_green"));
+
+  const finishedFail = buildSnapshot(
+    makePr({
+      statusCheckRollup: [
+        { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "SKIPPED" },
+        { __typename: "CheckRun", name, status: "COMPLETED", conclusion: "FAILURE" },
+      ],
+    }),
+    [name],
+  );
+  assert.equal(finishedFail.requiredChecksGreen, false);
+  assert.equal(finishedFail.requiredChecksFailed, true);
+  assert.ok(detectEvents(inFlight, finishedFail).includes("ci_failed"));
+});
