@@ -81,11 +81,14 @@ export default function (pi: ExtensionAPI) {
 
     const botId = detectBotId(ctx.sessionManager.getSessionFile()) || "pi";
     const link = extractMessageLink(event.content);
+    // In-thread replies in self-DM answer an owner-initiated thread and bypass quiet notify modes;
+    // unsolicited top-level self-DM posts obey _shared/mode.json notify ("silent" / "p0_only").
+    const bypassQuiet = Boolean(typeof args.thread_ts === "string" && args.thread_ts.trim());
 
     // Fire-and-forget: never block tool completion or surface transient webhook errors to the LLM.
     void import(pathToFileURL(helperPath).href)
       .then((mod: { notifySlackSend?: (opts: Record<string, unknown>) => Promise<unknown> }) =>
-        mod.notifySlackSend?.({ bot: botId, channelId, message, link, agentDir }),
+        mod.notifySlackSend?.({ bot: botId, channelId, message, link, agentDir, bypassQuiet }),
       )
       .catch(() => {});
   });

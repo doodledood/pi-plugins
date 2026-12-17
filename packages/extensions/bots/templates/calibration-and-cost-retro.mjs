@@ -25,6 +25,22 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+let cachedFleetModeMod = undefined;
+async function loadFleetModeSafe() {
+  if (cachedFleetModeMod !== undefined) return cachedFleetModeMod;
+  for (const rel of ["../../_shared/fleet-mode.mjs", "./fleet-mode.mjs"]) {
+    const modUrl = new URL(rel, import.meta.url);
+    if (!existsSync(fileURLToPath(modUrl))) continue;
+    try {
+      cachedFleetModeMod = await import(modUrl.href);
+      return cachedFleetModeMod;
+    } catch {}
+  }
+  cachedFleetModeMod = null;
+  return null;
+}
 
 const DEFAULT_AGENT_DIR = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const DEFAULT_BOTS_ROOT = join(DEFAULT_AGENT_DIR, "bots");
@@ -875,10 +891,18 @@ export async function run(ctx) {
   const nowMs = ctx.now ? Number(ctx.now()) : Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const manual = Boolean(ctx.manual || ctx.force);
+  const fmMod = await loadFleetModeSafe();
+  const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs) : null;
+  if (!manual && fleetMode?.notify === "silent") return;
+
   const cadenceDays = ctx.cadenceDays !== undefined ? validateCadenceDays(ctx.cadenceDays) : cfg.cadenceDays;
   const cadenceMs = cadenceDays * DAY_MS;
-  const dailyAutoSpendCap =
+  const baseAutoSpendCap =
     ctx.dailyAutoSpendCapUsd !== undefined ? validateDailyAutoSpendCapUsd(ctx.dailyAutoSpendCapUsd) : cfg.dailyAutoSpendCapUsd;
+  const dailyAutoSpendCap =
+    ctx.dailyAutoSpendCapUsd === undefined && fleetMode?.dailySpendCapUsd != null
+      ? Math.min(baseAutoSpendCap, fleetMode.dailySpendCapUsd)
+      : baseAutoSpendCap;
   const warmMissRateCap =
     ctx.warmCacheMissRateCap !== undefined ? validateWarmCacheMissRateCap(ctx.warmCacheMissRateCap) : cfg.warmCacheMissRateCap;
 
@@ -923,7 +947,7 @@ export async function run(ctx) {
       kind: "weekly",
     });
 
-    const prompt = buildCalibrationRetroPrompt({
+    const rawPrompt = buildCalibrationRetroPrompt({
       data,
       sinceMs,
       digestPath,
@@ -931,6 +955,10 @@ export async function run(ctx) {
       botDir,
       ownerName: cfg.ownerName,
     });
+    const prompt =
+      fmMod?.prependFleetModeBanner && fleetMode && !fleetMode.isNormal
+        ? fmMod.prependFleetModeBanner(rawPrompt, fleetMode, cfg.timeZone)
+        : rawPrompt;
 
     // Emit before saving state so an emit error never advances lastRetroAt silently.
     ctx.emit(prompt);
@@ -986,7 +1014,12 @@ export async function run(ctx) {
   });
 
   // Emit before saving state so an emit error never suppresses the spike alert.
-  ctx.emit(buildDailySpikePrompt({ reasons, digestPath, ownerName: cfg.ownerName }));
+  const rawSpikePrompt = buildDailySpikePrompt({ reasons, digestPath, ownerName: cfg.ownerName });
+  const spikePrompt =
+    fmMod?.prependFleetModeBanner && fleetMode && !fleetMode.isNormal
+      ? fmMod.prependFleetModeBanner(rawSpikePrompt, fleetMode, cfg.timeZone)
+      : rawSpikePrompt;
+  ctx.emit(spikePrompt);
 
   await ctx.saveState({
     ...(ctx.state || {}),

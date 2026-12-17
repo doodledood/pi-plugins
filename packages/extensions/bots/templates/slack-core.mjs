@@ -952,14 +952,43 @@ export function extractSlackMessageLink(res) {
   return m ? m[0] : "";
 }
 
-export async function notifySlackWebhookSafe({ bot = "bot", channelId = "", message = "", link = "", room = "", botsRoot = "" } = {}) {
+export function resolveModeTimeZone(config = {}) {
+  const tz =
+    (typeof config?.digestWorkHours?.timeZone === "string" && config.digestWorkHours.timeZone.trim()) ||
+    (typeof config?.morningBrief?.timeZone === "string" && config.morningBrief.timeZone.trim()) ||
+    (typeof config?.morningBriefTimeZone === "string" && config.morningBriefTimeZone.trim()) ||
+    "";
+  return tz || defaultHostTimeZone();
+}
+
+export async function notifySlackWebhookSafe({
+  bot = "bot",
+  channelId = "",
+  message = "",
+  link = "",
+  room = "",
+  botsRoot = "",
+  urgent = false,
+  bypassQuiet = false,
+  nowMs,
+} = {}) {
   if (!channelId || !message) return;
   try {
     const bust = new URL(import.meta.url).searchParams.get("t");
     const notifyUrl = new URL("./bot-notify.mjs", import.meta.url);
     const { notifySlackSend } = await import(bust ? `${notifyUrl.href}?t=${bust}` : notifyUrl.href);
     const agentDir = botsRoot ? dirname(botsRoot) : DEFAULT_AGENT_DIR;
-    await notifySlackSend({ bot, channelId, message, link, room, agentDir });
+    await notifySlackSend({
+      bot,
+      channelId,
+      message,
+      link,
+      room,
+      agentDir,
+      urgent,
+      bypassQuiet,
+      ...(typeof nowMs === "number" ? { nowMs } : {}),
+    });
   } catch {}
 }
 
@@ -977,6 +1006,9 @@ export async function sendSelfDmMessage(mcp, selfDmChannelId, message, threadTs 
       message,
       link: extractSlackMessageLink(res),
       botsRoot: opts.botsRoot || "",
+      urgent: Boolean(opts.urgent),
+      bypassQuiet: Boolean(opts.bypassQuiet),
+      ...(typeof opts.nowMs === "number" ? { nowMs: opts.nowMs } : {}),
     });
   } catch {}
 }

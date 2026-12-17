@@ -1805,7 +1805,7 @@ test("packages/extensions/bots/templates/ inventory, cross-references, and clean
     mkdirSync(join(sharedDir, "memory"), { recursive: true });
     mkdirSync(join(coordDir, "triggers"), { recursive: true });
 
-    for (const f of ["memory-prune.mjs", "pr-watch.mjs", "repo-audit-watch.mjs", "safe-merge-retarget.mjs", "watch-health.mjs", "slack-watch.mjs", "slack-core.mjs", "pi-service-tier.mjs", "slack-takeover.mjs", "slack-inbox.mjs", "slack-self-dm.mjs", "bot-notify.mjs"]) {
+    for (const f of ["fleet-mode.mjs", "memory-prune.mjs", "pr-watch.mjs", "repo-audit-watch.mjs", "safe-merge-retarget.mjs", "watch-health.mjs", "slack-watch.mjs", "slack-core.mjs", "pi-service-tier.mjs", "slack-takeover.mjs", "slack-inbox.mjs", "slack-self-dm.mjs", "bot-notify.mjs"]) {
       cpSync(join(BOT_TEMPLATES_DIR, f), join(sharedDir, f));
     }
     cpSync(join(BOT_TEMPLATES_DIR, "morning-brief.mjs"), join(coordDir, "triggers", "morning-brief.mjs"));
@@ -6135,5 +6135,151 @@ Text:
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fleet work mode (_shared/mode.json) gates bot-notify, pr-watch, slack-watch, slack-self-dm, morning-brief, and calibration-and-cost-retro", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-setup-fleet-mode-e2e-"));
+  try {
+    const agentDir = join(root, "agent");
+    const botsRoot = join(agentDir, "bots");
+    const botDir = join(botsRoot, "chief-of-staff");
+    mkdirSync(join(botsRoot, "_shared", "state"), { recursive: true });
+    mkdirSync(botDir, { recursive: true });
+    writeFileSync(join(botDir, "bot.json"), JSON.stringify({ id: "chief-of-staff", name: "CoS", role: "General" }));
+    writeFileSync(
+      join(agentDir, "bot-notify-webhooks.json"),
+      JSON.stringify({
+        pingWebhookUrl: "https://hooks.slack.com/triggers/T_EX/111/aaa",
+        logWebhookUrl: "https://hooks.slack.com/triggers/T_EX/222/bbb",
+      }),
+    );
+    writeFileSync(
+      join(botsRoot, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "UOWNER1",
+        ownerName: "Sam",
+        workspaceUrl: "https://example.slack.com",
+        selfDmChannelId: "DSELF1",
+        defaultBotId: "chief-of-staff",
+        selfDmMinPollIntervalMs: 0,
+        morningBrief: { timeZone: "UTC", workdays: [1, 2, 3, 4, 5], startHour: 9, catchupEndHour: 15 },
+        calibrationRetro: { timeZone: "UTC", workdays: [1, 2, 3, 4, 5], startHour: 12 },
+        triage: { enabled: false },
+      }),
+    );
+    writeFileSync(
+      join(botsRoot, "_shared", "mode.json"),
+      JSON.stringify({
+        mode: "vacation",
+        notify: "silent",
+        outbound: "ooo_facts",
+        execution: "frozen",
+        setAt: "2026-12-17T06:00:00.000Z",
+        until: "2026-12-20T07:00:00.000Z",
+        note: "OOO",
+      }),
+    );
+
+    const nowMs = Date.parse("2026-12-17T10:00:00.000Z"); // Thu 10:00 UTC
+
+    // 1. bot-notify suppresses silent self-DM push, allows bypassQuiet, keeps log active
+    const fetchCalls = [];
+    const fetchImpl = async (url, init) => {
+      fetchCalls.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200 };
+    };
+    const rSilent = await notifySlackSend({ bot: "cos", channelId: "DSELF1", message: "Brief", agentDir, fetchImpl, nowMs });
+    assert.equal(rSilent.skipped, "mode_notify_silent");
+    const rBypass = await notifySlackSend({ bot: "cos", channelId: "DSELF1", message: "Reply", agentDir, fetchImpl, bypassQuiet: true, nowMs });
+    assert.equal(rBypass.ok, true);
+    assert.equal(fetchCalls.length, 1);
+
+    // 2. pr-watch skips at zero calls when execution=frozen
+    writeFileSync(
+      join(botDir, "pr-watches.json"),
+      JSON.stringify([{ id: "pr-1", url: "https://github.com/example-org/app/pull/1", on: ["ready_to_merge"] }]),
+    );
+    let prFetches = 0;
+    await runPrWatch(
+      { botsRoot, bot: { id: "chief-of-staff", dir: botDir }, state: {}, saveState: async () => {}, emit: () => {}, now: () => nowMs },
+      { nowMs, fetchPr: async () => { prFetches++; return {}; } },
+    );
+    assert.equal(prFetches, 0);
+
+    // 3. slack-watch skips at zero MCP calls during silent+frozen vacation
+    writeFileSync(
+      join(botDir, "slack-watches.json"),
+      JSON.stringify([{ id: "w1", link: "https://example.slack.com/archives/C1/p1797000000000001", until: "done", expiresAt: "2026-12-25T00:00:00Z" }]),
+    );
+    let watchMcpCalls = 0;
+    await runSlackWatch({
+      botsRoot,
+      bot: { id: "chief-of-staff", dir: botDir },
+      state: { cursors: { w1: "1797000000.000001" } },
+      saveState: async () => {},
+      emit: () => {},
+      now: () => nowMs,
+      mcp: { call: async () => { watchMcpCalls++; return ""; } },
+    });
+    assert.equal(watchMcpCalls, 0);
+
+    // 4. morning-brief skips during vacation without stamping lastSentDate, then fires return-from-OOO brief on Monday
+    let mbState = {};
+    const mbEmitted = [];
+    await runMorningBrief({
+      botsRoot,
+      bot: { id: "chief-of-staff", dir: botDir },
+      now: () => nowMs,
+      state: mbState,
+      saveState: async (s) => { mbState = s; },
+      emit: (m) => mbEmitted.push(m),
+    });
+    assert.equal(mbEmitted.length, 0);
+    assert.equal(mbState.lastSentDate, undefined);
+
+    await runMorningBrief({
+      botsRoot,
+      bot: { id: "chief-of-staff", dir: botDir },
+      now: () => Date.parse("2026-12-21T10:00:00.000Z"), // Mon after 2026-12-20 expiry
+      state: mbState,
+      saveState: async (s) => { mbState = s; },
+      emit: (m) => mbEmitted.push(m),
+    });
+    assert.equal(mbEmitted.length, 1);
+    assert.match(mbEmitted[0], /Returned from vacation mode/);
+    assert.equal(existsSync(join(botsRoot, "_shared", "mode.json")), false);
+
+    // 5. slack-self-dm deterministic 'hey bot mode focus 2h' sets mode.json at 0 LLM tokens
+    const sent = [];
+    const dmEmitted = [];
+    let dmPayload = JSON.stringify({ messages: "Channel: DM (DSELF1)" });
+    const dmCtx = (t) => ({
+      botsRoot,
+      bot: { id: "chief-of-staff", dir: botDir },
+      state: {},
+      saveState: async () => {},
+      emit: (m) => dmEmitted.push(m),
+      mcp: {
+        call: async (tool, args) => {
+          if (tool === "slack_read_channel") return dmPayload;
+          if (tool === "slack_send_message") { sent.push(args); return "ok"; }
+          return "";
+        },
+      },
+      now: () => t,
+    });
+    await runSelfDm(dmCtx(nowMs));
+    dmPayload = JSON.stringify({
+      messages: `Channel: DM (DSELF1)\n\n=== Message from Sam (UOWNER1) at 10:01 ===\nMessage TS: 1797501660.000001\n> hey bot mode focus 2h`,
+    });
+    await runSelfDm(dmCtx(nowMs + 60_000));
+    assert.equal(dmEmitted.length, 0);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].message, /Fleet mode set to \*focus\*/);
+    const saved = JSON.parse(readFileSync(join(botsRoot, "_shared", "mode.json"), "utf8"));
+    assert.equal(saved.mode, "focus");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

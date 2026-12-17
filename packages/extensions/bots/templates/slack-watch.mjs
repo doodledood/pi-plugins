@@ -26,10 +26,15 @@ const {
   parseChannelMessages,
   parseThreadMessages,
   resolveBotsRoot,
+  resolveModeTimeZone,
   runPiFlashJson,
   unwrapSlackMcpPayload,
   writeJsonAtomic,
 } = await fresh("./slack-core.mjs");
+const {
+  prependFleetModeBanner,
+  readFleetMode,
+} = await fresh("./fleet-mode.mjs");
 
 const MESSAGE_TS_LINE_RE = /^Message TS:\s*(\d{10}\.\d{6})\b/gm;
 const ANY_TS_RE = /\b(\d{10}\.\d{6})\b/g;
@@ -530,6 +535,13 @@ export async function run(ctx, deps = {}) {
   }
 
   const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
+  const botsRoot = resolveBotsRoot(ctx);
+  const fleetMode = readFleetMode(botsRoot, nowMs);
+  const isSilentFrozen = fleetMode.notify === "silent" && fleetMode.execution === "frozen";
+  if (isSilentFrozen && !watches.some((w) => w && typeof w === "object" && w.allowWhileAway === true)) {
+    return;
+  }
+
   const errorAlertThreshold =
     typeof deps.errorAlertThreshold === "number" ? deps.errorAlertThreshold : ERROR_ALERT_THRESHOLD;
   const prevSchemaErrors =
@@ -578,8 +590,8 @@ export async function run(ctx, deps = {}) {
     }
   }
 
-  const botsRoot = resolveBotsRoot(ctx);
   const config = loadSlackConfig(botsRoot);
+  const modeTimeZone = resolveModeTimeZone(config);
   const ownerUserId = config.ownerUserId || "";
   const isOwnBotReply = (m) =>
     ownerUserId ? m?.senderId === ownerUserId && isBotAuthoredText(m?.text) : isRobotPrefixed(m?.text);
@@ -611,6 +623,10 @@ export async function run(ctx, deps = {}) {
   const pollOneWatch = async ({ watch: w, target, rxConfig }, { respectBudget = false } = {}) => {
     const id = String(w.id || w.link || w.channel_id || "watch");
     const prev = typeof prevCursors[id] === "string" ? prevCursors[id] : "";
+
+    if (isSilentFrozen && w.allowWhileAway !== true) {
+      return { skippedAway: true, watch: w, target, rxConfig, id, prev };
+    }
 
     if (respectBudget && tickDeadlineMs - wallNow() < WATCH_POLL_RESERVE_MS) {
       return { skippedBudget: true, watch: w, target, rxConfig, id, prev };
@@ -651,21 +667,39 @@ export async function run(ctx, deps = {}) {
     }
   };
 
-  // Probe the first watch before fanning out so a dead Slack MCP transport short-circuits in 1 call.
+  // Probe the first eligible watch before fanning out so a dead Slack MCP transport short-circuits in 1 call.
   const polled = [];
-  if (active.length > 0) {
-    polled.push(await pollOneWatch(active[0], { respectBudget: false }));
-    if (active.length > 1) {
-      polled.push(
-        ...(await mapWithConcurrency(active.slice(1), pollConcurrency, (entry) =>
-          pollOneWatch(entry, { respectBudget: true }),
-        )),
-      );
+  const eligibleIdx = active.findIndex((entry) => !isSilentFrozen || entry.watch.allowWhileAway === true);
+  if (eligibleIdx >= 0) {
+    const first = active[eligibleIdx];
+    const rest = active.filter((_, idx) => idx !== eligibleIdx);
+    const firstRes = await pollOneWatch(first, { respectBudget: false });
+    const restRes =
+      rest.length > 0
+        ? await mapWithConcurrency(rest, pollConcurrency, (entry) => pollOneWatch(entry, { respectBudget: true }))
+        : [];
+    let restCursor = 0;
+    for (let idx = 0; idx < active.length; idx++) {
+      polled.push(idx === eligibleIdx ? firstRes : restRes[restCursor++]);
+    }
+  } else {
+    for (const entry of active) {
+      const id = String(entry.watch.id || entry.watch.link || entry.watch.channel_id || "watch");
+      polled.push({ skippedAway: true, ...entry, id, prev: typeof prevCursors[id] === "string" ? prevCursors[id] : "" });
     }
   }
 
+  let skippedAwayCount = 0;
   for (const item of polled) {
     const { watch: w, target, rxConfig, id, prev } = item;
+    if (item.skippedAway) {
+      skippedAwayCount++;
+      if (prev) nextCursors[id] = prev;
+      if (rxConfig && prevReactions[id]) nextReactions[id] = prevReactions[id];
+      if (prevWatchErrors[id]) nextWatchErrors[id] = prevWatchErrors[id];
+      if (prevBudgetDeferred[id]) nextBudgetDeferred[id] = prevBudgetDeferred[id];
+      continue;
+    }
     if (item.skippedBudget) {
       skippedBudgetCount++;
       if (prev) nextCursors[id] = prev;
@@ -761,7 +795,7 @@ export async function run(ctx, deps = {}) {
 
   // If every attempted active watch failed in the same tick, rethrow so the trigger scheduler's
   // self-healing backoff handles the outage rather than emitting bogus isolated-watch alerts.
-  if (active.length > 0 && succeededCount === 0 && failedCount > 0 && failedCount === active.length - skippedBudgetCount) {
+  if (active.length > 0 && succeededCount === 0 && failedCount > 0 && failedCount === active.length - skippedBudgetCount - skippedAwayCount) {
     throw firstFetchError instanceof Error
       ? firstFetchError
       : new Error(`All ${failedCount} active Slack watch(es) failed: ${String(firstFetchError ?? "unknown error")}`);
@@ -927,6 +961,6 @@ export async function run(ctx, deps = {}) {
   }
 
   if (sections.length > 0) {
-    ctx.emit(sections.join("\n\n=====\n\n"));
+    ctx.emit(prependFleetModeBanner(sections.join("\n\n=====\n\n"), fleetMode, modeTimeZone));
   }
 }

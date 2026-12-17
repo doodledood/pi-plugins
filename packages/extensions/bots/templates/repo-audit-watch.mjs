@@ -22,6 +22,31 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+let cachedFleetModeMod = undefined;
+async function loadFleetModeSafe() {
+  if (cachedFleetModeMod !== undefined) return cachedFleetModeMod;
+  const modUrl = new URL("./fleet-mode.mjs", import.meta.url);
+  if (!existsSync(fileURLToPath(modUrl))) {
+    cachedFleetModeMod = null;
+    return null;
+  }
+  try {
+    cachedFleetModeMod = await import(modUrl.href);
+  } catch {
+    cachedFleetModeMod = null;
+  }
+  return cachedFleetModeMod;
+}
+
+function readModeTimeZone(botsRoot) {
+  try {
+    const cfg = JSON.parse(readFileSync(join(botsRoot, "_shared", "slack-inbox.config.json"), "utf8"));
+    return cfg?.digestWorkHours?.timeZone || cfg?.morningBrief?.timeZone || cfg?.morningBriefTimeZone || "";
+  } catch {
+    return "";
+  }
+}
+
 const DEFAULT_AGENT_DIR = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const DEFAULT_BOTS_ROOT = join(DEFAULT_AGENT_DIR, "bots");
 const DEFAULT_BOT_ID = "chief-of-staff";
@@ -587,6 +612,11 @@ export async function run(ctx, deps = {}) {
         : typeof ctx.now === "function"
           ? ctx.now()
           : Date.now();
+  const botsRoot = typeof ctx.botsRoot === "string" && ctx.botsRoot.trim() ? ctx.botsRoot : dirname(botDir);
+  const fmMod = await loadFleetModeSafe();
+  const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs) : null;
+  if (fleetMode?.execution === "frozen") return;
+  const modeTimeZone = readModeTimeZone(botsRoot);
   const nowIso = new Date(nowMs).toISOString();
 
   const prevRepos =
@@ -834,7 +864,11 @@ export async function run(ctx, deps = {}) {
     selfPrompts.push(`Repo-audit watch poll error(s) (isolated — sibling repos still polled):\n${fetchErrorAlerts.join("\n")}`);
   }
   for (const [targetBot, entries] of pendingByTarget.entries()) {
-    const combinedPrompt = entries.map((e) => e.prompt).join("\n\n=====\n\n");
+    const rawCombined = entries.map((e) => e.prompt).join("\n\n=====\n\n");
+    const combinedPrompt =
+      fmMod?.prependFleetModeBanner && fleetMode && !fleetMode.isNormal
+        ? fmMod.prependFleetModeBanner(rawCombined, fleetMode, modeTimeZone)
+        : rawCombined;
     if (targetBot !== currentBotId && typeof ctx.sendToBot === "function") {
       try {
         await ctx.sendToBot(targetBot, combinedPrompt);
