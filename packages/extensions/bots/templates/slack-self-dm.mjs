@@ -30,6 +30,7 @@ const {
   readJsonSafe,
   releasePollLease,
   resolveBotsRoot,
+  resolveModeTimeZone,
   runPiFlashJson,
   sendSelfDmMessage,
   slackTsToMs,
@@ -45,6 +46,13 @@ const {
   resolveLinkScope,
   stopTakeover,
 } = await fresh("./slack-takeover.mjs");
+const {
+  formatFleetModeStatus,
+  parseModeCommand,
+  prependFleetModeBanner,
+  readFleetMode,
+  writeFleetMode,
+} = await fresh("./fleet-mode.mjs");
 
 const MAX_MAIN_SESSION_SCAN_BYTES = 1024 * 1024;
 const MAX_SIDECAR_SESSION_SCAN_BYTES = 256 * 1024;
@@ -342,7 +350,32 @@ async function handleSelfDmStop({ cmd, botsRoot, channelId, msgTs, mcp, nowMs, b
       ack = `🤖 Multiple active autonomous watches — pass a link or say \`hey bot stop all\`:\n${list}`;
     }
   }
-  await sendSelfDmMessage(mcp, channelId, ack, msgTs, { bot: botId, botsRoot });
+  await sendSelfDmMessage(mcp, channelId, ack, msgTs, { bot: botId, botsRoot, bypassQuiet: true, nowMs });
+}
+
+async function applySelfDmModeCommand({ modeCmd, currentMode, botsRoot, channelId, threadTs, mcp, nowMs, modeTimeZone, botId }) {
+  if (modeCmd.action === "status") {
+    const ack = formatFleetModeStatus(currentMode, modeTimeZone);
+    await sendSelfDmMessage(mcp, channelId, ack, threadTs, { bot: botId, botsRoot, bypassQuiet: true, nowMs });
+    return { mode: currentMode, kind: "deterministic_mode_status" };
+  }
+  const spec =
+    modeCmd.mergeCurrent && !currentMode.isNormal
+      ? {
+          mode: "custom",
+          notify: currentMode.notify,
+          outbound: currentMode.outbound,
+          execution: currentMode.execution,
+          ...(currentMode.until ? { until: currentMode.until } : {}),
+          ...(currentMode.note ? { note: currentMode.note } : {}),
+          ...(currentMode.dailySpendCapUsd != null ? { dailySpendCapUsd: currentMode.dailySpendCapUsd } : {}),
+          ...modeCmd.spec,
+        }
+      : modeCmd.spec;
+  const nextMode = writeFleetMode(botsRoot, spec, nowMs);
+  const ack = formatFleetModeStatus(nextMode, modeTimeZone, { updated: true });
+  await sendSelfDmMessage(mcp, channelId, ack, threadTs, { bot: botId, botsRoot, bypassQuiet: true, nowMs });
+  return { mode: nextMode, kind: "deterministic_mode_set" };
 }
 
 export async function run(ctx, deps = {}) {
@@ -392,6 +425,8 @@ export async function run(ctx, deps = {}) {
     const bots = listFleetBots(ctx, botsRoot);
     const deliveries = [];
     const defaultBotId = config.defaultBotId || "chief-of-staff";
+    let fleetMode = readFleetMode(botsRoot, nowMs);
+    const modeTimeZone = resolveModeTimeZone(config);
     const userThreadTtlMs = (config.selfDmThreadMaxAgeHours || 24) * 3600 * 1000;
     const botPostTtlMs = (config.selfDmBotPostMaxAgeHours || 4) * 3600 * 1000;
     const rawTopLevelHours = config.selfDmTopLevelReplyMaxAgeHours;
@@ -482,7 +517,7 @@ export async function run(ctx, deps = {}) {
               botPostInfo.topLevelAnswered = true;
               botPostInfo.updatedAtMs = nowMs;
             }
-            await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Stopped — revoked ${res.removedRules.length} rule(s), removed ${res.removedWatches.length} watch(es), and muted that thread.`, msg.ts, { bot: targetBotId || ctx.bot?.id, botsRoot });
+            await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Stopped — revoked ${res.removedRules.length} rule(s), removed ${res.removedWatches.length} watch(es), and muted that thread.`, msg.ts, { bot: targetBotId || ctx.bot?.id, botsRoot, bypassQuiet: true, nowMs });
             deliveries.push({ threadTs: msg.ts, botPostTs: botPost.ts, mode: "deterministic_top_level_stop" });
             continue;
           }
@@ -506,18 +541,22 @@ export async function run(ctx, deps = {}) {
             expiresAtMs: nowMs + userThreadTtlMs,
           };
           const threadContext = `${botPost.senderName} (${botPost.time}): ${botPost.text}`;
-          const prompt = formatSelfDmPrompt({
-            channelId,
-            threadTs: anchorMsg.ts,
-            messageTs: anchorMsg.ts,
-            body: combinedText,
-            rawText: combinedText,
-            isFollowUp: false,
-            isTopLevelReply: true,
-            threadContext,
-            ownerName,
-            workspaceUrl,
-          });
+          const prompt = prependFleetModeBanner(
+            formatSelfDmPrompt({
+              channelId,
+              threadTs: anchorMsg.ts,
+              messageTs: anchorMsg.ts,
+              body: combinedText,
+              rawText: combinedText,
+              isFollowUp: false,
+              isTopLevelReply: true,
+              threadContext,
+              ownerName,
+              workspaceUrl,
+            }),
+            fleetMode,
+            modeTimeZone,
+          );
           deliveries.push({
             threadTs: anchorMsg.ts,
             topLevelReplyTo: botPost.ts,
@@ -538,23 +577,45 @@ export async function run(ctx, deps = {}) {
           ...(origBotPost ? [`${origBotPost.senderName} (${origBotPost.time}): ${origBotPost.text}`] : []),
           `${anchorMsg.senderName} (${anchorMsg.time}): ${anchorMsg.text}`,
         ];
-        const prompt = formatSelfDmPrompt({
-          channelId,
-          threadTs: anchorMsg.ts,
-          messageTs: latestMsg.ts,
-          body: combinedText,
-          rawText: combinedText,
-          isFollowUp: true,
-          threadContext: contextParts.join("\n\n"),
-          ownerName,
-          workspaceUrl,
-        });
+        const prompt = prependFleetModeBanner(
+          formatSelfDmPrompt({
+            channelId,
+            threadTs: anchorMsg.ts,
+            messageTs: latestMsg.ts,
+            body: combinedText,
+            rawText: combinedText,
+            isFollowUp: true,
+            threadContext: contextParts.join("\n\n"),
+            ownerName,
+            workspaceUrl,
+          }),
+          fleetMode,
+          modeTimeZone,
+        );
         deliveries.push({
           threadTs: anchorMsg.ts,
           followUp: true,
           topLevelContinuation: true,
           ...deliverToBot({ targetBotId: anchorInfo.botId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs, fromName: "slack-self-dm" }),
         });
+        continue;
+      }
+
+      const modeCmd = !wake.explicitBotId ? parseModeCommand(wake.body, nowMs, modeTimeZone) : null;
+      if (modeCmd) {
+        const res = await applySelfDmModeCommand({
+          modeCmd,
+          currentMode: fleetMode,
+          botsRoot,
+          channelId,
+          threadTs: msg.ts,
+          mcp: ctx.mcp,
+          nowMs,
+          modeTimeZone,
+          botId: defaultBotId,
+        });
+        fleetMode = res.mode;
+        deliveries.push({ threadTs: msg.ts, mode: res.kind, fleetMode: fleetMode.mode });
         continue;
       }
 
@@ -586,9 +647,13 @@ export async function run(ctx, deps = {}) {
           expiresAtMs: nowMs + userThreadTtlMs,
         };
         const { text: contextText } = await fetchSlackContext(ctx.mcp, scope.channelId, scope.threadTs, 10);
-        const prompt = buildTakeoverPrompt({ ownerName, selfDmChannelId: channelId, channelLabel: "self-DM", channelId: scope.channelId, threadTs: scope.threadTs, link: cmd.linkTarget.link, activation, instructions: cmd.instructions, contextText });
+        const prompt = prependFleetModeBanner(
+          buildTakeoverPrompt({ ownerName, selfDmChannelId: channelId, channelLabel: "self-DM", channelId: scope.channelId, threadTs: scope.threadTs, link: cmd.linkTarget.link, activation, instructions: cmd.instructions, contextText }),
+          fleetMode,
+          modeTimeZone,
+        );
         const d = deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs, fromName: "slack-self-dm" });
-        await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Handed off to *${targetBotId}* — autonomous Q&A active for 24h on ${cmd.linkTarget.link}. Reply \`stop\` here anytime to cut it off immediately.`, msg.ts, { bot: targetBotId, botsRoot });
+        await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Handed off to *${targetBotId}* — autonomous Q&A active for 24h on ${cmd.linkTarget.link}. Reply \`stop\` here anytime to cut it off immediately.`, msg.ts, { bot: targetBotId, botsRoot, bypassQuiet: true, nowMs });
         deliveries.push({ threadTs: msg.ts, takeover: activation.ruleId, ...d });
         continue;
       }
@@ -603,7 +668,11 @@ export async function run(ctx, deps = {}) {
         updatedAtMs: nowMs,
         expiresAtMs: nowMs + userThreadTtlMs,
       };
-      const prompt = formatSelfDmPrompt({ channelId, threadTs: msg.ts, messageTs: msg.ts, body: wake.body, rawText: msg.text, isFollowUp: false, threadContext: "", ownerName, workspaceUrl });
+      const prompt = prependFleetModeBanner(
+        formatSelfDmPrompt({ channelId, threadTs: msg.ts, messageTs: msg.ts, body: wake.body, rawText: msg.text, isFollowUp: false, threadContext: "", ownerName, workspaceUrl }),
+        fleetMode,
+        modeTimeZone,
+      );
       deliveries.push({ threadTs: msg.ts, ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs, fromName: "slack-self-dm" }) });
     }
 
@@ -641,10 +710,28 @@ export async function run(ctx, deps = {}) {
         const latestReply = newOwnerReplies.at(-1);
         const maybeWake = parseOwnerWakePhrase(latestReply.text, bots);
 
+        const maybeModeCmd = maybeWake && !maybeWake.explicitBotId ? parseModeCommand(maybeWake.body, nowMs, modeTimeZone) : null;
+        if (maybeModeCmd) {
+          const res = await applySelfDmModeCommand({
+            modeCmd: maybeModeCmd,
+            currentMode: fleetMode,
+            botsRoot,
+            channelId,
+            threadTs,
+            mcp: ctx.mcp,
+            nowMs,
+            modeTimeZone,
+            botId: info.botId || defaultBotId,
+          });
+          fleetMode = res.mode;
+          deliveries.push({ threadTs, mode: res.kind, fleetMode: fleetMode.mode });
+          continue;
+        }
+
         if (info.linkedTarget && (isPlainStopMessage(latestReply.text) || (maybeWake && classifyOwnerCommand(maybeWake.body, { inSelfDm: true }).kind === "stop"))) {
           const res = stopTakeover({ botsRoot, channelId: info.linkedTarget.channelId, threadTs: info.linkedTarget.threadTs, mute: true, nowMs });
           delete info.linkedTarget;
-          await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Stopped — revoked ${res.removedRules.length} rule(s), removed ${res.removedWatches.length} watch(es), and muted that thread.`, threadTs, { bot: info.botId || ctx.bot?.id, botsRoot });
+          await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Stopped — revoked ${res.removedRules.length} rule(s), removed ${res.removedWatches.length} watch(es), and muted that thread.`, threadTs, { bot: info.botId || ctx.bot?.id, botsRoot, bypassQuiet: true, nowMs });
           deliveries.push({ threadTs, mode: "deterministic_thread_stop" });
           continue;
         }
@@ -660,17 +747,21 @@ export async function run(ctx, deps = {}) {
           }
         }
         const threadContext = tMsgs.slice(-8).map((m) => `${m.senderName} (${m.time}): ${m.text}`).join("\n\n");
-        const prompt = formatSelfDmPrompt({
-          channelId,
-          threadTs,
-          messageTs: latestReply.ts,
-          body: maybeWake?.explicitBotId ? maybeWake.body || combinedBody : combinedBody,
-          rawText: combinedBody,
-          isFollowUp: true,
-          threadContext,
-          ownerName,
-          workspaceUrl,
-        });
+        const prompt = prependFleetModeBanner(
+          formatSelfDmPrompt({
+            channelId,
+            threadTs,
+            messageTs: latestReply.ts,
+            body: maybeWake?.explicitBotId ? maybeWake.body || combinedBody : combinedBody,
+            rawText: combinedBody,
+            isFollowUp: true,
+            threadContext,
+            ownerName,
+            workspaceUrl,
+          }),
+          fleetMode,
+          modeTimeZone,
+        );
         deliveries.push({ threadTs, followUp: true, ...deliverToBot({ targetBotId: info.botId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs, fromName: "slack-self-dm" }) });
       } catch {}
     }

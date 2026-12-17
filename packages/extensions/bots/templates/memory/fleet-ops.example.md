@@ -3,7 +3,48 @@
 <!-- Setup agent: copy to ~/.pi/agent/bots/_shared/memory/fleet-ops.md, replace D_YOUR_SELF_DM_CHANNEL_ID
      (or delete Slack/PR sections the user does not use), and remove this comment. -->
 
-Read on demand when adding/removing watches, muting Slack threads, checking Slack logs, configuring Slack Workflow Webhook push notifications, configuring the morning brief or calibration & cost retro, checking fleet watch health, designing triggers, or creating/retiring bots.
+Read on demand when changing fleet work mode, adding/removing watches, muting Slack threads, checking Slack logs, configuring Slack Workflow Webhook push notifications, configuring the morning brief or calibration & cost retro, checking fleet watch health, designing triggers, or creating/retiring bots.
+
+## Fleet work mode (`_shared/mode.json`)
+
+- Single authoritative file: `~/.pi/agent/bots/_shared/mode.json` (parsed and written via `_shared/fleet-mode.mjs`; missing, invalid, or past-`until` files deterministically auto-expire back to `normal`).
+- **Schema:**
+  ```json
+  {
+    "mode": "normal | focus | weekend | sick | vacation | custom",
+    "notify": "all | p0_only | silent",
+    "outbound": "normal | ooo_facts | silent",
+    "execution": "normal | stage_only | frozen",
+    "until": "<optional ISO-8601 UTC auto-expiry>",
+    "dailySpendCapUsd": 20,
+    "note": "<optional short context>",
+    "setAt": "<ISO-8601 UTC>",
+    "setBy": "owner"
+  }
+  ```
+- **Presets (explicit dials override preset defaults):**
+  | Preset | `notify` | `outbound` | `execution` |
+  | --- | --- | --- | --- |
+  | `normal` | `all` | `normal` | `normal` |
+  | `focus` | `p0_only` | `normal` | `normal` |
+  | `weekend` | `silent` | `silent` | `stage_only` |
+  | `sick` | `p0_only` | `ooo_facts` | `stage_only` |
+  | `vacation` | `silent` | `ooo_facts` | `frozen` |
+- **Mechanical zero-token enforcement across triggers:**
+  - `bot-notify.mjs`: suppresses self-DM push pings when `notify=silent` (unless `bypassQuiet: true` for direct owner-initiated self-DM replies) and allows only `urgent: true` / `bypassQuiet: true` when `notify=p0_only`; quiet audit logs (`logWebhookUrl`) stay active.
+  - `slack-inbox.mjs`: suppresses periodic self-DM digests while `notify=silent|p0_only`; while `notify=silent` skips bursts at 0 tokens (allowing only active `botParticipated` human threads when `outbound=ooo_facts`); while `notify=p0_only` defers non-urgent/non-owned bursts into `pendingDigests`.
+  - `slack-watch.mjs`: skips polling at 0 tokens (preserving cursors) when `notify=silent` + `execution=frozen` unless a watch explicitly sets `"allowWhileAway": true`; stays active with a `[FLEET MODE: ...]` wake banner during `stage_only`/`focus`/`sick`.
+  - `pr-watch.mjs` and `repo-audit-watch.mjs`: return immediately at 0 tokens when `execution=frozen`; run with `[FLEET MODE: ...]` banner when `stage_only` (holding merges/deploys).
+  - `morning-brief.mjs`: skips while `notify=silent` or `mode=vacation` without stamping `lastSentDate`; once `until` expires, automatically fires a return-from-OOO brief covering the missed window and clears the expired `mode.json`.
+  - `calibration-and-cost-retro.mjs`: skips while `notify=silent` without advancing state.
+  - Non-normal wakes carry a `[FLEET MODE: ...]` override banner; `normal` mode emits zero banner (zero prompt-cache churn).
+- **Self-DM deterministic commands (`slack-self-dm.mjs`, always live at 0 LLM tokens):**
+  - `hey bot mode` / `hey bot mode status` — report active mode and dials.
+  - `hey bot mode normal` (or `off` / `reset` / `resume`) — clear `mode.json` back to normal.
+  - `hey bot mode focus 3h` / `mode focus for 90m -- deep work` / `mode weekend` / `mode sick`
+  - `hey bot mode vacation until 2026-12-20` (date-only defaults to `09:00` local TZ; also accepts `YYYY-MM-DD HH:MM` or full ISO)
+  - `hey bot mode stage_only` / `mode frozen` / `mode notify=silent execution=stage_only cap=$15` — patch individual dials onto the active mode.
+  - Unmatched natural language falls straight through to the normal LLM router.
 
 ## Watching Slack threads/channels (`slack-watches.json`)
 

@@ -6,8 +6,34 @@
 // only when tracked PR state transitions match.
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+
+let cachedFleetModeMod = undefined;
+async function loadFleetModeSafe() {
+  if (cachedFleetModeMod !== undefined) return cachedFleetModeMod;
+  const modUrl = new URL("./fleet-mode.mjs", import.meta.url);
+  if (!existsSync(fileURLToPath(modUrl))) {
+    cachedFleetModeMod = null;
+    return null;
+  }
+  try {
+    cachedFleetModeMod = await import(modUrl.href);
+  } catch {
+    cachedFleetModeMod = null;
+  }
+  return cachedFleetModeMod;
+}
+
+function readModeTimeZone(botsRoot) {
+  try {
+    const cfg = JSON.parse(readFileSync(join(botsRoot, "_shared", "slack-inbox.config.json"), "utf8"));
+    return cfg?.digestWorkHours?.timeZone || cfg?.morningBrief?.timeZone || cfg?.morningBriefTimeZone || "";
+  } catch {
+    return "";
+  }
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -412,6 +438,11 @@ export async function run(ctx, deps = {}) {
   const fetchRequiredChecks =
     deps.fetchRequiredChecks || (deps.fetchPr ? async () => [] : defaultFetchRequiredChecks);
   const nowMs = typeof deps.nowMs === "number" ? deps.nowMs : typeof ctx.now === "function" ? ctx.now() : Date.now();
+  const botsRoot = typeof ctx.botsRoot === "string" && ctx.botsRoot.trim() ? ctx.botsRoot : dirname(ctx.bot.dir);
+  const fmMod = await loadFleetModeSafe();
+  const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs) : null;
+  if (fleetMode?.execution === "frozen") return;
+
   const watchesFile = join(ctx.bot.dir, "pr-watches.json");
 
   if (!existsSync(watchesFile)) return;
@@ -699,6 +730,11 @@ export async function run(ctx, deps = {}) {
   }
 
   if (sections.length > 0) {
-    ctx.emit(sections.join("\n\n=====\n\n"));
+    const body = sections.join("\n\n=====\n\n");
+    const msg =
+      fmMod?.prependFleetModeBanner && fleetMode && !fleetMode.isNormal
+        ? fmMod.prependFleetModeBanner(body, fleetMode, readModeTimeZone(botsRoot))
+        : body;
+    ctx.emit(msg);
   }
 }

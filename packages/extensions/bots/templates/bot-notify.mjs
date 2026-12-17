@@ -2,10 +2,13 @@
 // Routes bot replies in the owner's self-DM -> pingWebhookUrl (#<name>-bot-pings, loud push)
 // and autonomous bot posts in other rooms -> logWebhookUrl (#<name>-bot-log, quiet audit timeline).
 // Reads ~/.pi/agent/bot-notify-webhooks.json (create with chmod 600; never committed or backed up).
+// Respects _shared/mode.json notify dial ("silent" suppresses push pings unless bypassQuiet: true;
+// "p0_only" allows only urgent: true or bypassQuiet: true).
 
 import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const PLACEHOLDER_CHANNELS = new Set(["", "D_YOUR_SELF_DM_CHANNEL_ID"]);
 const PLACEHOLDER_WORKSPACES = new Set(["", "https://your-workspace.slack.com"]);
@@ -61,6 +64,22 @@ function loadConfig(agentDir = defaultAgentDir()) {
     workspaceUrl: sanitizeWorkspaceUrl(slackCfg.workspaceUrl),
     maxLogLines: Math.max(1, Math.floor(Number(slackCfg.maxLogLines) || 5000)),
   };
+}
+
+let cachedFleetModeMod = undefined;
+async function loadFleetModeSafe() {
+  if (cachedFleetModeMod !== undefined) return cachedFleetModeMod;
+  const modUrl = new URL("./fleet-mode.mjs", import.meta.url);
+  if (!existsSync(fileURLToPath(modUrl))) {
+    cachedFleetModeMod = null;
+    return null;
+  }
+  try {
+    cachedFleetModeMod = await import(modUrl.href);
+  } catch {
+    cachedFleetModeMod = null;
+  }
+  return cachedFleetModeMod;
 }
 
 export function resolveRoomLabel(channelId, agentDir = defaultAgentDir()) {
@@ -132,10 +151,28 @@ export async function notifySlackSend({
   agentDir = defaultAgentDir(),
   timeoutMs = 5000,
   fetchImpl = globalThis.fetch,
+  urgent = false,
+  bypassQuiet = false,
+  nowMs = Date.now(),
 } = {}) {
   if (!channelId) return { ok: false, skipped: "missing_channel" };
   const cfg = loadConfig(agentDir);
   const isSelfDm = Boolean(cfg.selfDmChannelId) && channelId === cfg.selfDmChannelId;
+  const target = isSelfDm ? "ping" : "log";
+
+  if (isSelfDm && !bypassQuiet) {
+    const fmMod = await loadFleetModeSafe();
+    if (fmMod?.readFleetMode) {
+      const mode = fmMod.readFleetMode(join(agentDir, "bots"), nowMs);
+      if (mode.notify === "silent") {
+        return { ok: false, skipped: "mode_notify_silent", target };
+      }
+      if (mode.notify === "p0_only" && !urgent) {
+        return { ok: false, skipped: "mode_notify_p0_only", target };
+      }
+    }
+  }
+
   const url = isSelfDm ? cfg.pingWebhookUrl : cfg.logWebhookUrl;
   if (!url) return { ok: false, skipped: isSelfDm ? "no_ping_webhook" : "no_log_webhook" };
 
@@ -145,7 +182,6 @@ export async function notifySlackSend({
     ? { bot: String(bot), preview, link: resolvedLink }
     : { bot: String(bot), room: room || resolveRoomLabel(channelId, agentDir), preview, link: resolvedLink };
 
-  const target = isSelfDm ? "ping" : "log";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();

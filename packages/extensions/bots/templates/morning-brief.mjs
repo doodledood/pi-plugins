@@ -13,6 +13,22 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+let cachedFleetModeMod = undefined;
+async function loadFleetModeSafe() {
+  if (cachedFleetModeMod !== undefined) return cachedFleetModeMod;
+  for (const rel of ["../../_shared/fleet-mode.mjs", "./fleet-mode.mjs"]) {
+    const modUrl = new URL(rel, import.meta.url);
+    if (!existsSync(fileURLToPath(modUrl))) continue;
+    try {
+      cachedFleetModeMod = await import(modUrl.href);
+      return cachedFleetModeMod;
+    } catch {}
+  }
+  cachedFleetModeMod = null;
+  return null;
+}
 
 const DEFAULT_AGENT_DIR = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const DEFAULT_BOTS_ROOT = join(DEFAULT_AGENT_DIR, "bots");
@@ -206,6 +222,7 @@ function extractSlackRef(ev, fallbackPermalink = "") {
 /** Collects recent `now` triage and Saved-for-Later Slack items from `slack-inbox.jsonl`, deduplicated per thread. */
 export function collectSlackCandidates(lines, nowMs, options = {}) {
   const lookbackMs = Number(options.lookbackMs) > 0 ? Number(options.lookbackMs) : DEFAULT_LOOKBACK_MS;
+  const includeModeSuppressed = Boolean(options.includeModeSuppressed);
   const noiseBotNames = Array.isArray(options.noiseBotNames)
     ? options.noiseBotNames.map((n) => String(n || "").trim().toLowerCase()).filter(Boolean)
     : [];
@@ -236,6 +253,26 @@ export function collectSlackCandidates(lines, nowMs, options = {}) {
           reason: String(r.text || "Saved-for-later reminder").trim().slice(0, 200),
           targetBot: "",
           saved: true,
+        });
+      }
+      continue;
+    }
+
+    if (includeModeSuppressed && (r.kind === "mode_suppressed" || r.kind === "mode_deferred")) {
+      const ev = lastEvent.get(r.convKey);
+      if (!ev || isBotSender(ev, noiseBotNames)) continue;
+      const ref = extractSlackRef(ev, r.permalink);
+      if (!ref) continue;
+      const key = `${ref.channelId}:${ref.threadTs}`;
+      if (!out.has(key)) {
+        out.set(key, {
+          ...ref,
+          channelName: r.channelName || ev.channelName || ref.channelId,
+          sender: ev.senderName || "",
+          senderId: String(ev.senderId || "").trim(),
+          reason: `missed during ${r.mode || "OOO"} mode`,
+          targetBot: "",
+          saved: false,
         });
       }
       continue;
@@ -664,7 +701,13 @@ export function buildMorningBriefPrompt(now, options = {}) {
         "  2. `*Worth knowing*` *(optional, max 3 bullets — omit if empty)*.",
       ];
 
+  const returnedNote =
+    options.returnedFromMode?.mode && options.returnedFromMode?.until
+      ? `[Returned from ${options.returnedFromMode.mode} mode (ended ${options.returnedFromMode.until}) — widen Slack lookback to cover missed OOO window concisely]`
+      : "";
+
   return [
+    ...(returnedNote ? [returnedNote, ""] : []),
     `Compile ${ownerName}'s signal-only morning brief for ${dateLabel}.`,
     "",
     "### What to check (signal only — never dump unchanged backlogs):",
@@ -687,6 +730,16 @@ export async function run(ctx) {
   const botsRoot = resolveBotsRoot(ctx);
   const cfg = loadMorningBriefConfig(botsRoot);
   const now = typeof ctx.now === "function" ? new Date(ctx.now()) : new Date();
+  const nowMs = now.getTime();
+  const manual = Boolean(ctx.manual || ctx.force);
+  const fmMod = await loadFleetModeSafe();
+  const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs) : null;
+
+  // Skip while notify=silent or vacation without stamping lastSentDate so an early return catches up.
+  if (!manual && fleetMode && (fleetMode.notify === "silent" || fleetMode.mode === "vacation")) {
+    return;
+  }
+
   const lastSentDate = typeof ctx.state?.lastSentDate === "string" ? ctx.state.lastSentDate : "";
   const check = shouldFireMorningBrief(now, lastSentDate, cfg);
 
@@ -694,18 +747,40 @@ export async function run(ctx) {
     return;
   }
 
+  const returnedFromMode = fleetMode?.expired && fleetMode?.expiredFrom ? fleetMode.expiredFrom : null;
+  let lookbackMs = DEFAULT_LOOKBACK_MS;
+  if (returnedFromMode) {
+    const startedMs = returnedFromMode.setAt ? Date.parse(returnedFromMode.setAt) : Number.NaN;
+    lookbackMs = Number.isFinite(startedMs)
+      ? Math.min(7 * 24 * 3600 * 1000, Math.max(DEFAULT_LOOKBACK_MS, nowMs - startedMs + 3600 * 1000))
+      : 96 * 3600 * 1000;
+  }
+
   let slackCandidates;
   if (cfg.includeSlackLog && cfg.ownerUserId && typeof ctx.mcp?.call === "function" && existsSync(cfg.slackLogPath)) {
     const lines = readFileSync(cfg.slackLogPath, "utf8").split("\n").filter(Boolean);
-    const candidates = collectSlackCandidates(lines, now.getTime(), { noiseBotNames: cfg.noiseBotNames });
+    const candidates = collectSlackCandidates(lines, nowMs, {
+      noiseBotNames: cfg.noiseBotNames,
+      lookbackMs,
+      includeModeSuppressed: Boolean(returnedFromMode),
+    });
     slackCandidates = await filterUnanswered(ctx, candidates, cfg.ownerUserId, { timeZone: cfg.timeZone });
   }
 
   const botActive = readBotActiveSections(botsRoot);
-  const prompt = buildMorningBriefPrompt(now, { ...cfg, slackCandidates, botActive });
+  const rawPrompt = buildMorningBriefPrompt(now, { ...cfg, slackCandidates, botActive, returnedFromMode });
+  const prompt =
+    fmMod?.prependFleetModeBanner && fleetMode && !fleetMode.isNormal
+      ? fmMod.prependFleetModeBanner(rawPrompt, fleetMode, cfg.timeZone)
+      : rawPrompt;
   ctx.emit(prompt);
   await ctx.saveState({
     lastSentDate: check.today,
     firedAt: now.toISOString(),
   });
+  if (returnedFromMode && fmMod?.writeFleetMode) {
+    try {
+      fmMod.writeFleetMode(botsRoot, { mode: "normal" }, nowMs);
+    } catch {}
+  }
 }

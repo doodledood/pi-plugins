@@ -49,6 +49,7 @@ const {
   readJsonSafe,
   releasePollLease,
   resolveBotsRoot,
+  resolveModeTimeZone,
   resolveReplyPolicyMode,
   runPiFlashJson,
   sendSelfDmMessage,
@@ -64,6 +65,10 @@ const {
   parseOwnerWakePhrase,
   stopTakeover,
 } = await fresh("./slack-takeover.mjs");
+const {
+  prependFleetModeBanner,
+  readFleetMode,
+} = await fresh("./fleet-mode.mjs");
 
 export {
   buildSlackPermalink,
@@ -630,7 +635,10 @@ function classifyStage2Status(ev, { mutedSet, watchedSet, myReply, noiseCheck })
   return "queued";
 }
 
-async function flushPendingDigest({ botsRoot, state, statePath, config, ctx, deps, search, ownerId, workspaceUrl, nowMs, tickDeadlineMs, wallNow = Date.now, logRecords, deliveries }) {
+async function flushPendingDigest({ botsRoot, state, statePath, config, ctx, deps, search, ownerId, workspaceUrl, nowMs, tickDeadlineMs, wallNow = Date.now, logRecords, deliveries, fleetMode }) {
+  if (!ctx.force && fleetMode && (fleetMode.notify === "silent" || fleetMode.notify === "p0_only")) {
+    return;
+  }
   if (
     !isDigestFlushDue({
       nowMs,
@@ -680,6 +688,7 @@ async function flushPendingDigest({ botsRoot, state, statePath, config, ctx, dep
       message: digest.message,
       link: extractSlackMessageLink(sent),
       botsRoot,
+      nowMs,
     });
     logRecords.push({
       kind: "digest_flushed",
@@ -731,6 +740,8 @@ export async function run(ctx, deps = {}) {
 
     const { ownerUserId: ownerId, ownerName, workspaceUrl } = config;
     if (!ownerId) throw new Error("Missing ownerUserId in slack-inbox.config.json.");
+    const fleetMode = readFleetMode(botsRoot, nowMs);
+    const modeTimeZone = resolveModeTimeZone(config);
 
     const search = (extra) =>
       ctx.mcp.call("slack_search_public_and_private", { sort: "timestamp", sort_dir: "desc", response_format: "detailed", include_context: false, natural_language_query: "", ...extra }, "slack");
@@ -841,9 +852,13 @@ export async function run(ctx, deps = {}) {
         const activation = activateTakeover({ botsRoot, targetBotId, channelId: item.channelId, threadTs: targetThreadTs, link: item.permalink, note: cmd.instructions, nowMs });
         watchedSet.add(targetThreadTs ? `${item.channelId}:${targetThreadTs}` : `${item.channelId}:root`);
         const { text: contextText } = await fetchSlackContext(ctx.mcp, item.channelId, targetThreadTs, 10);
-        const prompt = buildTakeoverPrompt({ ownerName, selfDmChannelId: config.selfDmChannelId, channelLabel: item.channelName, channelId: item.channelId, threadTs: targetThreadTs, link: item.permalink, activation, instructions: cmd.instructions, contextText });
+        const prompt = prependFleetModeBanner(
+          buildTakeoverPrompt({ ownerName, selfDmChannelId: config.selfDmChannelId, channelLabel: item.channelName, channelId: item.channelId, threadTs: targetThreadTs, link: item.permalink, activation, instructions: cmd.instructions, contextText }),
+          fleetMode,
+          modeTimeZone,
+        );
         deliveries.push({ convKey, takeover: activation.ruleId, ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs }) });
-        await sendSelfDmMessage(ctx.mcp, config.selfDmChannelId, `🤖 [${targetBotId}] Took over ${item.permalink} (autonomous Q&A active 24h). Reply \`stop\` here or type \`hey bot stop\` there anytime.`, "", { bot: targetBotId, botsRoot });
+        await sendSelfDmMessage(ctx.mcp, config.selfDmChannelId, `🤖 [${targetBotId}] Took over ${item.permalink} (autonomous Q&A active 24h). Reply \`stop\` here or type \`hey bot stop\` there anytime.`, "", { bot: targetBotId, botsRoot, bypassQuiet: true, nowMs });
       }
     }
 
@@ -1032,12 +1047,45 @@ export async function run(ctx, deps = {}) {
     };
 
     const nowBatchesByBot = new Map();
+    const modeEligibleBursts = [];
     if (readyBursts.length > 0) {
+      if (fleetMode.notify === "silent") {
+        for (const burst of readyBursts) {
+          if (fleetMode.outbound === "silent") {
+            logRecords.push({
+              kind: "mode_suppressed",
+              loggedAt: new Date(nowMs).toISOString(),
+              convKey: burst.convKey,
+              channelName: burst.channelName,
+              messageCount: burst.messages.length,
+              mode: fleetMode.mode,
+              reason: "mode_suppressed:notify=silent,outbound=silent",
+            });
+          } else if (burst.botParticipated && burst.hasHumanMessage) {
+            modeEligibleBursts.push(burst);
+          } else {
+            logRecords.push({
+              kind: "mode_suppressed",
+              loggedAt: new Date(nowMs).toISOString(),
+              convKey: burst.convKey,
+              channelName: burst.channelName,
+              messageCount: burst.messages.length,
+              mode: fleetMode.mode,
+              reason: `mode_suppressed:notify=silent,outbound=${fleetMode.outbound}`,
+            });
+          }
+        }
+      } else {
+        modeEligibleBursts.push(...readyBursts);
+      }
+    }
+
+    if (modeEligibleBursts.length > 0) {
       const prefetchedInfo = new Map();
       const burstsToTriage = [];
 
       let skippedPrefetchCount = 0;
-      const prefetchedContexts = await mapWithConcurrency(readyBursts, Math.min(pollConcurrency, 3), async (burst) => {
+      const prefetchedContexts = await mapWithConcurrency(modeEligibleBursts, Math.min(pollConcurrency, 3), async (burst) => {
         const shouldPrefetch =
           burst.hasHumanMessage &&
           burst.channelId &&
@@ -1142,20 +1190,41 @@ export async function run(ctx, deps = {}) {
               logRecords.push({ kind: "burst_dropped", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, reason: "owner_replied_confirmed_in_context" });
               continue;
             }
+            if (fleetMode.notify === "p0_only") {
+              const canWakeInP0Only =
+                Boolean(burst.urgent) || (fleetMode.outbound !== "silent" && Boolean(botParticipated && burst.hasHumanMessage));
+              if (!canWakeInP0Only) {
+                upsertPendingDigest(state.pendingDigests, burst, decision, nowMs);
+                logRecords.push({
+                  kind: "mode_deferred",
+                  loggedAt: new Date(nowMs).toISOString(),
+                  convKey: burst.convKey,
+                  channelName: burst.channelName,
+                  mode: fleetMode.mode,
+                  reason: "mode_deferred_to_digest",
+                });
+                continue;
+              }
+            }
             const bucket = nowBatchesByBot.get(decision.targetBot) || [];
             bucket.push({ convKey: burst.convKey, formatted: formatNowNotification({ burst, decision, contextText, botParticipated, ownerName, replyPolicyMode }) });
             nowBatchesByBot.set(decision.targetBot, bucket);
           }
 
           for (const [targetBotId, entries] of nowBatchesByBot.entries()) {
-            deliveries.push({ convKeys: entries.map((e) => e.convKey), ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: entries.map((e) => e.formatted).join("\n\n---\n\n"), priority: "now", nowMs }) });
+            const payload = prependFleetModeBanner(
+              entries.map((e) => e.formatted).join("\n\n---\n\n"),
+              fleetMode,
+              modeTimeZone,
+            );
+            deliveries.push({ convKeys: entries.map((e) => e.convKey), ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: payload, priority: "now", nowMs }) });
           }
         }
       }
     }
 
     // Stage 4b: Read-only 2-3h work-hours self-DM digest flush (0 beast tokens)
-    await flushPendingDigest({ botsRoot, state, statePath, config, ctx, deps, search, ownerId, workspaceUrl, nowMs, tickDeadlineMs, wallNow, logRecords, deliveries });
+    await flushPendingDigest({ botsRoot, state, statePath, config, ctx, deps, search, ownerId, workspaceUrl, nowMs, tickDeadlineMs, wallNow, logRecords, deliveries, fleetMode });
 
     appendJsonlRolling(logPath, logRecords, config.maxLogLines || 5000);
     state.lastPollAtMs = nowMs;
