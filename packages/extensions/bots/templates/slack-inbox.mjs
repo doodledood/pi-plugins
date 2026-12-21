@@ -35,6 +35,7 @@ const {
   isBotOnline,
   isBotSlackWatchHealthy,
   isRobotPrefixed,
+  isTriageTransportUnreachableError,
   isWithinWorkHours,
   listFleetBots,
   loadActiveSlackWatches,
@@ -54,6 +55,8 @@ const {
   runPiFlashJson,
   sendSelfDmMessage,
   slackTsToMs,
+  TRANSPORT_BACKOFF_STEPS_MS,
+  TRANSPORT_DEFER_MAX_AGE_MS,
   unwrapSlackMcpPayload,
   writeInboxEnvelope,
   writeJsonAtomic,
@@ -105,6 +108,7 @@ const TRACKED_THREADS_RESERVE_MS = 40_000;
 const PREFETCH_RESERVE_MS = 25_000;
 const POST_TRIAGE_CONTEXT_RESERVE_MS = 3_000;
 const MIN_TRIAGE_BUDGET_MS = MIN_FAIR_SHARE_MS;
+export { TRANSPORT_BACKOFF_STEPS_MS, TRANSPORT_DEFER_MAX_AGE_MS };
 
 async function mapWithConcurrency(items, concurrency, fn) {
   if (items.length === 0) return [];
@@ -185,7 +189,43 @@ print(json.dumps({"items": items, "maxRecId": int(max_rec or 0), "maxDeliveredDa
 
 const compileRegex = (p) => { try { return p ? new RegExp(p, "i") : null; } catch { return null; } };
 
+const SYSTEM_CHANNEL_SUBTYPES = new Set([
+  "channel_join",
+  "channel_leave",
+  "channel_purpose",
+  "channel_topic",
+  "channel_name",
+  "channel_archive",
+  "channel_unarchive",
+  "channel_convert_to_private",
+  "channel_convert_to_public",
+  "group_join",
+  "group_leave",
+  "group_purpose",
+  "group_topic",
+  "group_name",
+  "group_archive",
+  "group_unarchive",
+]);
+
+const CHANNEL_SYSTEM_TEXT_RE =
+  /^(?:<@[^>]+>|@[^\n@]{1,60})\s+(?:(?:has\s+)?(?:joined|left)\s+the\s+(?:channel|group)|created\s+this\s+(?:private\s+)?channel|(?:set|cleared)\s+the\s+(?:channel|group)\s+(?:purpose|topic|description)|(?:renamed|archived|unarchived)\s+the\s+(?:channel|group)|(?:added|invited)\s+(?:<@[^>]+>|@[^\n@]{1,60})\s+to\s+the\s+(?:channel|group))\b/i;
+
 export function isNoiseEvent(event, config) {
+  const subtype = String(event.subtype || "").trim().toLowerCase();
+  if (subtype && SYSTEM_CHANNEL_SUBTYPES.has(subtype)) {
+    return { noise: true, brokeThroughAlert: false, reason: `system:${subtype}` };
+  }
+
+  const rawSenderId = String(event.senderId || event.user || "").trim().toUpperCase();
+  const textTrimmed = String(event.text || "").trim();
+  const isSlackSystemSender = rawSenderId === "U00" || rawSenderId === "USLACKBOT";
+  if (isSlackSystemSender && (CHANNEL_SYSTEM_TEXT_RE.test(textTrimmed) || (!event.isDm && !textTrimmed))) {
+    return { noise: true, brokeThroughAlert: false, reason: "system:u00_channel_event" };
+  }
+  if (!event.isDm && CHANNEL_SYSTEM_TEXT_RE.test(textTrimmed)) {
+    return { noise: true, brokeThroughAlert: false, reason: "system:channel_event" };
+  }
   const alertRe = compileRegex(config.botAlertRegex);
   const hasAlert = Boolean(alertRe?.test(`${event.channelName || ""} ${event.text || ""}`));
 
@@ -312,6 +352,9 @@ export async function triageWithFlash(bursts, bots, config, signal, deps = {}) {
     return decisions ? { decisions, usedFlash: true, usage } : { decisions: buildFallbackDecisions(bursts, defaultBotId, "triage unparseable JSON"), usedFlash: false, error: text.slice(0, 200) };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (isTriageTransportUnreachableError(err)) {
+      return { decisions: [], usedFlash: false, transportUnreachable: true, error: msg };
+    }
     return { decisions: buildFallbackDecisions(bursts, defaultBotId, `⚠️ all triage models failed (${msg.slice(0, 140)})`), usedFlash: false, error: msg };
   }
 }
@@ -1027,9 +1070,27 @@ export async function run(ctx, deps = {}) {
         delete state.pendingBursts[convKey];
         continue;
       }
+      if (burst.transportDeferred) {
+        const deferredSinceMs = Number(burst.transportDeferredSinceMs || burst.firstEventAtMs || nowMs);
+        if (nowMs - deferredSinceMs >= TRANSPORT_DEFER_MAX_AGE_MS) {
+          logRecords.push({
+            kind: "triage_dropped_transport_expired",
+            loggedAt: new Date(nowMs).toISOString(),
+            convKey,
+            channelName: burst.channelName,
+            deferredMs: nowMs - deferredSinceMs,
+            attempts: Number(burst.transportRetryCount || 0),
+          });
+          delete state.pendingBursts[convKey];
+          continue;
+        }
+        if (!isManual && Number(burst.nextRetryAtMs || 0) > nowMs) {
+          continue;
+        }
+      }
       burst.urgent = isImmediateUrgent(burst, config) || Boolean(burst.brokeThroughAlert);
       burst.botParticipated = Boolean(state.botParticipatedThreads[convKey]);
-      if (burst.urgent || burst.budgetDeferred || nowMs - burst.lastEventAtMs >= (config.settleWindowMs ?? 120_000) || nowMs - burst.firstEventAtMs >= (config.maxBurstWaitMs ?? 300_000)) {
+      if (burst.transportDeferred || burst.urgent || burst.budgetDeferred || nowMs - burst.lastEventAtMs >= (config.settleWindowMs ?? 120_000) || nowMs - burst.firstEventAtMs >= (config.maxBurstWaitMs ?? 300_000)) {
         readyBursts.push(burst);
         delete state.pendingBursts[convKey];
       }
@@ -1169,85 +1230,131 @@ export async function run(ctx, deps = {}) {
             ...deps,
             totalBudgetMs: triageBudgetMs,
           });
-          // Sticky routing: a thread already routed to a bot stays with that bot, so one conversation never pings two bots.
-          state.routeByConv = state.routeByConv || {};
-          for (const d of triage.decisions) {
-            const prev = state.routeByConv[d.convKey];
-            if (prev && bots.some((b) => b.id === prev.bot) && !d.convKey.endsWith(":root")) d.targetBot = prev.bot;
-            if (d.priority === "now" || d.priority === "digest") state.routeByConv[d.convKey] = { bot: d.targetBot, atMs: nowMs };
-          }
-          const decisionMap = new Map(triage.decisions.map((d) => [d.convKey, d]));
-
-          for (const burst of activeBursts) {
-            const decision = decisionMap.get(burst.convKey) || { convKey: burst.convKey, priority: "log", targetBot: config.defaultBotId || "chief-of-staff", reason: "default", hasActionRequest: false };
-            logRecords.push({ kind: "triage", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, channelName: burst.channelName, messageCount: burst.messages.length, ...decision, usedFlash: triage.usedFlash, ...(triage.error ? { flashError: triage.error } : {}) });
-
-            if (decision.priority === "digest") {
-              upsertPendingDigest(state.pendingDigests, burst, decision, nowMs);
-              continue;
-            }
-            if (decision.priority !== "now") continue;
-
-            delete state.pendingDigests[burst.convKey];
-
-            let info = prefetchedInfo.get(burst.convKey);
-            if (!info && burst.channelId && !burst.channelId.startsWith("usernoted:") && tickDeadlineMs - wallNow() >= POST_TRIAGE_CONTEXT_RESERVE_MS) {
-              const fetched = await fetchSlackContext(ctx.mcp, burst.channelId, burst.threadTs, burst.threadTs ? 8 : 6);
-              info = interpretFetchedContext(fetched, burst);
-            }
-            const contextText = info?.contextText || "";
-            const botParticipated = info ? info.botParticipated : Boolean(burst.botParticipated || state.botParticipatedThreads[burst.convKey]);
-            if (info?.ownerRepliedLive) {
-              logRecords.push({ kind: "burst_dropped", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, reason: "owner_replied_confirmed_in_context" });
-              continue;
-            }
-            const targetMode = resolveTargetMode(decision.targetBot);
-            if (targetMode.notify === "silent") {
-              const canWakeInSilent =
-                targetMode.outbound === "normal" ||
-                (targetMode.outbound === "ooo_facts" && Boolean(botParticipated && burst.hasHumanMessage));
-              if (!canWakeInSilent) {
+          if (triage.transportUnreachable) {
+            const requeuedKeys = [];
+            const expiredKeys = [];
+            let earliestRetryAtMs = 0;
+            for (const burst of activeBursts) {
+              const deferredSinceMs = Number(burst.transportDeferredSinceMs || burst.firstEventAtMs || nowMs);
+              const attempts = Number(burst.transportRetryCount || 0) + 1;
+              if (nowMs - deferredSinceMs >= TRANSPORT_DEFER_MAX_AGE_MS) {
+                expiredKeys.push(burst.convKey);
                 logRecords.push({
-                  kind: "mode_suppressed",
+                  kind: "triage_dropped_transport_expired",
                   loggedAt: new Date(nowMs).toISOString(),
                   convKey: burst.convKey,
                   channelName: burst.channelName,
-                  messageCount: burst.messages.length,
-                  targetBot: decision.targetBot,
-                  mode: targetMode.mode,
-                  reason: `mode_suppressed:notify=silent,outbound=${targetMode.outbound}`,
+                  deferredMs: nowMs - deferredSinceMs,
+                  attempts,
+                  error: String(triage.error || "").slice(0, 200),
                 });
                 continue;
               }
-            } else if (targetMode.notify === "p0_only") {
-              const canWakeInP0Only =
-                Boolean(burst.urgent) || (targetMode.outbound !== "silent" && Boolean(botParticipated && burst.hasHumanMessage));
-              if (!canWakeInP0Only) {
+              const backoffMs = TRANSPORT_BACKOFF_STEPS_MS[Math.min(attempts - 1, TRANSPORT_BACKOFF_STEPS_MS.length - 1)];
+              const nextRetryAtMs = nowMs + backoffMs;
+              if (!earliestRetryAtMs || nextRetryAtMs < earliestRetryAtMs) earliestRetryAtMs = nextRetryAtMs;
+              const requeued = {
+                ...burst,
+                transportDeferred: true,
+                transportDeferredSinceMs: deferredSinceMs,
+                transportRetryCount: attempts,
+                nextRetryAtMs,
+              };
+              delete requeued.recentContext;
+              delete requeued.budgetDeferred;
+              state.pendingBursts[burst.convKey] = requeued;
+              requeuedKeys.push(burst.convKey);
+            }
+            logRecords.push({
+              kind: "triage_deferred_transport_unreachable",
+              loggedAt: new Date(nowMs).toISOString(),
+              deferredCount: requeuedKeys.length,
+              expiredCount: expiredKeys.length,
+              convKeys: requeuedKeys,
+              ...(earliestRetryAtMs ? { nextRetryAt: new Date(earliestRetryAtMs).toISOString() } : {}),
+              error: String(triage.error || "").slice(0, 200),
+            });
+          } else {
+            // Sticky routing: a thread already routed to a bot stays with that bot, so one conversation never pings two bots.
+            state.routeByConv = state.routeByConv || {};
+            for (const d of triage.decisions) {
+              const prev = state.routeByConv[d.convKey];
+              if (prev && bots.some((b) => b.id === prev.bot) && !d.convKey.endsWith(":root")) d.targetBot = prev.bot;
+              if (d.priority === "now" || d.priority === "digest") state.routeByConv[d.convKey] = { bot: d.targetBot, atMs: nowMs };
+            }
+            const decisionMap = new Map(triage.decisions.map((d) => [d.convKey, d]));
+
+            for (const burst of activeBursts) {
+              const decision = decisionMap.get(burst.convKey) || { convKey: burst.convKey, priority: "log", targetBot: config.defaultBotId || "chief-of-staff", reason: "default", hasActionRequest: false };
+              logRecords.push({ kind: "triage", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, channelName: burst.channelName, messageCount: burst.messages.length, ...decision, usedFlash: triage.usedFlash, ...(triage.error ? { flashError: triage.error } : {}) });
+
+              if (decision.priority === "digest") {
                 upsertPendingDigest(state.pendingDigests, burst, decision, nowMs);
-                logRecords.push({
-                  kind: "mode_deferred",
-                  loggedAt: new Date(nowMs).toISOString(),
-                  convKey: burst.convKey,
-                  channelName: burst.channelName,
-                  targetBot: decision.targetBot,
-                  mode: targetMode.mode,
-                  reason: "mode_deferred_to_digest",
-                });
                 continue;
               }
-            }
-            const bucket = nowBatchesByBot.get(decision.targetBot) || [];
-            bucket.push({ convKey: burst.convKey, formatted: formatNowNotification({ burst, decision, contextText, botParticipated, ownerName, replyPolicyMode }) });
-            nowBatchesByBot.set(decision.targetBot, bucket);
-          }
+              if (decision.priority !== "now") continue;
 
-          for (const [targetBotId, entries] of nowBatchesByBot.entries()) {
-            const payload = prependFleetModeBanner(
-              entries.map((e) => e.formatted).join("\n\n---\n\n"),
-              resolveTargetMode(targetBotId),
-              modeTimeZone,
-            );
-            deliveries.push({ convKeys: entries.map((e) => e.convKey), ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: payload, priority: "now", nowMs }) });
+              delete state.pendingDigests[burst.convKey];
+
+              let info = prefetchedInfo.get(burst.convKey);
+              if (!info && burst.channelId && !burst.channelId.startsWith("usernoted:") && tickDeadlineMs - wallNow() >= POST_TRIAGE_CONTEXT_RESERVE_MS) {
+                const fetched = await fetchSlackContext(ctx.mcp, burst.channelId, burst.threadTs, burst.threadTs ? 8 : 6);
+                info = interpretFetchedContext(fetched, burst);
+              }
+              const contextText = info?.contextText || "";
+              const botParticipated = info ? info.botParticipated : Boolean(burst.botParticipated || state.botParticipatedThreads[burst.convKey]);
+              if (info?.ownerRepliedLive) {
+                logRecords.push({ kind: "burst_dropped", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, reason: "owner_replied_confirmed_in_context" });
+                continue;
+              }
+              const targetMode = resolveTargetMode(decision.targetBot);
+              if (targetMode.notify === "silent") {
+                const canWakeInSilent =
+                  targetMode.outbound === "normal" ||
+                  (targetMode.outbound === "ooo_facts" && Boolean(botParticipated && burst.hasHumanMessage));
+                if (!canWakeInSilent) {
+                  logRecords.push({
+                    kind: "mode_suppressed",
+                    loggedAt: new Date(nowMs).toISOString(),
+                    convKey: burst.convKey,
+                    channelName: burst.channelName,
+                    messageCount: burst.messages.length,
+                    targetBot: decision.targetBot,
+                    mode: targetMode.mode,
+                    reason: `mode_suppressed:notify=silent,outbound=${targetMode.outbound}`,
+                  });
+                  continue;
+                }
+              } else if (targetMode.notify === "p0_only") {
+                const canWakeInP0Only =
+                  Boolean(burst.urgent) || (targetMode.outbound !== "silent" && Boolean(botParticipated && burst.hasHumanMessage));
+                if (!canWakeInP0Only) {
+                  upsertPendingDigest(state.pendingDigests, burst, decision, nowMs);
+                  logRecords.push({
+                    kind: "mode_deferred",
+                    loggedAt: new Date(nowMs).toISOString(),
+                    convKey: burst.convKey,
+                    channelName: burst.channelName,
+                    targetBot: decision.targetBot,
+                    mode: targetMode.mode,
+                    reason: "mode_deferred_to_digest",
+                  });
+                  continue;
+                }
+              }
+              const bucket = nowBatchesByBot.get(decision.targetBot) || [];
+              bucket.push({ convKey: burst.convKey, formatted: formatNowNotification({ burst, decision, contextText, botParticipated, ownerName, replyPolicyMode }) });
+              nowBatchesByBot.set(decision.targetBot, bucket);
+            }
+
+            for (const [targetBotId, entries] of nowBatchesByBot.entries()) {
+              const payload = prependFleetModeBanner(
+                entries.map((e) => e.formatted).join("\n\n---\n\n"),
+                resolveTargetMode(targetBotId),
+                modeTimeZone,
+              );
+              deliveries.push({ convKeys: entries.map((e) => e.convKey), ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: payload, priority: "now", nowMs }) });
+            }
           }
         }
       }

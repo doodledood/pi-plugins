@@ -1,6 +1,6 @@
 // Shared zero-token GitHub PR watcher for Pi bots.
 // Reads <bot.dir>/pr-watches.json:
-//   [{ id?, url?, repo?, number?, on?, requiredChecks?, autoUnsubscribeOn?, emitIfAlreadyApproved?, emitIfAlreadyReady?, emitIfAlreadyGreen?, until?, expiresAt?, note?, notifyOnExpire? }]
+//   [{ id?, url?, repo?, number?, on?, requiredChecks?, autoUnsubscribeOn?, emitIfAlreadyApproved?, emitIfAlreadyReady?, emitIfAlreadyGreen?, emitCiGreenBeforeApproval?, allowWhileAway?, until?, expiresAt?, note?, notifyOnExpire? }]
 // Polls GitHub via `gh pr view` at zero LLM tokens, supports subscribing/unsubscribing by editing
 // pr-watches.json, auto-removes expired or auto-unsubscribed watches atomically, and wakes the bot
 // only when tracked PR state transitions match.
@@ -45,7 +45,67 @@ function readModeTimeZone(botsRoot) {
 const execFileAsync = promisify(execFile);
 
 const PR_URL_RE = /github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/i;
+export const DEFAULT_ON_EVENTS = [
+  "ready_to_merge",
+  "ci_failed",
+  "changes_requested",
+  "conflict",
+  "approved",
+  "merged",
+  "closed",
+];
 const DEFAULT_AUTO_UNSUBSCRIBE_ON = ["merged", "closed"];
+const KNOWN_BOT_REVIEW_LOGINS = new Set([
+  "github-actions",
+  "cursor",
+  "cursor-bugbot",
+  "bugbot",
+  "copilot",
+  "copilot-pull-request-reviewer",
+  "dependabot",
+  "renovate",
+  "coderabbitai",
+  "codecov",
+  "sonarcloud",
+  "snyk-bot",
+  "greptile-apps",
+  "graphite-app",
+  "vercel",
+  "netlify",
+  "danger-js",
+  "linear",
+  "claude",
+  "chatgpt-codex-connector",
+]);
+
+export function isBotReviewAuthor(author) {
+  if (!author) return false;
+  if (typeof author === "object") {
+    if (author.__typename === "Bot" || author.type === "Bot" || author.is_bot === true) return true;
+  }
+  const rawLogin = typeof author === "string" ? author : typeof author.login === "string" ? author.login : "";
+  const login = rawLogin.trim().toLowerCase();
+  if (!login) return false;
+  if (login.endsWith("[bot]") || /[-_]bot$/.test(login)) return true;
+  const base = login.replace(/\[bot\]$/, "");
+  return KNOWN_BOT_REVIEW_LOGINS.has(base);
+}
+
+function normalizeReviewsForDiff(reviewsStr) {
+  return String(reviewsStr || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .filter((entry) => {
+      const idx = entry.lastIndexOf(":");
+      if (idx <= 0) return true;
+      const login = entry.slice(0, idx);
+      const state = entry.slice(idx + 1);
+      return !(state === "COMMENTED" && isBotReviewAuthor(login));
+    })
+    .sort()
+    .join(",");
+}
 const RULES_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const ERROR_ALERT_THRESHOLD = 2;
 const PR_POLL_CONCURRENCY = 6;
@@ -261,6 +321,7 @@ export function evaluateRequiredChecks(rollup = [], requiredChecks = []) {
 
 export function buildSnapshot(pr, requiredChecks = []) {
   const latestByAuthor = (pr.latestReviews || [])
+    .filter((r) => !(r?.state === "COMMENTED" && isBotReviewAuthor(r?.author)))
     .map((r) => `${r.author?.login || "unknown"}:${r.state}`)
     .sort()
     .join(",");
@@ -277,7 +338,7 @@ export function buildSnapshot(pr, requiredChecks = []) {
     state === "OPEN" &&
     reviewDecision === "APPROVED" &&
     mergeable === "MERGEABLE" &&
-    !["DIRTY", "CONFLICTING", "DRAFT"].includes(mergeStateStatus) &&
+    !["DIRTY", "CONFLICTING", "DRAFT", "UNKNOWN"].includes(mergeStateStatus) &&
     checksReady;
 
   return {
@@ -304,6 +365,41 @@ export function buildSnapshot(pr, requiredChecks = []) {
   };
 }
 
+// GitHub briefly returns mergeable/mergeStateStatus="UNKNOWN" for every open PR targeting a base
+// branch whenever any commit lands on that base. Carrying forward the last-known mergeability
+// (and readyToMerge when review + required checks still hold on the same head/base) prevents
+// transient recomputation ticks from re-firing ready_to_merge, conflict, or mergeability_change.
+export function stabilizeSnapshot(prev, curr) {
+  if (!prev || curr.state !== "OPEN" || prev.state !== "OPEN") return curr;
+  if (prev.head !== curr.head || prev.base !== curr.base) return curr;
+  const mergeableUnknown = curr.mergeable === "UNKNOWN";
+  const mergeStateUnknown = curr.mergeStateStatus === "UNKNOWN";
+  if (!mergeableUnknown && !mergeStateUnknown) return curr;
+
+  const preservedMergeable =
+    mergeableUnknown && prev.mergeable && prev.mergeable !== "UNKNOWN"
+      ? prev.mergeable
+      : curr.mergeable;
+  const preservedMergeStateStatus =
+    mergeStateUnknown && prev.mergeStateStatus && prev.mergeStateStatus !== "UNKNOWN"
+      ? prev.mergeStateStatus
+      : curr.mergeStateStatus;
+  const preservedReadyToMerge = Boolean(
+    prev.readyToMerge &&
+      curr.reviewDecision === "APPROVED" &&
+      curr.checksReady &&
+      preservedMergeable === "MERGEABLE" &&
+      !["DIRTY", "CONFLICTING", "DRAFT", "UNKNOWN"].includes(preservedMergeStateStatus),
+  );
+
+  return {
+    ...curr,
+    mergeable: preservedMergeable,
+    mergeStateStatus: preservedMergeStateStatus,
+    readyToMerge: preservedReadyToMerge,
+  };
+}
+
 export function detectEvents(prev, curr) {
   const events = new Set();
 
@@ -324,7 +420,9 @@ export function detectEvents(prev, curr) {
     else events.add("state_change");
   }
 
-  if (prev.reviewDecision !== curr.reviewDecision || prev.reviews !== curr.reviews) {
+  const prevReviewsNorm = normalizeReviewsForDiff(prev.reviews);
+  const currReviewsNorm = normalizeReviewsForDiff(curr.reviews);
+  if (prev.reviewDecision !== curr.reviewDecision || prevReviewsNorm !== currReviewsNorm) {
     events.add("review_change");
     if (curr.reviewDecision === "APPROVED" && prev.reviewDecision !== "APPROVED") {
       events.add("approved");
@@ -333,9 +431,9 @@ export function detectEvents(prev, curr) {
       events.add("changes_requested");
     }
     const prevApprovedAuthors = new Set(
-      (prev.reviews || "").split(",").filter((x) => x.endsWith(":APPROVED")),
+      prevReviewsNorm.split(",").filter((x) => x.endsWith(":APPROVED")),
     );
-    for (const entry of (curr.reviews || "").split(",").filter((x) => x.endsWith(":APPROVED"))) {
+    for (const entry of currReviewsNorm.split(",").filter((x) => x.endsWith(":APPROVED"))) {
       if (!prevApprovedAuthors.has(entry)) events.add("approved");
     }
   }
@@ -361,9 +459,13 @@ export function detectEvents(prev, curr) {
     }
   }
 
-  if (prev.mergeable !== curr.mergeable || prev.mergeStateStatus !== curr.mergeStateStatus) {
+  const mergeableKnown = curr.state !== "OPEN" || curr.mergeable !== "UNKNOWN";
+  const mergeStateKnown = curr.state !== "OPEN" || curr.mergeStateStatus !== "UNKNOWN";
+  const mergeableChanged = mergeableKnown && prev.mergeable !== curr.mergeable;
+  const mergeStateChanged = mergeStateKnown && prev.mergeStateStatus !== curr.mergeStateStatus;
+  if (mergeableChanged || mergeStateChanged) {
     events.add("mergeability_change");
-    if (curr.mergeable === "CONFLICTING" && prev.mergeable !== "CONFLICTING") {
+    if (mergeableChanged && curr.mergeable === "CONFLICTING" && prev.mergeable !== "CONFLICTING") {
       events.add("conflict");
     }
   }
@@ -634,19 +736,28 @@ export async function run(ctx, deps = {}) {
     const autoUnsubEvents = Array.isArray(watch.autoUnsubscribeOn)
       ? watch.autoUnsubscribeOn
       : DEFAULT_AUTO_UNSUBSCRIBE_ON;
-    const onFilter = Array.isArray(watch.on) && watch.on.length > 0 ? new Set(watch.on) : null;
+    const explicitOn = Array.isArray(watch.on) && watch.on.length > 0 ? new Set(watch.on) : null;
+    const onFilter = explicitOn ?? new Set(DEFAULT_ON_EVENTS);
+    const suppressCiGreenBeforeApproval =
+      onFilter.has("ready_to_merge") &&
+      watch.emitCiGreenBeforeApproval !== true &&
+      curr.reviewDecision !== "APPROVED";
+    const effectiveEvents = suppressCiGreenBeforeApproval
+      ? events.filter((e) => e !== "ci_green")
+      : events;
 
     let shouldNotify = false;
     let matchedEvents = [];
 
     if (!prev) {
       // Cold start: wake immediately if already terminal (merged/closed), explicitly opted into
-      // emitIfAlreadyApproved/emitIfAlreadyReady/emitIfAlreadyGreen, or watching `ready_to_merge`/`ci_green` on an already-ready PR.
+      // emitIfAlreadyApproved/emitIfAlreadyReady/emitIfAlreadyGreen, or explicitly watching `ready_to_merge`/`ci_green` on an already-ready PR.
       const wantReadyOnCold =
-        watch.emitIfAlreadyReady === true || Boolean(onFilter && onFilter.has("ready_to_merge"));
+        watch.emitIfAlreadyReady === true || Boolean(explicitOn && explicitOn.has("ready_to_merge"));
       const wantGreenOnCold =
-        watch.emitIfAlreadyGreen === true || Boolean(onFilter && onFilter.has("ci_green"));
-      const coldTriggerEvents = events.filter(
+        !suppressCiGreenBeforeApproval &&
+        (watch.emitIfAlreadyGreen === true || Boolean(explicitOn && explicitOn.has("ci_green")));
+      const coldTriggerEvents = effectiveEvents.filter(
         (e) =>
           e === "merged" ||
           e === "closed" ||
@@ -658,10 +769,10 @@ export async function run(ctx, deps = {}) {
         shouldNotify = true;
         matchedEvents = coldTriggerEvents;
       }
-    } else if (events.length > 0) {
-      matchedEvents = onFilter ? events.filter((e) => onFilter.has(e)) : events;
+    } else if (effectiveEvents.length > 0) {
+      matchedEvents = effectiveEvents.filter((e) => onFilter.has(e));
       // Always notify on terminal events even if omitted from `on`, when they cause auto-unsubscribe.
-      const terminalAuto = events.filter((e) => autoUnsubEvents.includes(e));
+      const terminalAuto = effectiveEvents.filter((e) => autoUnsubEvents.includes(e));
       for (const e of terminalAuto) {
         if (!matchedEvents.includes(e)) matchedEvents.push(e);
       }
@@ -669,20 +780,21 @@ export async function run(ctx, deps = {}) {
     }
 
     const shouldAutoUnsub =
-      autoUnsubEvents.some((e) => events.includes(e)) &&
+      autoUnsubEvents.some((e) => effectiveEvents.includes(e)) &&
       (prev !== null ||
         curr.state === "MERGED" ||
         curr.state === "CLOSED" ||
-        (watch.emitIfAlreadyApproved === true && events.includes("approved")) ||
-        ((watch.emitIfAlreadyReady === true || Boolean(onFilter && onFilter.has("ready_to_merge"))) &&
-          events.includes("ready_to_merge")) ||
-        ((watch.emitIfAlreadyGreen === true || Boolean(onFilter && onFilter.has("ci_green"))) &&
-          events.includes("ci_green")));
+        (watch.emitIfAlreadyApproved === true && effectiveEvents.includes("approved")) ||
+        ((watch.emitIfAlreadyReady === true || Boolean(explicitOn && explicitOn.has("ready_to_merge"))) &&
+          effectiveEvents.includes("ready_to_merge")) ||
+        (!suppressCiGreenBeforeApproval &&
+          (watch.emitIfAlreadyGreen === true || Boolean(explicitOn && explicitOn.has("ci_green"))) &&
+          effectiveEvents.includes("ci_green")));
 
     if (shouldAutoUnsub) {
       idsToRemove.add(target.id);
     } else {
-      nextSnapshots[target.id] = curr;
+      nextSnapshots[target.id] = stabilizeSnapshot(prev, curr);
     }
 
     if (shouldNotify) {
