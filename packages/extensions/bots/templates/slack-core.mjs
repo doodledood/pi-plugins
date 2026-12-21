@@ -822,8 +822,11 @@ export function hasConfiguredTriageModel(config) {
   );
 }
 
+export const TRANSPORT_DEFER_MAX_AGE_MS = 6 * 3600 * 1000;
+export const TRANSPORT_BACKOFF_STEPS_MS = [2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000];
+
 const TRANSPORT_UNREACHABLE_RE =
-  /\b(?:UND_ERR_CONNECT_TIMEOUT|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN)\b|Connect Timeout Error/i;
+  /\b(?:UND_ERR_CONNECT_TIMEOUT|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ETIMEDOUT)\b|Connect Timeout Error|\bfetch failed\b/i;
 
 function isTimeoutError(err) {
   if (err && typeof err === "object" && (err.code === "ETIMEDOUT" || err.name === "TimeoutError")) return true;
@@ -831,13 +834,18 @@ function isTimeoutError(err) {
   return /\b(?:timed?\s*out|timeout|etimedout)\b/i.test(msg);
 }
 
-function isTransportUnreachableError(err) {
+export function isTransportUnreachableError(err) {
   if (err && typeof err === "object") {
+    if (err.code === "TRANSPORT_UNREACHABLE") return true;
     const code = String(err.code || err.cause?.code || "");
     if (TRANSPORT_UNREACHABLE_RE.test(code)) return true;
   }
   const msg = err instanceof Error ? err.message : String(err ?? "");
   return TRANSPORT_UNREACHABLE_RE.test(msg);
+}
+
+export function isTriageTransportUnreachableError(err) {
+  return Boolean(err && typeof err === "object" && err.code === "TRANSPORT_UNREACHABLE");
 }
 
 function extractModelProvider(model) {
@@ -870,6 +878,9 @@ export async function runPiFlashJson({
 
   const queue = buildTriageAttempts(t);
   const errors = [];
+  let sawTransportUnreachable = false;
+  let sawOtherError = false;
+  const unreachableProviders = new Set();
   while (queue.length > 0) {
     if (signal?.aborted) throw new Error("aborted");
     const remainingAttempts = queue.length;
@@ -879,6 +890,7 @@ export async function runPiFlashJson({
       const remainingMs = Math.floor(deadlineMs - now());
       if (remainingMs < 1_000) {
         errors.push("budget exhausted");
+        sawOtherError = true;
         break;
       }
       const fairShareMs = Math.max(MIN_FAIR_SHARE_MS, Math.floor(remainingMs / remainingAttempts));
@@ -897,10 +909,17 @@ export async function runPiFlashJson({
     } catch (err) {
       errors.push(`${attempt.model || "default"}(${attempt.serviceTier || "std"}): ${err instanceof Error ? err.message : String(err)}`);
       const provider = extractModelProvider(attempt.model);
-      // A TCP/DNS connect failure (e.g. UND_ERR_CONNECT_TIMEOUT, ECONNREFUSED, ENOTFOUND) means
+      const transportDown = isTransportUnreachableError(err);
+      if (transportDown) {
+        sawTransportUnreachable = true;
+        if (provider) unreachableProviders.add(provider);
+      } else {
+        sawOtherError = true;
+      }
+      // A TCP/DNS connect failure (e.g. UND_ERR_CONNECT_TIMEOUT, ECONNREFUSED, ENOTFOUND, ETIMEDOUT, fetch failed) means
       // the provider's gateway itself is unreachable — skip remaining attempts on that same provider
       // so distinct-provider fallbacks run immediately (or fail fast instead of burning the whole tick).
-      if (provider && isTransportUnreachableError(err) && queue.length > 0) {
+      if (provider && transportDown && queue.length > 0) {
         let skipped = 0;
         for (let i = queue.length - 1; i >= 0; i--) {
           if (extractModelProvider(queue[i].model) === provider) {
@@ -928,7 +947,16 @@ export async function runPiFlashJson({
       }
     }
   }
-  throw new Error(errors.join(" -> "));
+  const finalErr = new Error(errors.join(" -> "));
+  if (sawTransportUnreachable && !sawOtherError) {
+    finalErr.code = "TRANSPORT_UNREACHABLE";
+    if (unreachableProviders.size === 1) {
+      finalErr.provider = [...unreachableProviders][0];
+    } else if (unreachableProviders.size > 1) {
+      finalErr.providers = [...unreachableProviders];
+    }
+  }
+  throw finalErr;
 }
 
 export async function fetchSlackContext(mcp, channelId, threadTs, limit = 10) {

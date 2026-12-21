@@ -28,11 +28,14 @@ import {
 import serviceTierExtension from "../packages/extensions/bots/templates/pi-service-tier.mjs";
 import {
   buildSnapshot,
+  DEFAULT_ON_EVENTS,
   detectEvents,
   evaluateRequiredChecks,
   formatExecError as formatPrExecError,
+  isBotReviewAuthor,
   parsePrTarget,
   run as runPrWatch,
+  stabilizeSnapshot,
 } from "../packages/extensions/bots/templates/pr-watch.mjs";
 import {
   advanceRepoAuditWatermark,
@@ -57,6 +60,8 @@ import {
   extractSlackMessageLink,
   invokePiOnce,
   isBotSlackWatchHealthy,
+  isTransportUnreachableError,
+  isTriageTransportUnreachableError,
   isWithinWorkHours,
   loadActiveSlackWatches,
   loadSlackConfig,
@@ -64,6 +69,8 @@ import {
   resolveReplyPolicyMode,
   runPiFlashJson,
   sendSelfDmMessage,
+  TRANSPORT_BACKOFF_STEPS_MS,
+  TRANSPORT_DEFER_MAX_AGE_MS,
   unwrapSlackMcpPayload,
 } from "../packages/extensions/bots/templates/slack-core.mjs";
 import {
@@ -763,6 +770,7 @@ test("pr-watch: targets, transitions, requiredChecks via run(), concurrent edit 
         {
           id: "pr-42",
           url: "https://github.com/example-org/example-repo/pull/42",
+          on: ["ci_green", "ci_failed", "approved"],
           requiredChecks: ["CI / unit"],
           autoUnsubscribeOn: ["approved", "merged", "closed"],
         },
@@ -6575,5 +6583,761 @@ test("fleet mode per-bot overrides route slack-inbox, repo-audit-watch, and pres
     assert.deepEqual(patched.bots, { billing: { execution: "normal", outbound: "normal" } });
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pr-watch: omitted `on` defaults to DEFAULT_ON_EVENTS (never raw ci_change), suppresses pre-approval ci_green with ready_to_merge unless emitCiGreenBeforeApproval, ignores bot COMMENTED churn, and stabilizes transient UNKNOWN mergeability", async () => {
+  assert.ok(!DEFAULT_ON_EVENTS.includes("ci_change"));
+  assert.ok(!DEFAULT_ON_EVENTS.includes("ci_green"));
+  assert.deepEqual(DEFAULT_ON_EVENTS, [
+    "ready_to_merge",
+    "ci_failed",
+    "changes_requested",
+    "conflict",
+    "approved",
+    "merged",
+    "closed",
+  ]);
+
+  assert.equal(isBotReviewAuthor({ login: "cursor" }), true);
+  assert.equal(isBotReviewAuthor({ login: "github-actions" }), true);
+  assert.equal(isBotReviewAuthor({ login: "my-tool[bot]" }), true);
+  assert.equal(isBotReviewAuthor({ login: "custom-app", __typename: "Bot" }), true);
+  assert.equal(isBotReviewAuthor({ login: "alice-dev" }), false);
+  assert.equal(isBotReviewAuthor({ login: "talbot" }), false);
+
+  const makeHarness = (dir, initialState = {}) => {
+    let state = initialState;
+    const emitted = [];
+    return {
+      emitted,
+      getState: () => state,
+      ctx: {
+        bot: { id: "ops", dir },
+        get state() {
+          return state;
+        },
+        async saveState(next) {
+          state = next;
+        },
+        emit(msg) {
+          emitted.push(msg);
+        },
+        signal: new AbortController().signal,
+      },
+    };
+  };
+
+  // 1. Omitted `on` ignores raw ci_change and pre-approval ci_green, still wakes on ci_failed
+  const dirDefault = mkdtempSync(join(tmpdir(), "pi-pr-default-on-"));
+  try {
+    writeFileSync(
+      join(dirDefault, "pr-watches.json"),
+      JSON.stringify([{ id: "default-pr", url: "https://github.com/example-org/billing-api/pull/501" }]),
+    );
+    let pr = makePr({
+      number: 501,
+      statusCheckRollup: [
+        { __typename: "CheckRun", name: "CI", status: "IN_PROGRESS", conclusion: null },
+        { __typename: "CheckRun", name: "Lint", status: "IN_PROGRESS", conclusion: null },
+      ],
+    });
+    const h = makeHarness(dirDefault);
+    await runPrWatch(h.ctx, { fetchPr: async () => pr, nowMs: 1_000_000 });
+    assert.equal(h.emitted.length, 0);
+
+    pr = makePr({
+      number: 501,
+      statusCheckRollup: [
+        { __typename: "CheckRun", name: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+        { __typename: "CheckRun", name: "Lint", status: "IN_PROGRESS", conclusion: null },
+      ],
+    });
+    await runPrWatch(h.ctx, { fetchPr: async () => pr, nowMs: 1_060_000 });
+    assert.equal(h.emitted.length, 0, "omitted `on` must not wake on raw ci_change");
+
+    pr = makePr({
+      number: 501,
+      statusCheckRollup: [
+        { __typename: "CheckRun", name: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+        { __typename: "CheckRun", name: "Lint", status: "COMPLETED", conclusion: "SUCCESS" },
+      ],
+    });
+    await runPrWatch(h.ctx, { fetchPr: async () => pr, nowMs: 1_120_000 });
+    assert.equal(h.emitted.length, 0);
+
+    pr = makePr({
+      number: 501,
+      statusCheckRollup: [
+        { __typename: "CheckRun", name: "CI", status: "COMPLETED", conclusion: "FAILURE" },
+        { __typename: "CheckRun", name: "Lint", status: "COMPLETED", conclusion: "SUCCESS" },
+      ],
+    });
+    await runPrWatch(h.ctx, { fetchPr: async () => pr, nowMs: 1_180_000 });
+    assert.equal(h.emitted.length, 1);
+    assert.match(h.emitted[0], /Events: ci_failed/);
+  } finally {
+    rmSync(dirDefault, { recursive: true, force: true });
+  }
+
+  // 2. ci_green suppressed before approval when ready_to_merge is in `on` unless emitCiGreenBeforeApproval:true
+  const dirGreen = mkdtempSync(join(tmpdir(), "pi-pr-cigreen-"));
+  try {
+    writeFileSync(
+      join(dirGreen, "pr-watches.json"),
+      JSON.stringify([
+        {
+          id: "suppressed-pr",
+          url: "https://github.com/example-org/billing-api/pull/601",
+          on: ["ready_to_merge", "ci_green", "ci_failed", "approved"],
+        },
+        {
+          id: "optin-pr",
+          url: "https://github.com/example-org/billing-api/pull/602",
+          on: ["ready_to_merge", "ci_green", "ci_failed"],
+          emitCiGreenBeforeApproval: true,
+        },
+      ]),
+    );
+    const pending = [{ __typename: "CheckRun", name: "CI", status: "IN_PROGRESS", conclusion: null }];
+    const green = [{ __typename: "CheckRun", name: "CI", status: "COMPLETED", conclusion: "SUCCESS" }];
+    let pr601 = makePr({ number: 601, reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: pending });
+    let pr602 = makePr({ number: 602, reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: pending });
+    const h = makeHarness(dirGreen);
+    const fetchPr = async (_repo, num) => (num === 601 ? pr601 : pr602);
+
+    await runPrWatch(h.ctx, { fetchPr, nowMs: 1_000_000 });
+    assert.equal(h.emitted.length, 0);
+
+    pr601 = makePr({ number: 601, reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: green });
+    pr602 = makePr({ number: 602, reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: green });
+    await runPrWatch(h.ctx, { fetchPr, nowMs: 1_060_000 });
+    assert.equal(h.emitted.length, 1);
+    assert.match(h.emitted[0], /optin-pr[\s\S]*Events: ci_green/);
+    assert.doesNotMatch(h.emitted[0], /suppressed-pr/);
+
+    pr601 = makePr({
+      number: 601,
+      reviewDecision: "APPROVED",
+      mergeable: "MERGEABLE",
+      mergeStateStatus: "CLEAN",
+      statusCheckRollup: green,
+    });
+    await runPrWatch(h.ctx, { fetchPr, nowMs: 1_120_000 });
+    assert.equal(h.emitted.length, 2);
+    assert.match(h.emitted[1], /suppressed-pr[\s\S]*approved[\s\S]*ready_to_merge/);
+
+    // Cold start on already-green unapproved PR with ready_to_merge stays quiet and does not auto-unsubscribe
+    const dirCold = mkdtempSync(join(tmpdir(), "pi-pr-cigreen-cold-"));
+    try {
+      writeFileSync(
+        join(dirCold, "pr-watches.json"),
+        JSON.stringify([
+          {
+            id: "cold-unapproved",
+            url: "https://github.com/example-org/billing-api/pull/603",
+            on: ["ready_to_merge", "ci_green"],
+            autoUnsubscribeOn: ["ci_green", "merged", "closed"],
+          },
+        ]),
+      );
+      const hCold = makeHarness(dirCold);
+      await runPrWatch(hCold.ctx, {
+        fetchPr: async () => makePr({ number: 603, reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: green }),
+        nowMs: 1_000_000,
+      });
+      assert.equal(hCold.emitted.length, 0);
+      assert.equal(JSON.parse(readFileSync(join(dirCold, "pr-watches.json"), "utf8")).length, 1);
+    } finally {
+      rmSync(dirCold, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dirGreen, { recursive: true, force: true });
+  }
+
+  // 3. Bot-only COMMENTED churn ignored on review_change; human COMMENTED & bot CHANGES_REQUESTED still wake
+  const dirBots = mkdtempSync(join(tmpdir(), "pi-pr-bot-reviews-"));
+  try {
+    writeFileSync(
+      join(dirBots, "pr-watches.json"),
+      JSON.stringify([
+        {
+          id: "bot-churn",
+          url: "https://github.com/example-org/billing-api/pull/701",
+          on: ["review_change", "approved", "changes_requested"],
+        },
+      ]),
+    );
+    const legacySnapshot = { ...buildSnapshot(makePr({ number: 701 })), reviews: "cursor:COMMENTED" };
+    const h = makeHarness(dirBots, { snapshots: { "bot-churn": legacySnapshot } });
+    let latestReviews = [
+      { author: { login: "cursor" }, state: "COMMENTED" },
+      { author: { login: "github-actions" }, state: "COMMENTED" },
+      { author: { login: "some-checker", __typename: "Bot" }, state: "COMMENTED" },
+    ];
+    let reviewDecision = "REVIEW_REQUIRED";
+    const fetchPr = async () => makePr({ number: 701, reviewDecision, latestReviews });
+
+    await runPrWatch(h.ctx, { fetchPr, nowMs: 1_000_000 });
+    assert.equal(h.emitted.length, 0);
+
+    latestReviews = [...latestReviews, { author: { login: "alice" }, state: "COMMENTED" }];
+    await runPrWatch(h.ctx, { fetchPr, nowMs: 1_060_000 });
+    assert.equal(h.emitted.length, 1);
+    assert.match(h.emitted[0], /Events: review_change/);
+    assert.match(h.emitted[0], /alice:COMMENTED/);
+
+    latestReviews = [
+      { author: { login: "cursor" }, state: "CHANGES_REQUESTED" },
+      { author: { login: "alice" }, state: "COMMENTED" },
+    ];
+    reviewDecision = "CHANGES_REQUESTED";
+    await runPrWatch(h.ctx, { fetchPr, nowMs: 1_120_000 });
+    assert.equal(h.emitted.length, 2);
+    assert.match(h.emitted[1], /changes_requested/);
+
+    latestReviews = [
+      { author: { login: "cursor" }, state: "COMMENTED" },
+      { author: { login: "alice" }, state: "APPROVED" },
+    ];
+    reviewDecision = "APPROVED";
+    await runPrWatch(h.ctx, { fetchPr, nowMs: 1_180_000 });
+    assert.equal(h.emitted.length, 3);
+    assert.match(h.emitted[2], /approved/);
+  } finally {
+    rmSync(dirBots, { recursive: true, force: true });
+  }
+
+  // 4. Transient UNKNOWN mergeability does not re-fire ready_to_merge/conflict/mergeability_change
+  const dirUnknown = mkdtempSync(join(tmpdir(), "pi-pr-unknown-"));
+  try {
+    writeFileSync(
+      join(dirUnknown, "pr-watches.json"),
+      JSON.stringify([
+        {
+          id: "u-pr",
+          url: "https://github.com/example-org/billing-api/pull/801",
+          on: ["approved", "changes_requested", "ci_failed", "ready_to_merge", "conflict", "mergeability_change"],
+        },
+      ]),
+    );
+    const required = ["CI / unit"];
+    const green = [{ __typename: "CheckRun", name: "CI / unit", status: "COMPLETED", conclusion: "SUCCESS" }];
+    let pr = makePr({
+      number: 801,
+      headRefOid: "5f70f05d90000000000000000000000000000000",
+      reviewDecision: "APPROVED",
+      mergeable: "MERGEABLE",
+      mergeStateStatus: "UNSTABLE",
+      statusCheckRollup: green,
+    });
+    const h = makeHarness(dirUnknown);
+    const fetchPr = async () => pr;
+    const fetchRequiredChecks = async () => required;
+
+    await runPrWatch(h.ctx, { fetchPr, fetchRequiredChecks, nowMs: 1_000_000 });
+    assert.equal(h.emitted.length, 1);
+    assert.match(h.emitted[0], /Events: ready_to_merge/);
+
+    pr = { ...pr, mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" };
+    await runPrWatch(h.ctx, { fetchPr, fetchRequiredChecks, nowMs: 1_180_000 });
+    assert.equal(h.emitted.length, 1);
+    assert.equal(h.getState().snapshots["u-pr"].readyToMerge, true);
+    assert.equal(h.getState().snapshots["u-pr"].mergeable, "MERGEABLE");
+
+    pr = { ...pr, mergeable: "MERGEABLE", mergeStateStatus: "UNSTABLE" };
+    await runPrWatch(h.ctx, { fetchPr, fetchRequiredChecks, nowMs: 1_360_000 });
+    assert.equal(h.emitted.length, 1);
+
+    // Real conflict after UNKNOWN still wakes, and partial UNKNOWN stabilizes cleanly
+    pr = { ...pr, mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" };
+    await runPrWatch(h.ctx, { fetchPr, fetchRequiredChecks, nowMs: 1_540_000 });
+    assert.equal(h.emitted.length, 2);
+    assert.match(h.emitted[1], /conflict/);
+
+    const knownReady = buildSnapshot({ ...pr, mergeable: "MERGEABLE", mergeStateStatus: "UNSTABLE" }, required);
+    const partialUnknown = buildSnapshot({ ...pr, mergeable: "MERGEABLE", mergeStateStatus: "UNKNOWN" }, required);
+    assert.equal(partialUnknown.readyToMerge, false);
+    assert.deepEqual(detectEvents(knownReady, partialUnknown), []);
+    const stabilized = stabilizeSnapshot(knownReady, partialUnknown);
+    assert.equal(stabilized.mergeStateStatus, "UNSTABLE");
+    assert.equal(stabilized.readyToMerge, true);
+  } finally {
+    rmSync(dirUnknown, { recursive: true, force: true });
+  }
+});
+
+test("slack-inbox: isNoiseEvent skips U00/USLACKBOT channel lifecycle & subtype noise while preserving real DMs and human messages", () => {
+  const cfg = { botAlertRegex: "\\b(error|failed|alert|p0|outage)\\b" };
+
+  // U00 channel-creation message (even when Slack search marks isBot:false) -> noise
+  assert.equal(
+    isNoiseEvent(
+      {
+        channelName: "#billing-migration",
+        senderId: "U00",
+        senderName: "U00",
+        isBot: false,
+        isDm: false,
+        text: "<@U_ALICE|Alice> created this channel from a conversation with <@U_OWNER|Sam>",
+      },
+      cfg,
+    ).noise,
+    true,
+  );
+
+  // Explicit Slack system subtypes -> noise even when text includes alert keywords
+  for (const subtype of ["channel_join", "channel_purpose", "channel_topic", "channel_leave", "group_join"]) {
+    const res = isNoiseEvent(
+      {
+        channelName: "#incidents",
+        senderId: "U_ALICE",
+        senderName: "Alice",
+        subtype,
+        isDm: false,
+        text: "set the channel purpose: prod error triage",
+      },
+      cfg,
+    );
+    assert.equal(res.noise, true, `subtype ${subtype} must be filtered as noise`);
+    assert.equal(res.brokeThroughAlert, false);
+  }
+
+  // usernoted "@Sam has joined the channel" -> noise
+  assert.equal(
+    isNoiseEvent(
+      {
+        channelName: "#platform-updates",
+        senderId: "",
+        senderName: "#platform-updates",
+        isDm: false,
+        source: "usernoted",
+        text: "@Sam has joined the channel",
+      },
+      cfg,
+    ).noise,
+    true,
+  );
+
+  // U00 / USLACKBOT empty channel event -> noise
+  for (const sysId of ["U00", "USLACKBOT"]) {
+    assert.equal(
+      isNoiseEvent(
+        { channelName: "#infra-prs", senderId: sysId, senderName: sysId, isBot: true, isDm: false, text: "" },
+        cfg,
+      ).noise,
+      true,
+    );
+  }
+
+  // Positive counterparts: real DM from U00 app and real human channel message are NOT filtered
+  assert.equal(
+    isNoiseEvent(
+      {
+        channelName: "DM (Sam, Build App)",
+        senderId: "U00",
+        senderName: "U00",
+        isBot: true,
+        isDm: true,
+        text: "Approval requested on deployment plan",
+      },
+      cfg,
+    ).noise,
+    false,
+  );
+  assert.equal(
+    isNoiseEvent(
+      {
+        channelName: "#billing-api",
+        senderId: "U_BOB",
+        senderName: "Bob",
+        isBot: false,
+        isDm: false,
+        text: "<@U_OWNER> can you check this?",
+      },
+      cfg,
+    ).noise,
+    false,
+  );
+});
+
+test("slack-core, slack-inbox, and slack-watch: transport-unreachable triage errors defer bursts & cursors with bounded backoff and 6h expiry, then recover cleanly", async () => {
+  // 1. slack-core tags TRANSPORT_UNREACHABLE only when every triage attempt fails with a transport error
+  const gatewayCfg = {
+    triage: {
+      model: "gateway/openai/gpt-5-mini",
+      serviceTier: "flex",
+      thinking: "low",
+      fallbackModels: ["gateway/anthropic/claude-haiku-4-5"],
+      timeoutMs: 30_000,
+    },
+  };
+  for (const errMsg of [
+    "Request timed out.: Connect Timeout Error (timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)",
+    "connect ECONNREFUSED 10.0.0.1:443",
+    "getaddrinfo ENOTFOUND gateway.example.internal",
+    "connect ETIMEDOUT 10.0.0.1:443",
+    "TypeError: fetch failed",
+  ]) {
+    let caught = null;
+    try {
+      await runPiFlashJson({
+        sysPrompt: "s",
+        userPrompt: "u",
+        config: gatewayCfg,
+        invoke: async () => {
+          throw new Error(errMsg);
+        },
+      });
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught, `expected error for ${errMsg}`);
+    assert.equal(caught.code, "TRANSPORT_UNREACHABLE", `expected TRANSPORT_UNREACHABLE for ${errMsg}`);
+    assert.equal(caught.provider, "gateway");
+    assert.equal(isTransportUnreachableError(caught), true);
+    assert.equal(isTriageTransportUnreachableError(caught), true);
+  }
+
+  // Non-transport HTTP 503 / generation timeout / mixed transport+503 across providers must NOT be tagged TRANSPORT_UNREACHABLE
+  for (const errMsg of ["provider returned 503 Service Unavailable", "timed out after 15000ms"]) {
+    let caught = null;
+    try {
+      await runPiFlashJson({
+        sysPrompt: "s",
+        userPrompt: "u",
+        config: gatewayCfg,
+        invoke: async () => {
+          throw new Error(errMsg);
+        },
+      });
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught);
+    assert.notEqual(caught.code, "TRANSPORT_UNREACHABLE");
+    assert.equal(isTriageTransportUnreachableError(caught), false);
+  }
+
+  let mixedCaught = null;
+  try {
+    let calls = 0;
+    await runPiFlashJson({
+      sysPrompt: "s",
+      userPrompt: "u",
+      config: {
+        triage: {
+          model: "openai/gpt-5-mini",
+          fallbackModels: ["anthropic/claude-haiku-4-5"],
+          timeoutMs: 30_000,
+        },
+      },
+      invoke: async () => {
+        calls++;
+        throw new Error(calls === 1 ? "connect ECONNREFUSED 127.0.0.1:443" : "provider returned 503");
+      },
+    });
+  } catch (e) {
+    mixedCaught = e;
+  }
+  assert.ok(mixedCaught);
+  assert.notEqual(mixedCaught.code, "TRANSPORT_UNREACHABLE");
+  assert.equal(isTriageTransportUnreachableError(mixedCaught), false);
+
+  // 2. slack-inbox defers bursts on TRANSPORT_UNREACHABLE with bounded backoff & 6h cap, then routes cleanly on recovery
+  const inboxDir = mkdtempSync(join(tmpdir(), "pi-inbox-transport-defer-"));
+  mkdirSync(join(inboxDir, "_shared", "state"), { recursive: true });
+  mkdirSync(join(inboxDir, "chief-of-staff"), { recursive: true });
+  mkdirSync(join(inboxDir, "billing"), { recursive: true });
+  writeFileSync(join(inboxDir, "chief-of-staff", "bot.json"), JSON.stringify({ id: "chief-of-staff", name: "CoS", role: "General" }));
+  writeFileSync(join(inboxDir, "billing", "bot.json"), JSON.stringify({ id: "billing", name: "Billing", role: "Billing API" }));
+  writeFileSync(
+    join(inboxDir, "_shared", "slack-inbox.config.json"),
+    JSON.stringify({
+      ownerUserId: "U_OWNER",
+      ownerName: "Sam",
+      defaultBotId: "chief-of-staff",
+      minPollIntervalMs: 0,
+      settleWindowMs: 1_000,
+      usernotedEnabled: false,
+      triage: {
+        enabled: true,
+        model: "gateway/openai/gpt-5-mini",
+        serviceTier: "flex",
+        thinking: "low",
+        fallbackModels: ["gateway/anthropic/claude-haiku-4-5"],
+      },
+    }),
+  );
+
+  const t0 = Date.parse("2026-12-18T10:00:00Z");
+  const statePath = join(inboxDir, "_shared", "state", "slack-inbox-state.json");
+  const logPath = join(inboxDir, "_shared", "state", "slack-inbox.jsonl");
+  writeFileSync(
+    statePath,
+    JSON.stringify({
+      initialized: true,
+      tickCount: 1,
+      lastPollAtMs: t0 - 120_000,
+      lastSearchTs: Math.floor((t0 - 120_000) / 1000),
+      seenKeys: {},
+      myLastReplyByConv: {},
+      botParticipatedThreads: {},
+      trackedThreads: {},
+      pendingBursts: {
+        "C_BILL:root": {
+          convKey: "C_BILL:root",
+          channelId: "C_BILL",
+          channelName: "#billing-api",
+          rawChannelName: "#billing-api",
+          isDm: false,
+          threadTs: "",
+          firstEventAtMs: t0 - 10_000,
+          lastEventAtMs: t0 - 10_000,
+          hasHumanMessage: true,
+          brokeThroughAlert: false,
+          botParticipated: false,
+          messages: [{ ts: "1797000001.000001", senderName: "Alice", isBot: false, text: "Billing webhook question", source: "mcp_mention", permalink: "https://example.slack.com/archives/C_BILL/p1797000001000001" }],
+        },
+      },
+      pendingDigests: {},
+      lastDigestFlushAtMs: 0,
+    }),
+  );
+
+  try {
+    const emitted = [];
+    const sentToBot = [];
+    let invokeCalls = 0;
+    let transportUp = false;
+
+    const runAt = async (nowMs) =>
+      runInbox(
+        {
+          botsRoot: inboxDir,
+          bot: { id: "chief-of-staff", dir: join(inboxDir, "chief-of-staff") },
+          state: {},
+          saveState: async () => {},
+          emit: (m) => emitted.push(m),
+          sendToBot: (botId, message) => {
+            sentToBot.push({ botId, message });
+            return { botId, active: true };
+          },
+          listBots: () => [
+            { id: "chief-of-staff", name: "CoS", role: "General", active: true },
+            { id: "billing", name: "Billing", role: "Billing API", active: true },
+          ],
+          now: () => nowMs,
+          mcp: { async call() { return "Found 0 messages"; } },
+        },
+        {
+          invoke: async () => {
+            invokeCalls++;
+            if (!transportUp) {
+              throw new Error("Connect Timeout Error (timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)");
+            }
+            return {
+              text: JSON.stringify({
+                decisions: [{ convKey: "C_BILL:root", priority: "now", targetBot: "billing", reason: "Billing webhook question", hasActionRequest: false }],
+              }),
+              usage: null,
+              model: "gateway/openai/gpt-5-mini",
+              serviceTier: "standard",
+            };
+          },
+        },
+      );
+
+    await runAt(t0);
+    assert.equal(invokeCalls, 1);
+    assert.equal(emitted.length, 0);
+    assert.equal(sentToBot.length, 0);
+    let st = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.equal(st.pendingBursts["C_BILL:root"]?.transportDeferred, true);
+    assert.equal(st.pendingBursts["C_BILL:root"]?.transportRetryCount, 1);
+    assert.equal(st.pendingBursts["C_BILL:root"]?.nextRetryAtMs, t0 + TRANSPORT_BACKOFF_STEPS_MS[0]);
+
+    // Inside backoff: skips invoke completely
+    await runAt(t0 + 60_000);
+    assert.equal(invokeCalls, 1);
+    assert.equal(emitted.length, 0);
+
+    // After 2m backoff, still unreachable -> bumps retry count to 2 (5m backoff)
+    await runAt(t0 + TRANSPORT_BACKOFF_STEPS_MS[0] + 1_000);
+    assert.equal(invokeCalls, 2);
+    st = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.equal(st.pendingBursts["C_BILL:root"]?.transportRetryCount, 2);
+    assert.equal(st.pendingBursts["C_BILL:root"]?.nextRetryAtMs, t0 + TRANSPORT_BACKOFF_STEPS_MS[0] + 1_000 + TRANSPORT_BACKOFF_STEPS_MS[1]);
+
+    // Recovery routes directly to billing
+    transportUp = true;
+    await runAt(t0 + 8 * 60_000);
+    assert.equal(invokeCalls, 3);
+    assert.equal(emitted.length, 0);
+    assert.equal(sentToBot.length, 1);
+    assert.equal(sentToBot[0].botId, "billing");
+    st = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.equal(Object.keys(st.pendingBursts).length, 0);
+
+    // >6h expiry drops cleanly without spamming defaultBotId
+    st.pendingBursts["C_OLD:root"] = {
+      convKey: "C_OLD:root",
+      channelId: "C_OLD",
+      channelName: "#old",
+      rawChannelName: "#old",
+      isDm: false,
+      threadTs: "",
+      firstEventAtMs: t0,
+      lastEventAtMs: t0,
+      hasHumanMessage: true,
+      brokeThroughAlert: false,
+      botParticipated: false,
+      transportDeferred: true,
+      transportDeferredSinceMs: t0,
+      transportRetryCount: 10,
+      nextRetryAtMs: t0 + TRANSPORT_DEFER_MAX_AGE_MS + 10_000,
+      messages: [{ ts: "1797000002.000001", senderName: "Bob", isBot: false, text: "Old ping", source: "mcp_mention" }],
+    };
+    writeFileSync(statePath, JSON.stringify(st));
+    await runAt(t0 + TRANSPORT_DEFER_MAX_AGE_MS + 1_000);
+    assert.equal(emitted.length, 0);
+    st = JSON.parse(readFileSync(statePath, "utf8"));
+    assert.equal(st.pendingBursts["C_OLD:root"], undefined);
+    const inboxLogs = readFileSync(logPath, "utf8");
+    assert.match(inboxLogs, /"kind":"triage_deferred_transport_unreachable"/);
+    assert.match(inboxLogs, /"kind":"triage_dropped_transport_expired"/);
+  } finally {
+    rmSync(inboxDir, { recursive: true, force: true });
+  }
+
+  // 3. slack-watch defers cursor advancement on TRANSPORT_UNREACHABLE with backoff & 6h cap, then pre-filters cleanly on recovery
+  const watchRoot = mkdtempSync(join(tmpdir(), "pi-watch-transport-defer-"));
+  const watchBotDir = join(watchRoot, "billing");
+  mkdirSync(join(watchRoot, "_shared", "state"), { recursive: true });
+  mkdirSync(watchBotDir, { recursive: true });
+  writeFileSync(
+    join(watchRoot, "_shared", "slack-inbox.config.json"),
+    JSON.stringify({
+      ownerUserId: "U_OWNER",
+      triage: {
+        enabled: true,
+        model: "gateway/openai/gpt-5-mini",
+        serviceTier: "flex",
+        thinking: "low",
+        fallbackModels: ["gateway/anthropic/claude-haiku-4-5"],
+      },
+    }),
+  );
+  writeFileSync(
+    join(watchBotDir, "slack-watches.json"),
+    JSON.stringify([
+      {
+        id: "w-noise",
+        kind: "channel",
+        link: "https://example.slack.com/archives/C111",
+        until: "done",
+        expiresAt: "2026-12-25T00:00:00Z",
+        scope: ["Fix regressions"],
+      },
+      {
+        id: "w-real",
+        kind: "channel",
+        link: "https://example.slack.com/archives/C222",
+        until: "done",
+        expiresAt: "2026-12-25T00:00:00Z",
+        scope: ["Fix regressions"],
+      },
+    ]),
+  );
+
+  try {
+    let state = { cursors: { "w-noise": "1797000000.000000", "w-real": "1797000000.000000" } };
+    const emitted = [];
+    let invokeCalls = 0;
+    let transportUp = false;
+
+    const mcp = {
+      async call(_t, args) {
+        if (args.channel_id === "C111") {
+          return {
+            messages: "Channel: #c1 (C111)\n\n=== Message from Dev (U1) at 10:01 ===\nMessage TS: 1797000100.000001\n> thanks!",
+          };
+        }
+        return {
+          messages: "Channel: #c2 (C222)\n\n=== Message from QA (U2) at 10:01 ===\nMessage TS: 1797000100.000002\n> Seeing 500 error in prod",
+        };
+      },
+    };
+
+    const runAt = async (nowMs) =>
+      runSlackWatch(
+        {
+          botsRoot: watchRoot,
+          bot: { id: "billing", dir: watchBotDir },
+          get state() { return state; },
+          async saveState(s) { state = s; },
+          emit(m) { emitted.push(m); },
+          mcp,
+          now: () => nowMs,
+        },
+        {
+          invoke: async () => {
+            invokeCalls++;
+            if (!transportUp) throw new Error("TypeError: fetch failed");
+            return {
+              text: JSON.stringify({
+                decisions: [
+                  { id: "w-noise", verdict: "skip", reason: "pure ack" },
+                  { id: "w-real", verdict: "wake", reason: "prod 500 regression" },
+                ],
+              }),
+              usage: null,
+              model: "gateway/openai/gpt-5-mini",
+              serviceTier: "standard",
+            };
+          },
+        },
+      );
+
+    await runAt(t0);
+    assert.equal(invokeCalls, 1);
+    assert.equal(emitted.length, 0);
+    assert.equal(state.cursors["w-noise"], "1797000000.000000");
+    assert.equal(state.cursors["w-real"], "1797000000.000000");
+    assert.equal(state.transportDeferredWatches["w-noise"]?.attempts, 1);
+    assert.equal(state.transportDeferredWatches["w-real"]?.attempts, 1);
+
+    await runAt(t0 + 60_000);
+    assert.equal(invokeCalls, 1);
+    assert.equal(emitted.length, 0);
+
+    transportUp = true;
+    await runAt(t0 + 3 * 60_000);
+    assert.equal(invokeCalls, 2);
+    assert.equal(emitted.length, 1);
+    assert.match(emitted[0], /Watch "w-real"/);
+    assert.doesNotMatch(emitted[0], /Watch "w-noise"/);
+    assert.equal(state.cursors["w-noise"], "1797000100.000001");
+    assert.equal(state.cursors["w-real"], "1797000100.000002");
+    assert.equal(state.transportDeferredWatches, undefined);
+
+    // >6h expiry advances cursor cleanly without failing open
+    transportUp = false;
+    state = {
+      cursors: { "w-noise": "1797000000.000000", "w-real": "1797000100.000002" },
+      transportDeferredWatches: {
+        "w-noise": { sinceMs: t0, attempts: 12, nextRetryAtMs: t0 + TRANSPORT_DEFER_MAX_AGE_MS },
+      },
+    };
+    await runAt(t0 + TRANSPORT_DEFER_MAX_AGE_MS + 1_000);
+    assert.equal(emitted.length, 1);
+    assert.equal(state.cursors["w-noise"], "1797000100.000001");
+    assert.equal(state.transportDeferredWatches, undefined);
+
+    const watchLogs = readFileSync(join(watchRoot, "_shared", "state", "slack-inbox.jsonl"), "utf8");
+    assert.match(watchLogs, /"kind":"slack_watch_prefilter_deferred_transport_unreachable"/);
+    assert.match(watchLogs, /"kind":"slack_watch_prefilter_transport_expired"/);
+  } finally {
+    rmSync(watchRoot, { recursive: true, force: true });
   }
 });

@@ -21,6 +21,7 @@ const {
   hasConfiguredTriageModel,
   isBotAuthoredText,
   isRobotPrefixed,
+  isTriageTransportUnreachableError,
   loadSlackConfig,
   MIN_FAIR_SHARE_MS,
   parseChannelMessages,
@@ -28,6 +29,8 @@ const {
   resolveBotsRoot,
   resolveModeTimeZone,
   runPiFlashJson,
+  TRANSPORT_BACKOFF_STEPS_MS,
+  TRANSPORT_DEFER_MAX_AGE_MS,
   unwrapSlackMcpPayload,
   writeJsonAtomic,
 } = await fresh("./slack-core.mjs");
@@ -47,6 +50,7 @@ const ERROR_ALERT_THRESHOLD = 2;
 const SLACK_POLL_CONCURRENCY = 5;
 const WATCH_POLL_RESERVE_MS = 35_000;
 const MIN_PREFILTER_BUDGET_MS = MIN_FAIR_SHARE_MS;
+export { TRANSPORT_BACKOFF_STEPS_MS, TRANSPORT_DEFER_MAX_AGE_MS };
 const MCP_TRANSPORT_ERROR_RE =
   /\b(?:call_failed|connect_failed|server_backoff|server_not_connected|auth_required|server_disabled|server_not_found)\b|MCP initialization is still in progress|MCP is not initialized|pi-mcp-adapter is not installed or not active/i;
 
@@ -499,6 +503,9 @@ export async function preFilterWatchUpdates(updates, config, signal, deps = {}) 
     return { decisions, usedFlash: true, usage };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (isTriageTransportUnreachableError(err)) {
+      return { decisions: new Map(), usedFlash: false, transportUnreachable: true, error: msg };
+    }
     return failOpen("prefilter model error (fail-open)", msg);
   }
 }
@@ -527,9 +534,10 @@ export async function run(ctx, deps = {}) {
       (ctx.state?.reactions && Object.keys(ctx.state.reactions).length > 0) ||
       (ctx.state?.schemaErrors && Object.keys(ctx.state.schemaErrors).length > 0) ||
       (ctx.state?.watchErrors && Object.keys(ctx.state.watchErrors).length > 0) ||
-      (ctx.state?.budgetDeferredWatches && Object.keys(ctx.state.budgetDeferredWatches).length > 0);
+      (ctx.state?.budgetDeferredWatches && Object.keys(ctx.state.budgetDeferredWatches).length > 0) ||
+      (ctx.state?.transportDeferredWatches && Object.keys(ctx.state.transportDeferredWatches).length > 0);
     if (hasStaleState) {
-      await ctx.saveState({ ...(ctx.state ?? {}), cursors: {}, reactions: {}, schemaErrors: {}, watchErrors: {}, budgetDeferredWatches: undefined });
+      await ctx.saveState({ ...(ctx.state ?? {}), cursors: {}, reactions: {}, schemaErrors: {}, watchErrors: {}, budgetDeferredWatches: undefined, transportDeferredWatches: undefined });
     }
     return;
   }
@@ -608,9 +616,14 @@ export async function run(ctx, deps = {}) {
     ctx.state && typeof ctx.state.budgetDeferredWatches === "object" && ctx.state.budgetDeferredWatches !== null
       ? ctx.state.budgetDeferredWatches
       : {};
+  const prevTransportDeferred =
+    ctx.state && typeof ctx.state.transportDeferredWatches === "object" && ctx.state.transportDeferredWatches !== null
+      ? ctx.state.transportDeferredWatches
+      : {};
   const nextCursors = {};
   const nextReactions = {};
   const nextBudgetDeferred = {};
+  const nextTransportDeferred = {};
   const updates = [];
   const logRecords = [];
   const nowIso = new Date(nowMs).toISOString();
@@ -698,6 +711,7 @@ export async function run(ctx, deps = {}) {
       if (rxConfig && prevReactions[id]) nextReactions[id] = prevReactions[id];
       if (prevWatchErrors[id]) nextWatchErrors[id] = prevWatchErrors[id];
       if (prevBudgetDeferred[id]) nextBudgetDeferred[id] = prevBudgetDeferred[id];
+      if (prevTransportDeferred[id]) nextTransportDeferred[id] = prevTransportDeferred[id];
       continue;
     }
     if (item.skippedBudget) {
@@ -706,6 +720,7 @@ export async function run(ctx, deps = {}) {
       if (rxConfig && prevReactions[id]) nextReactions[id] = prevReactions[id];
       if (prevWatchErrors[id]) nextWatchErrors[id] = prevWatchErrors[id];
       if (prevBudgetDeferred[id]) nextBudgetDeferred[id] = prevBudgetDeferred[id];
+      if (prevTransportDeferred[id]) nextTransportDeferred[id] = prevTransportDeferred[id];
       continue;
     }
     if (!item.ok) {
@@ -714,6 +729,7 @@ export async function run(ctx, deps = {}) {
       const message = item.err instanceof Error ? item.err.message : String(item.err);
       if (prev) nextCursors[id] = prev;
       if (rxConfig && prevReactions[id]) nextReactions[id] = prevReactions[id];
+      if (prevTransportDeferred[id]) nextTransportDeferred[id] = prevTransportDeferred[id];
       const prevErr = prevWatchErrors[id];
       const count = Number(prevErr?.count || 0) + 1;
       const alreadyAlerted = Boolean(prevErr?.alerted);
@@ -816,13 +832,28 @@ export async function run(ctx, deps = {}) {
     if (candidates.length > 0) {
       const preFilterBudgetMs = deps.totalBudgetMs ?? Math.max(0, Math.min(35_000, tickDeadlineMs - wallNow()));
       const preFilterActive = hasConfiguredTriageModel(config) || typeof deps.invoke === "function";
+      const isManual = Boolean(ctx.force || ctx.manual);
       const deferredIds = new Set();
-      let activeCandidates = candidates;
+      const readyCandidates = [];
 
-      if (preFilterActive && preFilterBudgetMs < MIN_PREFILTER_BUDGET_MS) {
+      for (const u of candidates) {
+        const prevDef = prevTransportDeferred[u.id];
+        if (!isManual && prevDef && Number(prevDef.nextRetryAtMs || 0) > nowMs) {
+          deferredIds.add(u.id);
+          if (u.prev) nextCursors[u.id] = u.prev;
+          else delete nextCursors[u.id];
+          nextTransportDeferred[u.id] = prevDef;
+          continue;
+        }
+        readyCandidates.push(u);
+      }
+
+      let activeCandidates = readyCandidates;
+
+      if (preFilterActive && activeCandidates.length > 0 && preFilterBudgetMs < MIN_PREFILTER_BUDGET_MS) {
         const deferrable = [];
         const mustAttemptNow = [];
-        for (const u of candidates) {
+        for (const u of activeCandidates) {
           if (prevBudgetDeferred[u.id]) mustAttemptNow.push(u);
           else deferrable.push(u);
         }
@@ -854,6 +885,48 @@ export async function run(ctx, deps = {}) {
               totalBudgetMs: preFilterBudgetMs,
             })
           : { decisions: new Map(), usedFlash: false };
+
+      if (pre.transportUnreachable) {
+        const requeuedIds = [];
+        const expiredIds = [];
+        let earliestRetryAtMs = 0;
+        for (const u of activeCandidates) {
+          deferredIds.add(u.id);
+          const prevDef = prevTransportDeferred[u.id];
+          const sinceMs = Number(prevDef?.sinceMs || nowMs);
+          const attempts = Number(prevDef?.attempts || 0) + 1;
+          if (nowMs - sinceMs >= TRANSPORT_DEFER_MAX_AGE_MS) {
+            expiredIds.push(u.id);
+            logRecords.push({
+              kind: "slack_watch_prefilter_transport_expired",
+              loggedAt: nowIso,
+              botId: ctx.bot?.id || "unknown",
+              watchId: u.id,
+              deferredMs: nowMs - sinceMs,
+              attempts,
+              error: String(pre.error || "").slice(0, 200),
+            });
+            continue;
+          }
+          if (u.prev) nextCursors[u.id] = u.prev;
+          else delete nextCursors[u.id];
+          const backoffMs = TRANSPORT_BACKOFF_STEPS_MS[Math.min(attempts - 1, TRANSPORT_BACKOFF_STEPS_MS.length - 1)];
+          const nextRetryAtMs = nowMs + backoffMs;
+          if (!earliestRetryAtMs || nextRetryAtMs < earliestRetryAtMs) earliestRetryAtMs = nextRetryAtMs;
+          nextTransportDeferred[u.id] = { sinceMs, attempts, nextRetryAtMs };
+          requeuedIds.push(u.id);
+        }
+        logRecords.push({
+          kind: "slack_watch_prefilter_deferred_transport_unreachable",
+          loggedAt: nowIso,
+          botId: ctx.bot?.id || "unknown",
+          deferredCount: requeuedIds.length,
+          expiredCount: expiredIds.length,
+          watchIds: requeuedIds,
+          ...(earliestRetryAtMs ? { nextRetryAt: new Date(earliestRetryAtMs).toISOString() } : {}),
+          error: String(pre.error || "").slice(0, 200),
+        });
+      }
       wakeUpdates = [];
       for (const u of updates) {
         if (deferredIds.has(u.id)) continue;
@@ -887,7 +960,7 @@ export async function run(ctx, deps = {}) {
           wakeUpdates.push(u);
         }
       }
-      if (pre.error) {
+      if (pre.error && !pre.transportUnreachable) {
         logRecords.push({
           kind: "slack_watch_prefilter_error",
           loggedAt: nowIso,
@@ -914,6 +987,7 @@ export async function run(ctx, deps = {}) {
     checkedAt: nowIso,
     ...(recentSkips.length > 0 ? { recentSkips } : {}),
     ...(Object.keys(nextBudgetDeferred).length > 0 ? { budgetDeferredWatches: nextBudgetDeferred } : {}),
+    ...(Object.keys(nextTransportDeferred).length > 0 ? { transportDeferredWatches: nextTransportDeferred } : {}),
   });
 
   const sections = [];
