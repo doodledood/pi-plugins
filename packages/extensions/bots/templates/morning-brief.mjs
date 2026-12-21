@@ -41,12 +41,40 @@ async function loadFleetModeSafe() {
   return null;
 }
 
+let cachedDecisionsKey = "";
+let cachedDecisionsMod = null;
+async function loadDecisionsSafe() {
+  for (const rel of ["../../_shared/decisions.mjs", "./decisions.mjs"]) {
+    const modUrl = new URL(rel, import.meta.url);
+    const modPath = fileURLToPath(modUrl);
+    let key = "";
+    try {
+      const st = statSync(modPath);
+      key = `${st.mtimeMs}:${st.size}`;
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw err;
+    }
+    const cacheKey = `${modUrl.href}?v=${encodeURIComponent(key)}`;
+    if (cachedDecisionsKey === cacheKey && cachedDecisionsMod) return cachedDecisionsMod;
+    const mod = await import(cacheKey);
+    cachedDecisionsKey = cacheKey;
+    cachedDecisionsMod = mod;
+    return mod;
+  }
+  cachedDecisionsKey = "";
+  cachedDecisionsMod = null;
+  return null;
+}
+
 const DEFAULT_AGENT_DIR = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const DEFAULT_BOTS_ROOT = join(DEFAULT_AGENT_DIR, "bots");
 const DEFAULT_WORKDAYS = [1, 2, 3, 4, 5]; // Mon–Fri (0=Sun .. 6=Sat)
 const DEFAULT_START_HOUR = 9;
 const DEFAULT_CATCHUP_END_HOUR = 15;
 const DEFAULT_LOOKBACK_MS = 18 * 60 * 60 * 1000;
+const BRIEF_RETRY_COOLDOWN_MS = 20 * 60 * 1000;
+const BRIEF_MAX_ATTEMPTS = 3;
 const DEFAULT_MAX_ACTIVE_BYTES_PER_BOT = 1200;
 const DEFAULT_MAX_ACTIVE_TOTAL_BYTES = 3600;
 const WEEKDAY_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
@@ -692,23 +720,53 @@ export function buildMorningBriefPrompt(now, options = {}) {
 
   const deliveryLines = selfDmChannelId
     ? [
-        `1. Post the brief to ${ownerName}'s self-DM via \`slack_send_message(channel_id="${selfDmChannelId}", message="...")\`. (Do not set \`thread_ts\` — post as a top-level message so replies in its thread route back here via \`slack-self-dm\`.)`,
-        "2. In this Pi chat, output **ONLY** one short line with the Slack link (for example `Morning brief posted to Slack (N items need you): <message_link>` or `Morning brief posted to Slack (all clear): <message_link>`). Do not repeat the brief body here.",
+        `1. Post ONE scannable **Index Brief** to ${ownerName}'s self-DM via \`slack_send_message(channel_id="${selfDmChannelId}", message="...")\` (top-level message, no \`thread_ts\`). Do **NOT** add a "_Reply in this thread to act on any of these_" mega-thread footer — every decision lives in its own thread.`,
+        "2. In this Pi chat, output **ONLY** one short line with the Slack link (for example `Morning brief posted to Slack (N open decisions): <message_link>` or `Morning brief posted to Slack (all clear): <message_link>`). Do not repeat the brief body here.",
       ]
     : [
-        "1. Post the concise brief directly in this Pi chat (no Slack self-DM channel is configured).",
+        "1. Post the concise Index Brief directly in this Pi chat (no Slack self-DM channel is configured).",
       ];
+
+  const decisionListing = options.openDecisions;
+  if (decisionListing) {
+    const decLines = [];
+    if (decisionListing.top.length > 0) {
+      for (const d of decisionListing.top) {
+        const prio = d.priority === "p0" ? "[P0] " : "";
+        const link = d.slackLink ? ` — ${d.slackLink}` : "";
+        const rec = d.recommendation ? ` (Rec: ${d.recommendation})` : "";
+        decLines.push(`   - ${prio}[${d.ownerBot}] ${d.title}${rec}${link}`);
+      }
+      if (decisionListing.overflowCount > 0) {
+        decLines.push(`   - + ${decisionListing.overflowCount} more queued`);
+      }
+    } else {
+      decLines.push("   - (none open in `_shared/state/decisions.json`)");
+    }
+    if (decisionListing.pendingGate?.length > 0) {
+      decLines.push(
+        `   - (${decisionListing.pendingGate.length} pending_gate candidate(s) awaiting coordinator review before surfacing)`,
+      );
+    }
+    checks.unshift(
+      [
+        "**Open decisions register (`_shared/state/decisions.json` — single source of truth for `*Needs you now*`):**",
+        ...decLines,
+        `   Keep the top 5 inline (linked to each decision's own thread) + \`+ N more queued\` if more than 5 exist.`,
+      ].join("\n"),
+    );
+  }
 
   const sectionRules = botActive
     ? [
         "- Otherwise use at most three short sections:",
-        "  1. `*Needs you now*` — bullet per item with inline link + crisp 1-line recommendation.",
+        "  1. `*Needs you now*` — max 5 inline bullets (ranked P0-first), each linking to its own Self-DM thread, plus `+ N more queued` if >5 open.",
         "  2. `*Overnight progress*` — max 4 bullets, one per active effort: what moved (with link) and the next decision or wait. Skip efforts with no movement.",
         "  3. `*Worth knowing*` *(optional, max 2 bullets — omit if empty)*.",
       ]
     : [
         "- Otherwise use at most two short sections:",
-        "  1. `*Needs you now*` — bullet per item with inline link + crisp 1-line recommendation.",
+        "  1. `*Needs you now*` — max 5 inline bullets (ranked P0-first), each linking to its own Self-DM thread, plus `+ N more queued` if >5 open.",
         "  2. `*Worth knowing*` *(optional, max 3 bullets — omit if empty)*.",
       ];
 
@@ -719,7 +777,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
 
   return [
     ...(returnedNote ? [returnedNote, ""] : []),
-    `Compile ${ownerName}'s signal-only morning brief for ${dateLabel}.`,
+    `Compile ${ownerName}'s signal-only Index morning brief for ${dateLabel}.`,
     "",
     "### What to check (signal only — never dump unchanged backlogs):",
     ...checks.map((line, idx) => `${idx + 1}. ${line}`),
@@ -728,13 +786,34 @@ export function buildMorningBriefPrompt(now, options = {}) {
     `- Open with \`🤖 *Morning brief — ${dateLabel}*\`.`,
     `- If nothing actually needs ${ownerName}, keep it to one line: \`🤖 *Morning brief — ${dateLabel}* — all clear today.\``,
     ...sectionRules,
-    ...(selfDmChannelId
-      ? ["- End with a short hint only if there are actionable items (for example `_Reply in this thread to act on any of these._`)."]
-      : []),
+    "- Never invite replies inside the Morning Brief thread itself — every decision gets its own thread.",
     "",
     "### Delivery:",
     ...deliveryLines,
   ].join("\n");
+}
+
+async function checkConfirmedBriefDelivery(ctx, { selfDmChannelId, sinceMs }) {
+  if (!selfDmChannelId || typeof ctx.mcp?.call !== "function") return { confirmed: false };
+  try {
+    const raw = await ctx.mcp.call(
+      "slack_read_channel",
+      { channel_id: selfDmChannelId, limit: 15, response_format: "detailed" },
+      "slack",
+    );
+    const text = unwrapMcpText(raw);
+    const blocks = text.split(/(?====\s*Message from\b)/i);
+    for (const block of blocks) {
+      const tsMatch = /Message TS:\s*(\d+\.\d+)/i.exec(block);
+      if (!tsMatch) continue;
+      const msgMs = Math.floor(Number.parseFloat(tsMatch[1]) * 1000);
+      if (!Number.isFinite(msgMs) || msgMs < sinceMs - 60_000) continue;
+      if (/\*(?:Morning brief|Re-entry index|Re-entry brief)\b/i.test(block)) {
+        return { confirmed: true, messageTs: tsMatch[1] };
+      }
+    }
+  } catch {}
+  return { confirmed: false };
 }
 
 export async function run(ctx) {
@@ -753,12 +832,40 @@ export async function run(ctx) {
 
   const lastSentDate = typeof ctx.state?.lastSentDate === "string" ? ctx.state.lastSentDate : "";
   const check = shouldFireMorningBrief(now, lastSentDate, cfg);
-
   if (!check.shouldFire) {
     return;
   }
 
-  const returnedFromMode = fleetMode?.expired && fleetMode?.expiredFrom ? fleetMode.expiredFrom : null;
+  // Confirmed delivery check: if we already emitted today for a Slack self-DM brief, confirm delivery
+  // before stamping lastSentDate and clearing expired away mode.json.
+  const pending = ctx.state?.pendingBrief && ctx.state.pendingBrief.date === check.today ? ctx.state.pendingBrief : null;
+  if (!manual && pending && cfg.selfDmChannelId) {
+    const delivery = await checkConfirmedBriefDelivery(ctx, {
+      selfDmChannelId: cfg.selfDmChannelId,
+      sinceMs: Number(pending.emittedAtMs || 0),
+    });
+    if (delivery.confirmed) {
+      await ctx.saveState({
+        lastSentDate: check.today,
+        firedAt: now.toISOString(),
+        confirmedMessageTs: delivery.messageTs || "",
+      });
+      if (pending.returnedFromMode && fmMod?.writeFleetMode) {
+        try {
+          fmMod.writeFleetMode(botsRoot, { mode: "normal" }, nowMs);
+        } catch {}
+      }
+      return;
+    }
+    const lastAttemptMs = Number(pending.emittedAtMs || 0);
+    const attempts = Number(pending.attempts || 1);
+    if (attempts >= BRIEF_MAX_ATTEMPTS || (lastAttemptMs > 0 && nowMs - lastAttemptMs < BRIEF_RETRY_COOLDOWN_MS)) {
+      return;
+    }
+  }
+
+  const returnedFromMode =
+    pending?.returnedFromMode || (fleetMode?.expired && fleetMode?.expiredFrom ? fleetMode.expiredFrom : null);
   let lookbackMs = DEFAULT_LOOKBACK_MS;
   if (returnedFromMode) {
     const startedMs = returnedFromMode.setAt ? Date.parse(returnedFromMode.setAt) : Number.NaN;
@@ -778,20 +885,36 @@ export async function run(ctx) {
     slackCandidates = await filterUnanswered(ctx, candidates, cfg.ownerUserId, { timeZone: cfg.timeZone });
   }
 
+  const decMod = await loadDecisionsSafe();
+  const openDecisions = decMod?.listOpenDecisions ? decMod.listOpenDecisions(botsRoot, { limit: 5, includePendingGate: true }) : null;
+
   const botActive = readBotActiveSections(botsRoot);
-  const rawPrompt = buildMorningBriefPrompt(now, { ...cfg, slackCandidates, botActive, returnedFromMode });
+  const rawPrompt = buildMorningBriefPrompt(now, { ...cfg, slackCandidates, botActive, returnedFromMode, openDecisions });
   const prompt =
     fmMod?.prependFleetModeBanner && fleetMode && !fleetMode.isNormal
       ? fmMod.prependFleetModeBanner(rawPrompt, fleetMode, cfg.timeZone)
       : rawPrompt;
   ctx.emit(prompt);
-  await ctx.saveState({
-    lastSentDate: check.today,
-    firedAt: now.toISOString(),
-  });
-  if (returnedFromMode && fmMod?.writeFleetMode) {
-    try {
-      fmMod.writeFleetMode(botsRoot, { mode: "normal" }, nowMs);
-    } catch {}
+
+  if (cfg.selfDmChannelId && typeof ctx.mcp?.call === "function") {
+    await ctx.saveState({
+      ...(ctx.state || {}),
+      pendingBrief: {
+        date: check.today,
+        emittedAtMs: nowMs,
+        attempts: Number(pending?.attempts || 0) + 1,
+        ...(returnedFromMode ? { returnedFromMode } : {}),
+      },
+    });
+  } else {
+    await ctx.saveState({
+      lastSentDate: check.today,
+      firedAt: now.toISOString(),
+    });
+    if (returnedFromMode && fmMod?.writeFleetMode) {
+      try {
+        fmMod.writeFleetMode(botsRoot, { mode: "normal" }, nowMs);
+      } catch {}
+    }
   }
 }

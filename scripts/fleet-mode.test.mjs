@@ -553,7 +553,7 @@ test("pr-watch, repo-audit-watch, bot-notify, morning-brief, and calibration-and
     const v1Notify = await notifyMod.notifySlackSend({
       bot: "billing",
       channelId: "D_SELF",
-      message: "hello",
+      message: "🤖 *Decision: Ship release v2?*",
       agentDir: root,
       nowMs,
       fetchImpl: async () => { notifyCalls++; return { ok: true, status: 200 }; },
@@ -576,7 +576,7 @@ test("pr-watch, repo-audit-watch, bot-notify, morning-brief, and calibration-and
     const v2Notify = await notifyMod.notifySlackSend({
       bot: "billing",
       channelId: "D_SELF",
-      message: "hello",
+      message: "🤖 *Decision: Ship release v2?*",
       agentDir: root,
       nowMs,
       fetchImpl: async () => { notifyCalls++; return { ok: true, status: 200 }; },

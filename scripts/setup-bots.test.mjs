@@ -1580,7 +1580,7 @@ test("morning-brief: timezone/workdays/catch-up, once-per-day dedup, invalid con
     assert.equal(emitted.length, 1);
     assert.deepEqual(Object.keys(state).sort(), ["firedAt", "lastSentDate"]);
     assert.equal(state.lastSentDate, "2026-12-07");
-    assert.match(emitted[0], /Post the concise brief directly in this Pi chat/);
+    assert.match(emitted[0], /Post the concise Index Brief directly in this Pi chat/);
     assert.match(emitted[0], /Example issue tracker:/);
     assert.doesNotMatch(emitted[0], /gh search prs/, "includeGitHubPrs=false must omit GitHub PR check");
     assert.doesNotMatch(emitted[0], /slack_send_message/);
@@ -3153,11 +3153,22 @@ test("bot-notify: routes self-DM to pingWebhookUrl and other rooms to logWebhook
       ].join("\n") + "\n",
     );
 
-    // 1. Self-DM routes to pingWebhookUrl with { bot, preview, link }
+    // 1. Actionable Self-DM Decision Card routes to pingWebhookUrl with { bot, preview, link }, while routine acks stay silent
+    const rSilentAck = await notifySlackSend({
+      bot: "chief-of-staff",
+      channelId: "D_SELF_EX",
+      message: "🤖 On it — checking logs",
+      link: "https://example.slack.com/archives/D_SELF_EX/p122",
+      agentDir: dir,
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(rSilentAck.skipped, "not_actionable");
+    assert.equal(calls.length, 0);
+
     const r1 = await notifySlackSend({
       bot: "chief-of-staff",
       channelId: "D_SELF_EX",
-      message: "🤖 Hello\nfrom thread",
+      message: "🤖 *Decision: Ship v2?*\nfrom thread",
       link: "https://example.slack.com/archives/D_SELF_EX/p123",
       agentDir: dir,
       fetchImpl: fakeFetch,
@@ -3167,7 +3178,7 @@ test("bot-notify: routes self-DM to pingWebhookUrl and other rooms to logWebhook
     assert.equal(calls[0].url, "https://hooks.slack.com/triggers/T_EX/111/aaa");
     assert.deepEqual(calls[0].body, {
       bot: "chief-of-staff",
-      preview: "Hello from thread",
+      preview: "*Decision: Ship v2?* from thread",
       link: "https://example.slack.com/archives/D_SELF_EX/p123",
     });
 
@@ -3221,7 +3232,7 @@ test("bot-notify: routes self-DM to pingWebhookUrl and other rooms to logWebhook
       join(dir, "bots", "_shared", "slack-inbox.config.json"),
       JSON.stringify({ selfDmChannelId: "D_SELF_EX" }),
     );
-    const rBadPing = await notifySlackSend({ channelId: "D_SELF_EX", message: "hi", agentDir: dir, fetchImpl: fakeFetch });
+    const rBadPing = await notifySlackSend({ channelId: "D_SELF_EX", message: "🤖 *Decision: Ready?*", agentDir: dir, fetchImpl: fakeFetch });
     const rBadLog = await notifySlackSend({ channelId: "C_OTHER", message: "hi", agentDir: dir, fetchImpl: fakeFetch });
     assert.equal(rBadPing.skipped, "no_ping_webhook");
     assert.equal(rBadLog.skipped, "no_log_webhook");
@@ -3243,8 +3254,9 @@ test("bot-notify: routes self-DM to pingWebhookUrl and other rooms to logWebhook
     const failRes = await notifySlackSend({
       bot: "chief-of-staff",
       channelId: "D_SELF_EX",
-      message: "Private secret text that must never enter error logs",
+      message: "🤖 *Decision:* Private secret text that must never enter error logs",
       agentDir: dir,
+      dedupeWindowMs: 0,
       fetchImpl: async () => ({ ok: false, status: 502 }),
     });
     assert.equal(failRes.ok, false);
@@ -3260,7 +3272,8 @@ test("bot-notify: routes self-DM to pingWebhookUrl and other rooms to logWebhook
     const thrownRes = await notifySlackSend({
       bot: "chief-of-staff",
       channelId: "D_SELF_EX",
-      message: "Private secret text",
+      message: "🤖 *Decision:* Private secret text",
+      dedupeWindowMs: 0,
       agentDir: dir,
       fetchImpl: async () => {
         const err = new TypeError("request to https://hooks.slack.com/triggers/T_EX/999/SECRET_TOKEN_999 failed");
@@ -3287,7 +3300,8 @@ test("bot-notify: routes self-DM to pingWebhookUrl and other rooms to logWebhook
       await notifySlackSend({
         bot: `bot-${i}`,
         channelId: "D_SELF_EX",
-        message: "msg",
+        message: `🤖 *Decision:* msg ${i}`,
+        dedupeWindowMs: 0,
         agentDir: dir,
         fetchImpl: async () => ({ ok: false, status: 503 }),
       });
@@ -3378,7 +3392,7 @@ test("slack-core: portable digest defaults, isWithinWorkHours, appendJsonlRollin
     await sendSelfDmMessage(
       { call: async () => ({ text: "ok https://example.slack.com/archives/D_SELF_CORE/p1700000000000002" }) },
       "D_SELF_CORE",
-      "🤖 Test ping",
+      "🤖 *Decision: Test ping?*",
       "1700000000.000001",
       { bot: "chief-of-staff", botsRoot },
     );
@@ -3386,7 +3400,7 @@ test("slack-core: portable digest defaults, isWithinWorkHours, appendJsonlRollin
     assert.equal(webhookCalls[0].url, "https://hooks.slack.com/triggers/T_EX/111/aaa");
     assert.deepEqual(webhookCalls[0].body, {
       bot: "chief-of-staff",
-      preview: "Test ping",
+      preview: "*Decision: Test ping?*",
       link: "https://example.slack.com/archives/D_SELF_CORE/p1700000000000002",
     });
   } finally {
@@ -3601,8 +3615,7 @@ test("slack-inbox: 3-lane routing (now/digest/log), work-hours digest flush, ret
     assert.equal(sentMessages.length, 1);
     assert.match(sentMessages[0].message, /Model summary for Cara/);
     assert.match(sentMessages[0].message, /Note 4/);
-    assert.equal(webhookCalls.length, 1, "digest flush must trigger webhook ping");
-    assert.equal(webhookCalls[0].body.bot, "slack-digest");
+    assert.equal(webhookCalls.length, 0, "digest flush stays silent on pingWebhookUrl (no routine push noise)");
     st = JSON.parse(readFileSync(statePath, "utf8"));
     assert.deepEqual(st.pendingDigests, {});
 
@@ -3713,9 +3726,8 @@ test("slack-self-dm: forwards { bot, botsRoot } to sendSelfDmMessage for webhook
         },
       },
     });
-    assert.equal(webhookCalls.length, 1);
-    assert.equal(webhookCalls[0].body.bot, "ops-lead");
-    assert.match(webhookCalls[0].body.preview, /No active autonomous watches/);
+    // Deterministic stop ack stays silent on pingWebhookUrl (zero push noise for routine acks)
+    assert.equal(webhookCalls.length, 0);
   } finally {
     globalThis.fetch = origFetch;
     rmSync(dir, { recursive: true, force: true });
@@ -4116,6 +4128,7 @@ test("slack-self-dm: attributes untagged specialist bot_post via session.jsonl (
         workspaceUrl: "https://example.slack.com",
         selfDmChannelId: "D111",
         selfDmMinPollIntervalMs: 0,
+        selfDmTopLevelReplyMaxAgeHours: 2,
         defaultBotId: "chief-of-staff",
         triage: { enabled: false },
       }),
@@ -6191,16 +6204,18 @@ test("fleet work mode (_shared/mode.json) gates bot-notify, pr-watch, slack-watc
 
     const nowMs = Date.parse("2026-12-17T10:00:00.000Z"); // Thu 10:00 UTC
 
-    // 1. bot-notify suppresses silent self-DM push, allows bypassQuiet, keeps log active
+    // 1. bot-notify suppresses silent self-DM push even for Decision Cards & P0s, keeps log active
     const fetchCalls = [];
     const fetchImpl = async (url, init) => {
       fetchCalls.push({ url, body: JSON.parse(init.body) });
       return { ok: true, status: 200 };
     };
-    const rSilent = await notifySlackSend({ bot: "cos", channelId: "DSELF1", message: "Brief", agentDir, fetchImpl, nowMs });
+    const rSilent = await notifySlackSend({ bot: "cos", channelId: "DSELF1", message: "🤖 *Decision: Ship v2?*", agentDir, fetchImpl, nowMs });
     assert.equal(rSilent.skipped, "mode_notify_silent");
-    const rBypass = await notifySlackSend({ bot: "cos", channelId: "DSELF1", message: "Reply", agentDir, fetchImpl, bypassQuiet: true, nowMs });
-    assert.equal(rBypass.ok, true);
+    const rSilentP0 = await notifySlackSend({ bot: "cos", channelId: "DSELF1", message: "🤖 🚨 Outage", agentDir, fetchImpl, nowMs });
+    assert.equal(rSilentP0.skipped, "mode_notify_silent");
+    const rLog = await notifySlackSend({ bot: "cos", channelId: "C_ENG", message: "🤖 Posted", agentDir, fetchImpl, nowMs });
+    assert.equal(rLog.ok, true);
     assert.equal(fetchCalls.length, 1);
 
     // 2. pr-watch skips at zero calls when execution=frozen
@@ -7339,5 +7354,129 @@ test("slack-core, slack-inbox, and slack-watch: transport-unreachable triage err
     assert.match(watchLogs, /"kind":"slack_watch_prefilter_transport_expired"/);
   } finally {
     rmSync(watchRoot, { recursive: true, force: true });
+  }
+});
+
+test("decisions register + slack-self-dm CEO console durability: 96h pinned decisions, paginated catch-up, scratchpad isolation, offline specialist queueing, and deliver-before-advance", async () => {
+  const { closeDecision, listOpenDecisions, upsertDecision } = await import(
+    new URL("../packages/extensions/bots/templates/decisions.mjs", import.meta.url).href
+  );
+  const { run: runSelfDm } = await import(
+    new URL("../packages/extensions/bots/templates/slack-self-dm.mjs", import.meta.url).href
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-ceo-console-"));
+  try {
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    mkdirSync(join(dir, "chief-of-staff"), { recursive: true });
+    mkdirSync(join(dir, "billing"), { recursive: true });
+    mkdirSync(join(dir, "frontend"), { recursive: true });
+    writeFileSync(join(dir, "chief-of-staff", "bot.json"), JSON.stringify({ id: "chief-of-staff", name: "CoS", role: "General" }));
+    writeFileSync(join(dir, "billing", "bot.json"), JSON.stringify({ id: "billing", name: "Billing", role: "Billing" }));
+    writeFileSync(join(dir, "frontend", "bot.json"), JSON.stringify({ id: "frontend", name: "Frontend", role: "UI" }));
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "U111",
+        ownerName: "Owner",
+        selfDmChannelId: "D111",
+        defaultBotId: "chief-of-staff",
+        selfDmMinPollIntervalMs: 0,
+        selfDmMaxActiveThreads: 2,
+        triage: { enabled: false },
+      }),
+    );
+
+    const t0 = Date.parse("2026-12-17T08:00:00.000Z");
+    const pinTs = "1797494400.000001";
+    const { decision } = upsertDecision(dir, {
+      ownerBot: "billing",
+      title: "Hold or ship billing v2?",
+      dedupeKey: "pr:42",
+      slackThreadTs: pinTs,
+      priority: "p0",
+    }, t0);
+    assert.equal(listOpenDecisions(dir).totalOpen, 1);
+
+    const emittedByLeaseHolder = [];
+    const sentToBots = [];
+    let failOnce = false;
+    let channelPages = [
+      { messages: `Channel: DM (D111)\n\n=== Message from Owner (U111) at 08:00 ===\nMessage TS: ${pinTs}\n> 🤖 [billing] *Decision: Hold or ship billing v2?*` },
+    ];
+    let threadPayload = JSON.stringify({
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: 08:00\nMessage TS: ${pinTs}\n> 🤖 [billing] *Decision: Hold or ship billing v2?*\n\n=== THREAD REPLIES (0 total) ===`,
+    });
+
+    // frontend holds poll lease; billing is OFFLINE!
+    const makeCtx = (nowMs) => ({
+      botsRoot: dir,
+      bot: { id: "frontend", dir: join(dir, "frontend") },
+      state: {},
+      saveState: async () => {},
+      emit: (m) => emittedByLeaseHolder.push(m),
+      sendToBot: (botId, message) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("simulated delivery failure");
+        }
+        sentToBots.push({ botId, message });
+        return { botId, active: botId !== "billing" };
+      },
+      listBots: () => [
+        { id: "chief-of-staff", name: "CoS", role: "General", active: true },
+        { id: "billing", name: "Billing", role: "Billing", active: false },
+        { id: "frontend", name: "Frontend", role: "UI", active: true },
+      ],
+      now: () => nowMs,
+      mcp: {
+        async call(tool, args) {
+          if (tool === "slack_read_channel") {
+            if (!args.cursor) return channelPages[0];
+            return channelPages[1] || { messages: "Channel: DM (D111)" };
+          }
+          if (tool === "slack_read_thread") return threadPayload;
+          return "";
+        },
+      },
+    });
+
+    await runSelfDm(makeCtx(t0));
+
+    // Paginated roots + scratchpad isolation (plain note ignored while explicit hey & I'm back route)
+    channelPages = [
+      {
+        messages: `Channel: DM (D111)\n\n=== Message from Owner (U111) at 08:05 ===\nMessage TS: 1797494700.000001\n> buy groceries\n\n=== Message from Owner (U111) at 08:04 ===\nMessage TS: 1797494640.000001\n> I'm back`,
+        pagination_info: "There are more messages available. To view the next page, use cursor: `p2`",
+      },
+      {
+        messages: `Channel: DM (D111)\n\n=== Message from Owner (U111) at 08:02 ===\nMessage TS: 1797494520.000001\n> hey billing check invoice queue`,
+        pagination_info: "No more messages.",
+      },
+    ];
+    await runSelfDm(makeCtx(t0 + 60_000));
+    assert.equal(sentToBots.length, 2, "plain scratchpad note ignored; paginated hey + I'm back delivered");
+    assert.equal(sentToBots[0].botId, "billing");
+    assert.equal(sentToBots[1].botId, "chief-of-staff");
+
+    // 96h later: pinned decision thread still alive; deliver-failure preserves cursor; retry queues to offline billing (never hijacked by frontend)
+    channelPages = [{ messages: "Channel: DM (D111)" }];
+    threadPayload = JSON.stringify({
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: 08:00\nMessage TS: ${pinTs}\n> 🤖 [billing] *Decision: Hold or ship billing v2?*\n\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\nFrom: Owner (U111)\nTime: 08:05\nMessage TS: 1797840300.000001\n> Option A`,
+    });
+    failOnce = true;
+    await runSelfDm(makeCtx(t0 + 96 * 3600 * 1000));
+    assert.equal(sentToBots.length, 2, "failed delivery did not deliver");
+
+    await runSelfDm(makeCtx(t0 + 96 * 3600 * 1000 + 30_000));
+    assert.equal(emittedByLeaseHolder.length, 0, "lease holder must NEVER hijack offline specialist thread");
+    assert.equal(sentToBots.length, 3);
+    assert.equal(sentToBots[2].botId, "billing");
+    assert.match(sentToBots[2].message, new RegExp(`Decision: ${decision.id}`));
+
+    closeDecision(dir, decision.id, { resolution: "Option A" });
+    assert.equal(listOpenDecisions(dir).totalOpen, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

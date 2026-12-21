@@ -12,9 +12,9 @@
     },
     {
       "id": "ask-slack-send-others",
-      "tool": "*slack_send_message*",
+      "tool": "*slack_send_message",
       "effect": "ask",
-      "note": "Hard gate: require owner approval before sending Slack messages outside the owner's self-DM"
+      "note": "Hard gate: require owner approval before sending Slack messages outside the owner's self-DM (exact suffix so drafts are not shadowed)"
     },
     {
       "id": "ask-slack-schedule",
@@ -29,10 +29,10 @@
       "note": "Ask the owner before adding Slack reactions"
     },
     {
-      "id": "ask-slack-draft",
-      "tool": "*slack_send_message_draft*",
-      "effect": "ask",
-      "note": "Draft in Pi by default; ask the owner before saving a Slack draft"
+      "id": "allow-slack-draft",
+      "tool": "*slack_send_message_draft",
+      "effect": "allow",
+      "note": "Allow saving native Slack drafts (safe, never sends; owner still clicks Send in Slack)"
     }
   ]
 }

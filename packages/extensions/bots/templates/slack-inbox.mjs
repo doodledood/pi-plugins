@@ -903,7 +903,7 @@ export async function run(ctx, deps = {}) {
           modeTimeZone,
         );
         deliveries.push({ convKey, takeover: activation.ruleId, ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs }) });
-        await sendSelfDmMessage(ctx.mcp, config.selfDmChannelId, `🤖 [${targetBotId}] Took over ${item.permalink} (autonomous Q&A active 24h). Reply \`stop\` here or type \`hey bot stop\` there anytime.`, "", { bot: targetBotId, botsRoot, bypassQuiet: true, nowMs });
+        await sendSelfDmMessage(ctx.mcp, config.selfDmChannelId, `🤖 [${targetBotId}] Took over ${item.permalink} (autonomous Q&A active 24h). Reply \`stop\` here or type \`hey bot stop\` there anytime.`, "", { bot: targetBotId, botsRoot, nowMs });
       }
     }
 

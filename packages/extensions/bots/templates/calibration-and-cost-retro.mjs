@@ -907,6 +907,14 @@ export async function run(ctx) {
   const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs, ctx.bot?.id || "") : null;
   if (!manual && fleetMode?.notify === "silent") return;
 
+  // Defer weekly retro on return-from-OOO mornings (within 4h of expired away mode) so live work settles first.
+  const isReturningFromOoo = Boolean(
+    !manual &&
+      fleetMode?.expired &&
+      fleetMode?.expiredFrom?.until &&
+      nowMs - Date.parse(fleetMode.expiredFrom.until) < 4 * 3600 * 1000,
+  );
+
   const cadenceDays = ctx.cadenceDays !== undefined ? validateCadenceDays(ctx.cadenceDays) : cfg.cadenceDays;
   const cadenceMs = cadenceDays * DAY_MS;
   const baseAutoSpendCap =
@@ -931,7 +939,7 @@ export async function run(ctx) {
     cadenceMs,
   });
 
-  if (manual || gate.shouldRun) {
+  if (manual || (!isReturningFromOoo && gate.shouldRun)) {
     const sinceMs = lastRetroAtMs > 0 ? lastRetroAtMs : nowMs - cadenceMs;
     const data = extractFleetRetroTelemetry(botsRoot, sinceMs);
     const hasSignal =
