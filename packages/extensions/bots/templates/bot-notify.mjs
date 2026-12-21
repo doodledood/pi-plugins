@@ -66,20 +66,28 @@ function loadConfig(agentDir = defaultAgentDir()) {
   };
 }
 
-let cachedFleetModeMod = undefined;
+let cachedFleetModeKey = "";
+let cachedFleetModeMod = null;
 async function loadFleetModeSafe() {
-  if (cachedFleetModeMod !== undefined) return cachedFleetModeMod;
   const modUrl = new URL("./fleet-mode.mjs", import.meta.url);
-  if (!existsSync(fileURLToPath(modUrl))) {
+  let key = "";
+  try {
+    const st = statSync(fileURLToPath(modUrl));
+    key = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    cachedFleetModeKey = "";
     cachedFleetModeMod = null;
     return null;
   }
+  if (cachedFleetModeKey === key && cachedFleetModeMod) return cachedFleetModeMod;
   try {
-    cachedFleetModeMod = await import(modUrl.href);
+    const mod = await import(`${modUrl.href}?v=${encodeURIComponent(key)}`);
+    cachedFleetModeKey = key;
+    cachedFleetModeMod = mod;
+    return mod;
   } catch {
-    cachedFleetModeMod = null;
+    return cachedFleetModeMod;
   }
-  return cachedFleetModeMod;
 }
 
 export function resolveRoomLabel(channelId, agentDir = defaultAgentDir()) {
@@ -163,7 +171,7 @@ export async function notifySlackSend({
   if (isSelfDm && !bypassQuiet) {
     const fmMod = await loadFleetModeSafe();
     if (fmMod?.readFleetMode) {
-      const mode = fmMod.readFleetMode(join(agentDir, "bots"), nowMs);
+      const mode = fmMod.readFleetMode(join(agentDir, "bots"), nowMs, bot);
       if (mode.notify === "silent") {
         return { ok: false, skipped: "mode_notify_silent", target };
       }

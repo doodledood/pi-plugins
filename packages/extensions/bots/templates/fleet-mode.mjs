@@ -102,11 +102,69 @@ function buildNormalResult(extra = {}) {
     setBy: null,
     expired: false,
     expiredFrom: null,
+    bots: {},
+    botId: null,
+    botOverride: null,
     ...extra,
   };
 }
 
-export function resolveFleetMode(raw, nowMs = Date.now()) {
+function parseBotOverridesFailSafe(rawBots) {
+  const bots = {};
+  if (!rawBots || typeof rawBots !== "object" || Array.isArray(rawBots)) return bots;
+  for (const [rawKey, rawEntry] of Object.entries(rawBots)) {
+    const key = typeof rawKey === "string" ? rawKey.trim().toLowerCase() : "";
+    if (!key || !rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+    const entry = {};
+    const n = typeof rawEntry.notify === "string" ? rawEntry.notify.trim().toLowerCase() : "";
+    const o = typeof rawEntry.outbound === "string" ? rawEntry.outbound.trim().toLowerCase() : "";
+    const e = typeof rawEntry.execution === "string" ? rawEntry.execution.trim().toLowerCase() : "";
+    if (VALID_NOTIFY_DIALS.has(n)) entry.notify = n;
+    if (VALID_OUTBOUND_DIALS.has(o)) entry.outbound = o;
+    if (VALID_EXECUTION_DIALS.has(e)) entry.execution = e;
+    if (Object.keys(entry).length > 0) bots[key] = entry;
+  }
+  return bots;
+}
+
+function validateBotOverridesStrict(rawBots) {
+  if (rawBots === undefined || rawBots === null) return null;
+  if (typeof rawBots !== "object" || Array.isArray(rawBots)) {
+    throw new Error("Invalid bots overrides (expected object mapping botId -> dial overrides).");
+  }
+  const bots = {};
+  for (const [rawKey, rawEntry] of Object.entries(rawBots)) {
+    const key = typeof rawKey === "string" ? rawKey.trim().toLowerCase() : "";
+    if (!key) {
+      throw new Error("Invalid bot override key (expected non-empty bot ID).");
+    }
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      throw new Error(`Invalid dial overrides for bot "${rawKey}" (expected object).`);
+    }
+    const entry = {};
+    for (const [dialKey, dialVal] of Object.entries(rawEntry)) {
+      if (dialKey !== "notify" && dialKey !== "outbound" && dialKey !== "execution") {
+        throw new Error(`Unknown dial "${dialKey}" in bot override "${rawKey}" (expected: notify, outbound, execution).`);
+      }
+      if (dialVal === undefined || dialVal === null || dialVal === "") continue;
+      const v = String(dialVal).trim().toLowerCase();
+      if (dialKey === "notify" && !VALID_NOTIFY_DIALS.has(v)) {
+        throw new Error(`Invalid notify dial "${dialVal}" for bot "${rawKey}" (expected: ${[...VALID_NOTIFY_DIALS].join(", ")}).`);
+      }
+      if (dialKey === "outbound" && !VALID_OUTBOUND_DIALS.has(v)) {
+        throw new Error(`Invalid outbound dial "${dialVal}" for bot "${rawKey}" (expected: ${[...VALID_OUTBOUND_DIALS].join(", ")}).`);
+      }
+      if (dialKey === "execution" && !VALID_EXECUTION_DIALS.has(v)) {
+        throw new Error(`Invalid execution dial "${dialVal}" for bot "${rawKey}" (expected: ${[...VALID_EXECUTION_DIALS].join(", ")}).`);
+      }
+      entry[dialKey] = v;
+    }
+    if (Object.keys(entry).length > 0) bots[key] = entry;
+  }
+  return Object.keys(bots).length > 0 ? bots : null;
+}
+
+export function resolveFleetMode(raw, nowMs = Date.now(), botId = "") {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return buildNormalResult();
   }
@@ -141,9 +199,9 @@ export function resolveFleetMode(raw, nowMs = Date.now()) {
   const rawOutbound = typeof raw.outbound === "string" ? raw.outbound.trim().toLowerCase() : "";
   const rawExecution = typeof raw.execution === "string" ? raw.execution.trim().toLowerCase() : "";
 
-  const notify = VALID_NOTIFY_DIALS.has(rawNotify) ? rawNotify : preset.notify;
-  const outbound = VALID_OUTBOUND_DIALS.has(rawOutbound) ? rawOutbound : preset.outbound;
-  const execution = VALID_EXECUTION_DIALS.has(rawExecution) ? rawExecution : preset.execution;
+  const baseNotify = VALID_NOTIFY_DIALS.has(rawNotify) ? rawNotify : preset.notify;
+  const baseOutbound = VALID_OUTBOUND_DIALS.has(rawOutbound) ? rawOutbound : preset.outbound;
+  const baseExecution = VALID_EXECUTION_DIALS.has(rawExecution) ? rawExecution : preset.execution;
 
   const capNum = Number(raw.dailySpendCapUsd);
   const dailySpendCapUsd =
@@ -151,13 +209,32 @@ export function resolveFleetMode(raw, nowMs = Date.now()) {
       ? capNum
       : null;
 
+  const baseIsNormal = baseNotify === "all" && baseOutbound === "normal" && baseExecution === "normal";
+
+  // When the fleet mode itself is normal, ignore any stale per-bot overrides.
+  if (baseIsNormal) {
+    return buildNormalResult({
+      until,
+      note: rawNote,
+      dailySpendCapUsd,
+      setAt: rawSetAt,
+      setBy: rawSetBy,
+    });
+  }
+
+  const bots = parseBotOverridesFailSafe(raw.bots);
+  const normBotId = typeof botId === "string" ? botId.trim().toLowerCase() : "";
+  const botOverride = normBotId && Object.hasOwn(bots, normBotId) ? { ...bots[normBotId] } : null;
+
+  const notify = botOverride?.notify ?? baseNotify;
+  const outbound = botOverride?.outbound ?? baseOutbound;
+  const execution = botOverride?.execution ?? baseExecution;
+
   const isNormal = notify === "all" && outbound === "normal" && execution === "normal";
-  const mode = Object.hasOwn(FLEET_MODE_PRESETS, rawMode)
-    ? isNormal && rawMode === "normal"
-      ? "normal"
-      : rawMode
-    : isNormal
-      ? "normal"
+  const mode = isNormal
+    ? "normal"
+    : Object.hasOwn(FLEET_MODE_PRESETS, rawMode)
+      ? rawMode
       : "custom";
 
   return {
@@ -173,6 +250,9 @@ export function resolveFleetMode(raw, nowMs = Date.now()) {
     setBy: rawSetBy,
     expired: false,
     expiredFrom: null,
+    bots,
+    botId: normBotId || null,
+    botOverride,
   };
 }
 
@@ -180,7 +260,7 @@ export function getModeFilePath(botsRoot) {
   return join(botsRoot, "_shared", "mode.json");
 }
 
-export function readFleetMode(botsRoot, nowMs = Date.now()) {
+export function readFleetMode(botsRoot, nowMs = Date.now(), botId = "") {
   if (!botsRoot || typeof botsRoot !== "string") return buildNormalResult();
   const modePath = getModeFilePath(botsRoot);
   if (!existsSync(modePath)) return buildNormalResult();
@@ -188,7 +268,7 @@ export function readFleetMode(botsRoot, nowMs = Date.now()) {
     const st = lstatSync(modePath);
     if (st.isSymbolicLink() || !st.isFile()) return buildNormalResult();
     const raw = JSON.parse(readFileSync(modePath, "utf8"));
-    return resolveFleetMode(raw, nowMs);
+    return resolveFleetMode(raw, nowMs, botId);
   } catch {
     return buildNormalResult();
   }
@@ -267,6 +347,8 @@ export function writeFleetMode(botsRoot, spec, nowMs = Date.now()) {
     dailySpendCapUsd = n;
   }
 
+  const bots = validateBotOverridesStrict(spec.bots);
+
   const note = typeof spec.note === "string" ? spec.note.trim() : "";
   const setBy = typeof spec.setBy === "string" && spec.setBy.trim() ? spec.setBy.trim() : "owner";
   const allNormal = notify === "all" && outbound === "normal" && execution === "normal";
@@ -299,6 +381,7 @@ export function writeFleetMode(botsRoot, spec, nowMs = Date.now()) {
     ...(until ? { until } : {}),
     ...(dailySpendCapUsd !== null ? { dailySpendCapUsd } : {}),
     ...(note ? { note } : {}),
+    ...(bots ? { bots } : {}),
     setAt: new Date(nowMs).toISOString(),
     setBy,
   };
@@ -335,8 +418,11 @@ export function formatUntilLocal(untilIso, timeZone = "") {
 export function formatFleetModeBanner(resolved, timeZone = "") {
   if (!resolved || resolved.isNormal) return "";
 
+  const modeLabel = resolved.botOverride && resolved.botId
+    ? `${resolved.mode} (override: ${resolved.botId})`
+    : resolved.mode;
   const headerParts = [
-    `[FLEET MODE: ${resolved.mode}`,
+    `[FLEET MODE: ${modeLabel}`,
     `notify=${resolved.notify}, outbound=${resolved.outbound}, execution=${resolved.execution}`,
   ];
   if (resolved.until) {
@@ -393,6 +479,12 @@ export function formatFleetModeStatus(resolved, timeZone = "", { updated = false
   const parts = [`🤖 ${verb} *${r.mode}* (${dials})`];
   if (r.until) parts.push(`until ${formatUntilLocal(r.until, timeZone)}`);
   if (r.dailySpendCapUsd !== null && r.dailySpendCapUsd !== undefined) parts.push(`cap=$${r.dailySpendCapUsd}/d`);
+  if (r.bots && Object.keys(r.bots).length > 0 && !r.botOverride) {
+    const summary = Object.entries(r.bots)
+      .map(([id, d]) => `${id}(${Object.entries(d).map(([k, v]) => `${k}=${v}`).join(",")})`)
+      .join(", ");
+    parts.push(`overrides: ${summary}`);
+  }
   if (r.note) parts.push(`— ${r.note}`);
   if (!updated && r.expired && r.expiredFrom) {
     parts.push(`_(auto-expired from ${r.expiredFrom.mode} at ${r.expiredFrom.until})_`);

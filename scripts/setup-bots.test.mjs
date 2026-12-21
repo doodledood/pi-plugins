@@ -6283,3 +6283,297 @@ test("fleet work mode (_shared/mode.json) gates bot-notify, pr-watch, slack-watc
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("pr-watch allowWhileAway:true polls only opted-in watches under execution=frozen while preserving skipped snapshots", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-setup-pr-watch-away-"));
+  try {
+    const botsRoot = join(root, "bots");
+    const botDir = join(botsRoot, "chief-of-staff");
+    mkdirSync(join(botsRoot, "_shared"), { recursive: true });
+    mkdirSync(botDir, { recursive: true });
+
+    const nowMs = Date.parse("2026-12-17T10:00:00.000Z");
+    writeFileSync(
+      join(botsRoot, "_shared", "mode.json"),
+      JSON.stringify({ mode: "vacation", until: "2026-12-20T14:00:00.000Z" }),
+    );
+    writeFileSync(
+      join(botDir, "pr-watches.json"),
+      JSON.stringify([
+        { id: "pr-normal", url: "https://github.com/example-org/app/pull/1", on: ["ready_to_merge"] },
+        { id: "pr-away", url: "https://github.com/example-org/app/pull/2", on: ["ready_to_merge"], allowWhileAway: true },
+      ]),
+    );
+
+    const prevSnap = { state: "OPEN", reviewDecision: "REVIEW_REQUIRED", mergeable: "MERGEABLE", headRefOid: "prev1" };
+    let savedState = {
+      snapshots: { "pr-normal": prevSnap },
+      watchErrors: { "pr-normal": { count: 1, signature: "err", alerted: false } },
+    };
+    const fetched = [];
+    const emitted = [];
+
+    await runPrWatch(
+      {
+        botsRoot,
+        bot: { id: "chief-of-staff", dir: botDir },
+        state: savedState,
+        saveState: async (s) => { savedState = s; },
+        emit: (m) => emitted.push(m),
+        now: () => nowMs,
+      },
+      {
+        nowMs,
+        fetchPr: async (repo, number) => {
+          fetched.push(`${repo}#${number}`);
+          return {
+            number,
+            title: "Urgent fix",
+            state: "OPEN",
+            reviewDecision: "APPROVED",
+            mergeable: "MERGEABLE",
+            mergeStateStatus: "CLEAN",
+            headRefOid: "abc123",
+            baseRefName: "main",
+            statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }],
+          };
+        },
+      },
+    );
+
+    assert.deepEqual(fetched, ["example-org/app#2"], "only allowWhileAway:true PR should be polled when frozen");
+    assert.equal(emitted.length, 1);
+    assert.match(emitted[0], /\[FLEET MODE: vacation \| notify=silent, outbound=ooo_facts, execution=frozen/);
+    assert.match(emitted[0], /example-org\/app\/pull\/2/);
+    assert.deepEqual(savedState.snapshots["pr-normal"], prevSnap, "skipped watch snapshot must be preserved");
+    assert.deepEqual(savedState.watchErrors["pr-normal"], { count: 1, signature: "err", alerted: false });
+
+    // Invalid JSON in pr-watches.json stays silent under execution=frozen instead of waking a frozen bot
+    writeFileSync(join(botDir, "pr-watches.json"), "{broken json");
+    await assert.doesNotReject(() =>
+      runPrWatch(
+        {
+          botsRoot,
+          bot: { id: "chief-of-staff", dir: botDir },
+          state: savedState,
+          saveState: async () => {},
+          emit: (m) => emitted.push(m),
+          now: () => nowMs,
+        },
+        { nowMs, fetchPr: async () => { throw new Error("should not fetch"); } },
+      ),
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fleet mode per-bot overrides route slack-inbox, repo-audit-watch, and preserve bots map across slack-self-dm dial patches", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-setup-bot-overrides-"));
+  try {
+    const botsRoot = join(root, "bots");
+    const cosDir = join(botsRoot, "chief-of-staff");
+    const billingDir = join(botsRoot, "billing");
+    mkdirSync(join(botsRoot, "_shared", "state"), { recursive: true });
+    mkdirSync(cosDir, { recursive: true });
+    mkdirSync(billingDir, { recursive: true });
+
+    const nowMs = Date.parse("2026-12-17T10:00:00.000Z");
+    writeFileSync(join(cosDir, "bot.json"), JSON.stringify({ id: "chief-of-staff", name: "CoS", role: "General" }));
+    writeFileSync(join(billingDir, "bot.json"), JSON.stringify({ id: "billing", name: "Billing", role: "Billing API" }));
+    writeFileSync(
+      join(botsRoot, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "UOWNER1",
+        ownerName: "Sam",
+        workspaceUrl: "https://example.slack.com",
+        selfDmChannelId: "DSELF1",
+        defaultBotId: "chief-of-staff",
+        selfDmMinPollIntervalMs: 0,
+        usernotedEnabled: false,
+        trackedThreadsPollEveryNTicks: 99,
+        settleWindowMs: 0,
+        minPollIntervalMs: 0,
+        triage: { enabled: true, model: "mock/model", thinking: "off", fallbackModels: [] },
+      }),
+    );
+    writeFileSync(
+      join(botsRoot, "_shared", "mode.json"),
+      JSON.stringify({
+        mode: "vacation",
+        notify: "silent",
+        outbound: "ooo_facts",
+        execution: "frozen",
+        until: "2026-12-20T14:00:00.000Z",
+        bots: { billing: { execution: "normal", outbound: "normal" } },
+      }),
+    );
+
+    // 1. repo-audit-watch polls billing's watch and skips frozen chief-of-staff's watch
+    const baseSha = "1111111111111111111111111111111111111111";
+    writeFileSync(
+      join(cosDir, "repo-audit-watches.json"),
+      JSON.stringify([
+        { id: "billing-repo", repo: "example-org/billing-api", branch: "main", thresholdPrs: 1, ownerBot: "billing" },
+        { id: "cos-repo", repo: "example-org/shared-lib", branch: "main", thresholdPrs: 1 },
+      ]),
+    );
+    const auditedRepos = [];
+    const auditSent = [];
+    let auditState = {
+      repos: {
+        "billing-repo": { repo: "example-org/billing-api", branch: "main", lastAuditedSha: baseSha },
+        "cos-repo": { repo: "example-org/shared-lib", branch: "main", lastAuditedSha: baseSha },
+      },
+    };
+    await runRepoAuditWatch(
+      {
+        botsRoot,
+        bot: { id: "chief-of-staff", dir: cosDir },
+        trigger: { id: "repo-audit-watch" },
+        state: auditState,
+        saveState: async (s) => { auditState = s; },
+        emit: () => { throw new Error("frozen chief-of-staff should not emit"); },
+        sendToBot: (to, message) => { auditSent.push({ to, message }); return { delivered: true }; },
+        now: () => nowMs,
+      },
+      {
+        nowMs,
+        fetchCompare: async (repo) => {
+          auditedRepos.push(repo);
+          return {
+            status: "ahead",
+            ahead_by: 1,
+            total_commits: 1,
+            commits: [
+              {
+                sha: "2222222222222222222222222222222222222222",
+                parents: [{ sha: baseSha }],
+                commit: { message: "feat: invoice fix (#10)", author: { name: "Alice", date: "2026-12-17T09:00:00Z" } },
+                author: { login: "alice" },
+              },
+            ],
+          };
+        },
+      },
+    );
+    assert.deepEqual(auditedRepos, ["example-org/billing-api"]);
+    assert.equal(auditSent.length, 1);
+    assert.equal(auditSent[0].to, "billing");
+    assert.match(auditSent[0].message, /^\[FLEET MODE: vacation \(override: billing\) \| notify=silent, outbound=normal, execution=normal/);
+    assert.equal(auditState.repos["cos-repo"].lastAuditedSha, baseSha);
+
+    // 2. slack-inbox routes billing burst while suppressing non-overridden non-participated burst
+    writeFileSync(
+      join(botsRoot, "_shared", "state", "slack-inbox-state.json"),
+      JSON.stringify({
+        initialized: true,
+        tickCount: 1,
+        lastPollAtMs: nowMs - 120_000,
+        lastSearchTs: Math.floor(nowMs / 1000) - 120,
+        seenKeys: {},
+        myLastReplyByConv: {},
+        botParticipatedThreads: {},
+        trackedThreads: {},
+        pendingBursts: {
+          "C_BILL:root": {
+            convKey: "C_BILL:root",
+            channelId: "C_BILL",
+            channelName: "#billing",
+            rawChannelName: "#billing",
+            isDm: false,
+            threadTs: "",
+            firstEventAtMs: nowMs - 5000,
+            lastEventAtMs: nowMs - 5000,
+            hasHumanMessage: true,
+            brokeThroughAlert: false,
+            botParticipated: false,
+            messages: [{ ts: "1797000400.000001", senderName: "Alice", isBot: false, text: "Can we ship billing PR #10?", source: "mcp_search", permalink: "https://example.slack.com/archives/C_BILL/p1797000400000001" }],
+          },
+          "D_OTHER:root": {
+            convKey: "D_OTHER:root",
+            channelId: "D_OTHER",
+            channelName: "DM (Bob)",
+            rawChannelName: "DM (Bob)",
+            isDm: true,
+            threadTs: "",
+            firstEventAtMs: nowMs - 5000,
+            lastEventAtMs: nowMs - 5000,
+            hasHumanMessage: true,
+            brokeThroughAlert: false,
+            botParticipated: false,
+            messages: [{ ts: "1797000401.000001", senderName: "Bob", isBot: false, text: "Unrelated ping while away", source: "mcp_search", permalink: "https://example.slack.com/archives/D_OTHER/p1797000401000001" }],
+          },
+        },
+        pendingDigests: {},
+        lastDigestFlushAtMs: 0,
+      }),
+    );
+
+    const inboxEmitted = [];
+    const inboxSent = [];
+    await runInbox(
+      {
+        botsRoot,
+        bot: { id: "chief-of-staff", dir: cosDir },
+        state: {},
+        saveState: async () => {},
+        emit: (m) => inboxEmitted.push(m),
+        sendToBot: (botId, message) => { inboxSent.push({ botId, message }); return { botId, active: true }; },
+        listBots: () => [
+          { id: "chief-of-staff", name: "CoS", role: "General", active: true },
+          { id: "billing", name: "Billing", role: "Billing API", active: true },
+        ],
+        now: () => nowMs,
+        mcp: { call: async () => "Found 0 messages" },
+      },
+      {
+        invoke: async () => ({
+          text: JSON.stringify({
+            decisions: [
+              { convKey: "C_BILL:root", priority: "now", targetBot: "billing", reason: "Billing PR", hasActionRequest: true },
+              { convKey: "D_OTHER:root", priority: "now", targetBot: "chief-of-staff", reason: "General DM", hasActionRequest: false },
+            ],
+          }),
+          usage: null,
+          model: "mock",
+          serviceTier: "standard",
+        }),
+      },
+    );
+    assert.equal(inboxEmitted.length, 0);
+    assert.equal(inboxSent.length, 1);
+    assert.equal(inboxSent[0].botId, "billing");
+    assert.match(inboxSent[0].message, /^\[FLEET MODE: vacation \(override: billing\) \| notify=silent, outbound=normal, execution=normal/);
+
+    // 3. slack-self-dm dial patch ('hey bot mode stage_only') preserves existing bots overrides
+    let dmPayload = JSON.stringify({ messages: "Channel: DM (DSELF1)" });
+    const dmSent = [];
+    const dmCtx = (t) => ({
+      botsRoot,
+      bot: { id: "chief-of-staff", dir: cosDir },
+      state: {},
+      saveState: async () => {},
+      emit: () => {},
+      mcp: {
+        call: async (tool, args) => {
+          if (tool === "slack_read_channel") return dmPayload;
+          if (tool === "slack_send_message") { dmSent.push(args); return "ok"; }
+          return "";
+        },
+      },
+      now: () => t,
+    });
+    await runSelfDm(dmCtx(nowMs));
+    dmPayload = JSON.stringify({
+      messages: `Channel: DM (DSELF1)\n\n=== Message from Sam (UOWNER1) at 10:01 ===\nMessage TS: 1797501660.000001\n> hey bot mode stage_only`,
+    });
+    await runSelfDm(dmCtx(nowMs + 60_000));
+    assert.equal(dmSent.length, 1);
+    const patched = JSON.parse(readFileSync(join(botsRoot, "_shared", "mode.json"), "utf8"));
+    assert.equal(patched.execution, "stage_only");
+    assert.deepEqual(patched.bots, { billing: { execution: "normal", outbound: "normal" } });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

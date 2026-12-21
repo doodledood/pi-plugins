@@ -15,17 +15,28 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-let cachedFleetModeMod = undefined;
+let cachedFleetModeKey = "";
+let cachedFleetModeMod = null;
 async function loadFleetModeSafe() {
-  if (cachedFleetModeMod !== undefined) return cachedFleetModeMod;
   for (const rel of ["../../_shared/fleet-mode.mjs", "./fleet-mode.mjs"]) {
     const modUrl = new URL(rel, import.meta.url);
-    if (!existsSync(fileURLToPath(modUrl))) continue;
+    const modPath = fileURLToPath(modUrl);
+    let key = "";
     try {
-      cachedFleetModeMod = await import(modUrl.href);
-      return cachedFleetModeMod;
-    } catch {}
+      const st = statSync(modPath);
+      key = `${st.mtimeMs}:${st.size}`;
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw err;
+    }
+    const cacheKey = `${modUrl.href}?v=${encodeURIComponent(key)}`;
+    if (cachedFleetModeKey === cacheKey && cachedFleetModeMod) return cachedFleetModeMod;
+    const mod = await import(cacheKey);
+    cachedFleetModeKey = cacheKey;
+    cachedFleetModeMod = mod;
+    return mod;
   }
+  cachedFleetModeKey = "";
   cachedFleetModeMod = null;
   return null;
 }
@@ -733,7 +744,7 @@ export async function run(ctx) {
   const nowMs = now.getTime();
   const manual = Boolean(ctx.manual || ctx.force);
   const fmMod = await loadFleetModeSafe();
-  const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs) : null;
+  const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs, ctx.bot?.id || "") : null;
 
   // Skip while notify=silent or vacation without stamping lastSentDate so an early return catches up.
   if (!manual && fleetMode && (fleetMode.notify === "silent" || fleetMode.mode === "vacation")) {

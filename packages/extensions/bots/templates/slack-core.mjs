@@ -961,6 +961,30 @@ export function resolveModeTimeZone(config = {}) {
   return tz || defaultHostTimeZone();
 }
 
+let cachedBotNotifyKey = "";
+let cachedBotNotifyMod = null;
+async function loadBotNotifySafe() {
+  const notifyUrl = new URL("./bot-notify.mjs", import.meta.url);
+  let key = "";
+  try {
+    const st = statSync(fileURLToPath(notifyUrl));
+    key = `${st.mtimeMs}:${st.size}`;
+  } catch {
+    cachedBotNotifyKey = "";
+    cachedBotNotifyMod = null;
+    return null;
+  }
+  if (cachedBotNotifyKey === key && cachedBotNotifyMod) return cachedBotNotifyMod;
+  try {
+    const mod = await import(`${notifyUrl.href}?v=${encodeURIComponent(key)}`);
+    cachedBotNotifyKey = key;
+    cachedBotNotifyMod = mod;
+    return mod;
+  } catch {
+    return cachedBotNotifyMod;
+  }
+}
+
 export async function notifySlackWebhookSafe({
   bot = "bot",
   channelId = "",
@@ -974,11 +998,10 @@ export async function notifySlackWebhookSafe({
 } = {}) {
   if (!channelId || !message) return;
   try {
-    const bust = new URL(import.meta.url).searchParams.get("t");
-    const notifyUrl = new URL("./bot-notify.mjs", import.meta.url);
-    const { notifySlackSend } = await import(bust ? `${notifyUrl.href}?t=${bust}` : notifyUrl.href);
+    const notifyMod = await loadBotNotifySafe();
+    if (!notifyMod?.notifySlackSend) return;
     const agentDir = botsRoot ? dirname(botsRoot) : DEFAULT_AGENT_DIR;
-    await notifySlackSend({
+    await notifyMod.notifySlackSend({
       bot,
       channelId,
       message,

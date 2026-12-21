@@ -51,6 +51,7 @@ const {
   parseModeCommand,
   prependFleetModeBanner,
   readFleetMode,
+  resolveFleetMode,
   writeFleetMode,
 } = await fresh("./fleet-mode.mjs");
 
@@ -319,7 +320,7 @@ export function formatSelfDmPrompt({
   return [
     `### Slack Self-DM from ${ownerName} (${modeLabel})`,
     `Channel: ${channelId} | Thread TS: ${threadTs}${permalink ? ` | Link: ${permalink}` : ""}`,
-    `Policy: This message is from **${ownerName}** in their private self-DM. Reply directly back in this Slack thread using \`slack_send_message(channel_id="${channelId}", thread_ts="${threadTs}", message="🤖 ...")\` (channel affinity — concise for mobile). Still pause and ask in that thread before destructive/irreversible actions or messaging other people.${isTopLevelReply ? " Note: Sent at top level right after your unanswered post below (no explicit 'hey bot') — if it looks like an unrelated personal scratchpad note or bookmark rather than a reply to your post, stay silent (do not reply in Slack)." : ""}`,
+    `Policy: This message is from **${ownerName}** in their private self-DM. Reply directly back in this Slack thread using \`slack_send_message(channel_id="${channelId}", thread_ts="${threadTs}", message="🤖 ...")\` (channel affinity — concise for mobile). If ${ownerName} explicitly directs you to answer/reply to an internal message, send the factual reply directly with \`🤖\` and report the link back here; still pause and ask before destructive/irreversible actions or external/commitment/delicate sends.${isTopLevelReply ? " Note: Sent at top level right after your unanswered post below (no explicit 'hey bot') — if it looks like an unrelated personal scratchpad note or bookmark rather than a reply to your post, stay silent (do not reply in Slack)." : ""}`,
     "",
     `**${ownerName} wrote:**`,
     body || rawText,
@@ -369,6 +370,7 @@ async function applySelfDmModeCommand({ modeCmd, currentMode, botsRoot, channelI
           ...(currentMode.until ? { until: currentMode.until } : {}),
           ...(currentMode.note ? { note: currentMode.note } : {}),
           ...(currentMode.dailySpendCapUsd != null ? { dailySpendCapUsd: currentMode.dailySpendCapUsd } : {}),
+          ...(currentMode.bots && Object.keys(currentMode.bots).length > 0 ? { bots: currentMode.bots } : {}),
           ...modeCmd.spec,
         }
       : modeCmd.spec;
@@ -554,7 +556,7 @@ export async function run(ctx, deps = {}) {
               ownerName,
               workspaceUrl,
             }),
-            fleetMode,
+            resolveFleetMode(fleetMode, nowMs, targetBotId),
             modeTimeZone,
           );
           deliveries.push({
@@ -589,7 +591,7 @@ export async function run(ctx, deps = {}) {
             ownerName,
             workspaceUrl,
           }),
-          fleetMode,
+          resolveFleetMode(fleetMode, nowMs, anchorInfo.botId),
           modeTimeZone,
         );
         deliveries.push({
@@ -649,7 +651,7 @@ export async function run(ctx, deps = {}) {
         const { text: contextText } = await fetchSlackContext(ctx.mcp, scope.channelId, scope.threadTs, 10);
         const prompt = prependFleetModeBanner(
           buildTakeoverPrompt({ ownerName, selfDmChannelId: channelId, channelLabel: "self-DM", channelId: scope.channelId, threadTs: scope.threadTs, link: cmd.linkTarget.link, activation, instructions: cmd.instructions, contextText }),
-          fleetMode,
+          resolveFleetMode(fleetMode, nowMs, targetBotId),
           modeTimeZone,
         );
         const d = deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs, fromName: "slack-self-dm" });
@@ -670,7 +672,7 @@ export async function run(ctx, deps = {}) {
       };
       const prompt = prependFleetModeBanner(
         formatSelfDmPrompt({ channelId, threadTs: msg.ts, messageTs: msg.ts, body: wake.body, rawText: msg.text, isFollowUp: false, threadContext: "", ownerName, workspaceUrl }),
-        fleetMode,
+        resolveFleetMode(fleetMode, nowMs, targetBotId),
         modeTimeZone,
       );
       deliveries.push({ threadTs: msg.ts, ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs, fromName: "slack-self-dm" }) });
@@ -759,7 +761,7 @@ export async function run(ctx, deps = {}) {
             ownerName,
             workspaceUrl,
           }),
-          fleetMode,
+          resolveFleetMode(fleetMode, nowMs, info.botId),
           modeTimeZone,
         );
         deliveries.push({ threadTs, followUp: true, ...deliverToBot({ targetBotId: info.botId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs, fromName: "slack-self-dm" }) });

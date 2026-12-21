@@ -14,7 +14,7 @@
 //   node repo-audit-watch.mjs --advance <id> [sha] [--bot <botId>] [--bots-root <dir>] [--state-file <path>] [--trigger-id <id>]
 
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,20 +22,27 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-let cachedFleetModeMod = undefined;
+let cachedFleetModeKey = "";
+let cachedFleetModeMod = null;
 async function loadFleetModeSafe() {
-  if (cachedFleetModeMod !== undefined) return cachedFleetModeMod;
   const modUrl = new URL("./fleet-mode.mjs", import.meta.url);
-  if (!existsSync(fileURLToPath(modUrl))) {
-    cachedFleetModeMod = null;
-    return null;
-  }
+  let key = "";
   try {
-    cachedFleetModeMod = await import(modUrl.href);
-  } catch {
-    cachedFleetModeMod = null;
+    const st = statSync(fileURLToPath(modUrl));
+    key = `${st.mtimeMs}:${st.size}`;
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      cachedFleetModeKey = "";
+      cachedFleetModeMod = null;
+      return null;
+    }
+    throw err;
   }
-  return cachedFleetModeMod;
+  if (cachedFleetModeKey === key && cachedFleetModeMod) return cachedFleetModeMod;
+  const mod = await import(`${modUrl.href}?v=${encodeURIComponent(key)}`);
+  cachedFleetModeKey = key;
+  cachedFleetModeMod = mod;
+  return mod;
 }
 
 function readModeTimeZone(botsRoot) {
@@ -613,9 +620,17 @@ export async function run(ctx, deps = {}) {
           ? ctx.now()
           : Date.now();
   const botsRoot = typeof ctx.botsRoot === "string" && ctx.botsRoot.trim() ? ctx.botsRoot : dirname(botDir);
+  const currentBotId = ctx.bot?.id || DEFAULT_BOT_ID;
   const fmMod = await loadFleetModeSafe();
   const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs) : null;
-  if (fleetMode?.execution === "frozen") return;
+  const resolveTargetMode = (botId) =>
+    fmMod?.resolveFleetMode && fleetMode ? fmMod.resolveFleetMode(fleetMode, nowMs, botId) : fleetMode;
+  const currentBotMode = resolveTargetMode(currentBotId);
+  const hasAnyUnfrozenWatch = rawWatches.some((raw) => {
+    const owner = isPlainObject(raw) && typeof raw.ownerBot === "string" && raw.ownerBot.trim() ? raw.ownerBot.trim() : currentBotId;
+    return resolveTargetMode(owner)?.execution !== "frozen";
+  });
+  if (currentBotMode?.execution === "frozen" && !hasAnyUnfrozenWatch) return;
   const modeTimeZone = readModeTimeZone(botsRoot);
   const nowIso = new Date(nowMs).toISOString();
 
@@ -676,11 +691,20 @@ export async function run(ctx, deps = {}) {
   const fetchErrorAlerts = [];
   const pendingByTarget = new Map(); // targetBotId -> [{ watch, prompt, headSha }]
   const scriptPath = deps.scriptPath || fileURLToPath(import.meta.url);
-  const currentBotId = ctx.bot?.id || DEFAULT_BOT_ID;
   const triggerId = ctx.trigger?.id || DEFAULT_TRIGGER_ID;
 
+  const activeWatches = [];
+  for (const watch of watches) {
+    const targetBot = watch.ownerBot || currentBotId;
+    if (resolveTargetMode(targetBot)?.execution === "frozen") {
+      if (isPlainObject(prevRepos[watch.id])) nextRepos[watch.id] = prevRepos[watch.id];
+      continue;
+    }
+    activeWatches.push(watch);
+  }
+
   const pollConcurrency = typeof deps.concurrency === "number" ? deps.concurrency : REPO_AUDIT_CONCURRENCY;
-  const watchResults = await mapWithConcurrency(watches, pollConcurrency, async (watch) => {
+  const watchResults = await mapWithConcurrency(activeWatches, pollConcurrency, async (watch) => {
     const rawPrev = isPlainObject(prevRepos[watch.id]) ? prevRepos[watch.id] : null;
     const prev = rawPrev && (!rawPrev.repo || rawPrev.repo === watch.repo) ? rawPrev : null;
 
@@ -865,9 +889,10 @@ export async function run(ctx, deps = {}) {
   }
   for (const [targetBot, entries] of pendingByTarget.entries()) {
     const rawCombined = entries.map((e) => e.prompt).join("\n\n=====\n\n");
+    const targetMode = resolveTargetMode(targetBot);
     const combinedPrompt =
-      fmMod?.prependFleetModeBanner && fleetMode && !fleetMode.isNormal
-        ? fmMod.prependFleetModeBanner(rawCombined, fleetMode, modeTimeZone)
+      fmMod?.prependFleetModeBanner && targetMode && !targetMode.isNormal
+        ? fmMod.prependFleetModeBanner(rawCombined, targetMode, modeTimeZone)
         : rawCombined;
     if (targetBot !== currentBotId && typeof ctx.sendToBot === "function") {
       try {
