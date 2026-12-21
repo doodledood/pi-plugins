@@ -18,10 +18,12 @@ Read on demand when changing fleet work mode, adding/removing watches, muting Sl
     "until": "<optional ISO-8601 UTC auto-expiry>",
     "dailySpendCapUsd": 20,
     "note": "<optional short context>",
+    "bots": { "<bot-id>": { "notify": "all|p0_only|silent", "outbound": "normal|ooo_facts|silent", "execution": "normal|stage_only|frozen" } },
     "setAt": "<ISO-8601 UTC>",
     "setBy": "owner"
   }
   ```
+  *(Optional `bots` map overrides individual dials for specific bots while non-normal; ignored once the base fleet mode is `normal` or expired, and preserved across dial-patch commands.)*
 - **Presets (explicit dials override preset defaults):**
   | Preset | `notify` | `outbound` | `execution` |
   | --- | --- | --- | --- |
@@ -34,7 +36,7 @@ Read on demand when changing fleet work mode, adding/removing watches, muting Sl
   - `bot-notify.mjs`: suppresses self-DM push pings when `notify=silent` (unless `bypassQuiet: true` for direct owner-initiated self-DM replies) and allows only `urgent: true` / `bypassQuiet: true` when `notify=p0_only`; quiet audit logs (`logWebhookUrl`) stay active.
   - `slack-inbox.mjs`: suppresses periodic self-DM digests while `notify=silent|p0_only`; while `notify=silent` skips bursts at 0 tokens (allowing only active `botParticipated` human threads when `outbound=ooo_facts`); while `notify=p0_only` defers non-urgent/non-owned bursts into `pendingDigests`.
   - `slack-watch.mjs`: skips polling at 0 tokens (preserving cursors) when `notify=silent` + `execution=frozen` unless a watch explicitly sets `"allowWhileAway": true`; stays active with a `[FLEET MODE: ...]` wake banner during `stage_only`/`focus`/`sick`.
-  - `pr-watch.mjs` and `repo-audit-watch.mjs`: return immediately at 0 tokens when `execution=frozen`; run with `[FLEET MODE: ...]` banner when `stage_only` (holding merges/deploys).
+  - `pr-watch.mjs` and `repo-audit-watch.mjs`: return immediately at 0 tokens when `execution=frozen` (for `pr-watch.mjs`, individual watches may opt in with `"allowWhileAway": true` while non-opted watches stay skipped with state preserved; `repo-audit-watch.mjs` honors per-watch `ownerBot` overrides); run with `[FLEET MODE: ...]` banner when `stage_only` (holding merges/deploys).
   - `morning-brief.mjs`: skips while `notify=silent` or `mode=vacation` without stamping `lastSentDate`; once `until` expires, automatically fires a return-from-OOO brief covering the missed window and clears the expired `mode.json`.
   - `calibration-and-cost-retro.mjs`: skips while `notify=silent` without advancing state.
   - Non-normal wakes carry a `[FLEET MODE: ...]` override banner; `normal` mode emits zero banner (zero prompt-cache churn).

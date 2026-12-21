@@ -68,6 +68,7 @@ const {
 const {
   prependFleetModeBanner,
   readFleetMode,
+  resolveFleetMode,
 } = await fresh("./fleet-mode.mjs");
 
 export {
@@ -741,6 +742,7 @@ export async function run(ctx, deps = {}) {
     const { ownerUserId: ownerId, ownerName, workspaceUrl } = config;
     if (!ownerId) throw new Error("Missing ownerUserId in slack-inbox.config.json.");
     const fleetMode = readFleetMode(botsRoot, nowMs);
+    const resolveTargetMode = (botId) => resolveFleetMode(fleetMode, nowMs, botId);
     const modeTimeZone = resolveModeTimeZone(config);
 
     const search = (extra) =>
@@ -854,7 +856,7 @@ export async function run(ctx, deps = {}) {
         const { text: contextText } = await fetchSlackContext(ctx.mcp, item.channelId, targetThreadTs, 10);
         const prompt = prependFleetModeBanner(
           buildTakeoverPrompt({ ownerName, selfDmChannelId: config.selfDmChannelId, channelLabel: item.channelName, channelId: item.channelId, threadTs: targetThreadTs, link: item.permalink, activation, instructions: cmd.instructions, contextText }),
-          fleetMode,
+          resolveTargetMode(targetBotId),
           modeTimeZone,
         );
         deliveries.push({ convKey, takeover: activation.ruleId, ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: prompt, priority: "now", nowMs }) });
@@ -1048,10 +1050,19 @@ export async function run(ctx, deps = {}) {
 
     const nowBatchesByBot = new Map();
     const modeEligibleBursts = [];
+    const botOverrideModes = Object.keys(fleetMode.bots || {}).map((id) => resolveTargetMode(id));
+    const anyBotAllowsNonParticipated =
+      fleetMode.notify !== "silent" ||
+      fleetMode.outbound === "normal" ||
+      botOverrideModes.some((m) => m.notify !== "silent" || m.outbound === "normal");
+    const anyBotAllowsParticipated =
+      anyBotAllowsNonParticipated ||
+      fleetMode.outbound === "ooo_facts" ||
+      botOverrideModes.some((m) => m.outbound === "ooo_facts");
     if (readyBursts.length > 0) {
-      if (fleetMode.notify === "silent") {
+      if (!anyBotAllowsNonParticipated) {
         for (const burst of readyBursts) {
-          if (fleetMode.outbound === "silent") {
+          if (!anyBotAllowsParticipated) {
             logRecords.push({
               kind: "mode_suppressed",
               loggedAt: new Date(nowMs).toISOString(),
@@ -1190,9 +1201,27 @@ export async function run(ctx, deps = {}) {
               logRecords.push({ kind: "burst_dropped", loggedAt: new Date(nowMs).toISOString(), convKey: burst.convKey, reason: "owner_replied_confirmed_in_context" });
               continue;
             }
-            if (fleetMode.notify === "p0_only") {
+            const targetMode = resolveTargetMode(decision.targetBot);
+            if (targetMode.notify === "silent") {
+              const canWakeInSilent =
+                targetMode.outbound === "normal" ||
+                (targetMode.outbound === "ooo_facts" && Boolean(botParticipated && burst.hasHumanMessage));
+              if (!canWakeInSilent) {
+                logRecords.push({
+                  kind: "mode_suppressed",
+                  loggedAt: new Date(nowMs).toISOString(),
+                  convKey: burst.convKey,
+                  channelName: burst.channelName,
+                  messageCount: burst.messages.length,
+                  targetBot: decision.targetBot,
+                  mode: targetMode.mode,
+                  reason: `mode_suppressed:notify=silent,outbound=${targetMode.outbound}`,
+                });
+                continue;
+              }
+            } else if (targetMode.notify === "p0_only") {
               const canWakeInP0Only =
-                Boolean(burst.urgent) || (fleetMode.outbound !== "silent" && Boolean(botParticipated && burst.hasHumanMessage));
+                Boolean(burst.urgent) || (targetMode.outbound !== "silent" && Boolean(botParticipated && burst.hasHumanMessage));
               if (!canWakeInP0Only) {
                 upsertPendingDigest(state.pendingDigests, burst, decision, nowMs);
                 logRecords.push({
@@ -1200,7 +1229,8 @@ export async function run(ctx, deps = {}) {
                   loggedAt: new Date(nowMs).toISOString(),
                   convKey: burst.convKey,
                   channelName: burst.channelName,
-                  mode: fleetMode.mode,
+                  targetBot: decision.targetBot,
+                  mode: targetMode.mode,
                   reason: "mode_deferred_to_digest",
                 });
                 continue;
@@ -1214,7 +1244,7 @@ export async function run(ctx, deps = {}) {
           for (const [targetBotId, entries] of nowBatchesByBot.entries()) {
             const payload = prependFleetModeBanner(
               entries.map((e) => e.formatted).join("\n\n---\n\n"),
-              fleetMode,
+              resolveTargetMode(targetBotId),
               modeTimeZone,
             );
             deliveries.push({ convKeys: entries.map((e) => e.convKey), ...deliverToBot({ targetBotId, runningBotId: ctx.bot.id, bots, emit: (m) => ctx.emit(m), sendToBot: ctx.sendToBot, message: payload, priority: "now", nowMs }) });

@@ -5,25 +5,32 @@
 // pr-watches.json, auto-removes expired or auto-unsubscribed watches atomically, and wakes the bot
 // only when tracked PR state transitions match.
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-let cachedFleetModeMod = undefined;
+let cachedFleetModeKey = "";
+let cachedFleetModeMod = null;
 async function loadFleetModeSafe() {
-  if (cachedFleetModeMod !== undefined) return cachedFleetModeMod;
   const modUrl = new URL("./fleet-mode.mjs", import.meta.url);
-  if (!existsSync(fileURLToPath(modUrl))) {
-    cachedFleetModeMod = null;
-    return null;
-  }
+  let key = "";
   try {
-    cachedFleetModeMod = await import(modUrl.href);
-  } catch {
-    cachedFleetModeMod = null;
+    const st = statSync(fileURLToPath(modUrl));
+    key = `${st.mtimeMs}:${st.size}`;
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      cachedFleetModeKey = "";
+      cachedFleetModeMod = null;
+      return null;
+    }
+    throw err;
   }
-  return cachedFleetModeMod;
+  if (cachedFleetModeKey === key && cachedFleetModeMod) return cachedFleetModeMod;
+  const mod = await import(`${modUrl.href}?v=${encodeURIComponent(key)}`);
+  cachedFleetModeKey = key;
+  cachedFleetModeMod = mod;
+  return mod;
 }
 
 function readModeTimeZone(botsRoot) {
@@ -439,9 +446,10 @@ export async function run(ctx, deps = {}) {
     deps.fetchRequiredChecks || (deps.fetchPr ? async () => [] : defaultFetchRequiredChecks);
   const nowMs = typeof deps.nowMs === "number" ? deps.nowMs : typeof ctx.now === "function" ? ctx.now() : Date.now();
   const botsRoot = typeof ctx.botsRoot === "string" && ctx.botsRoot.trim() ? ctx.botsRoot : dirname(ctx.bot.dir);
+  const botId = ctx.bot?.id || "";
   const fmMod = await loadFleetModeSafe();
-  const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs) : null;
-  if (fleetMode?.execution === "frozen") return;
+  const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs, botId) : null;
+  const frozenOnlyAway = fleetMode?.execution === "frozen";
 
   const watchesFile = join(ctx.bot.dir, "pr-watches.json");
 
@@ -451,7 +459,12 @@ export async function run(ctx, deps = {}) {
   try {
     watches = readWatches(watchesFile);
   } catch (err) {
+    if (frozenOnlyAway) return;
     throw new Error(`Invalid JSON in ${watchesFile}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  if (frozenOnlyAway && !watches.some((w) => w && typeof w === "object" && w.allowWhileAway === true)) {
+    return;
   }
 
   if (watches.length === 0) {
@@ -533,6 +546,17 @@ export async function run(ctx, deps = {}) {
   const configWarnings = [];
   const fetchErrorAlerts = [];
 
+  const activeToPoll = [];
+  for (const item of active) {
+    if (frozenOnlyAway && item.watch?.allowWhileAway !== true) {
+      if (prevSnapshots[item.target.id]) nextSnapshots[item.target.id] = prevSnapshots[item.target.id];
+      if (prevInvalidWarned[item.target.id]) nextInvalidWarned[item.target.id] = prevInvalidWarned[item.target.id];
+      if (prevWatchErrors[item.target.id]) nextWatchErrors[item.target.id] = prevWatchErrors[item.target.id];
+      continue;
+    }
+    activeToPoll.push(item);
+  }
+
   const pollConcurrency = typeof deps.concurrency === "number" ? deps.concurrency : PR_POLL_CONCURRENCY;
   const inFlightRules = new Map();
   const resolveRequiredChecks = async (repo, base) => {
@@ -556,7 +580,7 @@ export async function run(ctx, deps = {}) {
     return inFlightRules.get(cacheKey);
   };
 
-  const fetchedEntries = await mapWithConcurrency(active, pollConcurrency, async ({ watch, target }) => {
+  const fetchedEntries = await mapWithConcurrency(activeToPoll, pollConcurrency, async ({ watch, target }) => {
     try {
       const pr = await fetchPr(target.repo, target.number, ctx.signal);
       let requiredChecks = Array.isArray(watch.requiredChecks) ? watch.requiredChecks : null;

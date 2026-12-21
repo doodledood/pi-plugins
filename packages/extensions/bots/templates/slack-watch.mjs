@@ -536,7 +536,7 @@ export async function run(ctx, deps = {}) {
 
   const nowMs = typeof ctx.now === "function" ? ctx.now() : Date.now();
   const botsRoot = resolveBotsRoot(ctx);
-  const fleetMode = readFleetMode(botsRoot, nowMs);
+  const fleetMode = readFleetMode(botsRoot, nowMs, ctx.bot?.id || "");
   const isSilentFrozen = fleetMode.notify === "silent" && fleetMode.execution === "frozen";
   if (isSilentFrozen && !watches.some((w) => w && typeof w === "object" && w.allowWhileAway === true)) {
     return;
