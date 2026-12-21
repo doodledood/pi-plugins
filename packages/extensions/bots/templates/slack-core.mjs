@@ -137,7 +137,7 @@ export function loadSlackConfig(botsRoot = DEFAULT_BOTS_ROOT, overrides = {}) {
     selfDmMinPollIntervalMs: 18_000,
     selfDmThreadMaxAgeHours: 24,
     selfDmBotPostMaxAgeHours: 4,
-    selfDmTopLevelReplyMaxAgeHours: 2,
+    selfDmTopLevelReplyMaxAgeHours: 0,
     selfDmMaxActiveThreads: 10,
     trackedThreadsPollEveryNTicks: 2,
     maxTrackedThreads: 10,
@@ -276,6 +276,44 @@ export function unwrapSlackMcpPayload(raw) {
     } catch {}
   }
   return raw;
+}
+
+/**
+ * Extracts a Slack pagination cursor from raw MCP payloads.
+ * Supports live Slack MCP `pagination_info` ("use cursor: `...`"), `next_cursor`,
+ * `response_metadata.next_cursor`, and plain-text cursor hints.
+ */
+export function extractSlackPaginationCursor(raw) {
+  const extractFromString = (s) => {
+    if (typeof s !== "string" || !s) return "";
+    const backtickMatch = s.match(/\bcursor:\s*`([^`\s]+)`/i);
+    if (backtickMatch) return backtickMatch[1].trim();
+    const plainMatch = s.match(/\bnext_cursor\s*[:=]\s*["'`]?([A-Za-z0-9_=+/.-]{4,})["'`]?/i);
+    if (plainMatch) return plainMatch[1].trim();
+    return "";
+  };
+
+  let obj = raw && typeof raw === "object" ? raw : null;
+  if (!obj && typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object") obj = parsed;
+      } catch {}
+    }
+    if (!obj) return extractFromString(trimmed);
+  }
+  if (!obj) return "";
+
+  for (const direct of [obj.next_cursor, obj.nextCursor, obj.response_metadata?.next_cursor]) {
+    if (typeof direct === "string" && direct.trim()) return direct.trim();
+  }
+  for (const textField of [obj.pagination_info, obj.paginationInfo, obj.messages, obj.results, obj.text]) {
+    const found = extractFromString(textField);
+    if (found) return found;
+  }
+  return "";
 }
 
 export function parseSearchResults(raw, workspaceUrl = "") {
@@ -544,19 +582,56 @@ export function deliverToBot({
   priority = "now",
   nowMs = Date.now(),
   fromName = "slack-inbox",
+  queueIfOffline = false,
+  fallbackBotId = "",
 }) {
   const target = bots.find((b) => b.id === targetBotId);
-  if (targetBotId === runningBotId || !target) {
+  if (targetBotId === runningBotId) {
     emit(message);
     return { deliveredTo: runningBotId, mode: "emit" };
   }
-  if (target.online || priority !== "now") {
+  if (!target) {
+    if (fallbackBotId && fallbackBotId !== targetBotId) {
+      const fallback = bots.find((b) => b.id === fallbackBotId);
+      if (fallback) {
+        if (fallback.id === runningBotId) {
+          emit(message);
+          return { deliveredTo: runningBotId, mode: "emit_fallback", intendedBot: targetBotId };
+        }
+        if (typeof sendToBot === "function") {
+          const res = sendToBot(fallback.id, message);
+          return {
+            deliveredTo: res.botId,
+            mode: res.active ? "inbox_live_fallback" : "inbox_queued_fallback",
+            intendedBot: targetBotId,
+          };
+        }
+        writeInboxEnvelope(fallback.inboxDir, message, nowMs, fromName);
+        return {
+          deliveredTo: fallback.id,
+          mode: fallback.online ? "inbox_live_fallback" : "inbox_queued_fallback",
+          intendedBot: targetBotId,
+        };
+      }
+    }
+    emit(message);
+    return { deliveredTo: runningBotId, mode: "emit" };
+  }
+  if (target.online || priority !== "now" || queueIfOffline) {
     if (typeof sendToBot === "function") {
       const res = sendToBot(target.id, message);
-      return { deliveredTo: res.botId, mode: res.active ? "inbox_live" : "inbox_queued" };
+      return {
+        deliveredTo: res.botId,
+        mode: res.active ? "inbox_live" : "inbox_queued",
+        ...(res.active ? {} : { targetOffline: true }),
+      };
     }
     writeInboxEnvelope(target.inboxDir, message, nowMs, fromName);
-    return { deliveredTo: target.id, mode: target.online ? "inbox_live" : "inbox_queued" };
+    return {
+      deliveredTo: target.id,
+      mode: target.online ? "inbox_live" : "inbox_queued",
+      ...(target.online ? {} : { targetOffline: true }),
+    };
   }
   emit(`[Routed for ${target.name} (${target.id}), which is currently offline — surfacing here instead]\n\n${message}`);
   return { deliveredTo: runningBotId, mode: "emit_offline_fallback", intendedBot: target.id };
@@ -1019,9 +1094,11 @@ export async function notifySlackWebhookSafe({
   message = "",
   link = "",
   room = "",
+  threadTs = "",
   botsRoot = "",
+  urgency = "",
   urgent = false,
-  bypassQuiet = false,
+  needsAttention = false,
   nowMs,
 } = {}) {
   if (!channelId || !message) return;
@@ -1035,9 +1112,11 @@ export async function notifySlackWebhookSafe({
       message,
       link,
       room,
+      threadTs,
       agentDir,
+      urgency,
       urgent,
-      bypassQuiet,
+      needsAttention,
       ...(typeof nowMs === "number" ? { nowMs } : {}),
     });
   } catch {}
@@ -1056,9 +1135,11 @@ export async function sendSelfDmMessage(mcp, selfDmChannelId, message, threadTs 
       channelId: selfDmChannelId,
       message,
       link: extractSlackMessageLink(res),
+      threadTs,
       botsRoot: opts.botsRoot || "",
+      urgency: opts.urgency || "",
       urgent: Boolean(opts.urgent),
-      bypassQuiet: Boolean(opts.bypassQuiet),
+      needsAttention: Boolean(opts.needsAttention),
       ...(typeof opts.nowMs === "number" ? { nowMs: opts.nowMs } : {}),
     });
   } catch {}

@@ -186,7 +186,7 @@ export async function run(ctx) {
     : `\`${ctx.bot.dir}/MEMORY.md\` and \`${ctx.bot.dir}/memory/**/*.md\``;
 
   ctx.emit(
-    `Weekly memory maintenance (${totalLines} lines, ${totalBytes} B across ${nonEmptyCount} file(s)):\n${summary.join("\n")}\n\nDelegate this prune to its own dedicated **local** \`bot_session\` worker (cwd: \`${ctx.bot.dir}\`; never a remote session) so your main thread stays clean:\n- Scope the worker strictly to ${targetPaths}.\n- Remove resolved or superseded items, reconcile contradictions, keep hot \`MEMORY.md\` under **4 KB and ~40–60 lines** (spilling PR/release ledgers and deep detail into \`memory/<topic>.md\` with one-line pointers), and fix broken pointers — making no edits if already clean.\n- Once the worker finishes, stop it and note in one short line what changed (or that nothing needed pruning).${instrNotice}`,
+    `Weekly memory maintenance (${totalLines} lines, ${totalBytes} B across ${nonEmptyCount} file(s)):\n${summary.join("\n")}\n\nDelegate this prune to its own dedicated **local** \`bot_session\` worker (cwd: \`${ctx.bot.dir}\`; never a remote session) so your main thread stays clean:\n- Scope the worker strictly to ${targetPaths}.\n- Remove resolved or superseded items, reconcile contradictions, keep hot \`MEMORY.md\` under **4 KB and ~40–60 lines** (spilling PR/release ledgers and deep detail into \`memory/<topic>.md\` with one-line pointers), and fix broken pointers — making no edits if already clean.\n- Once the worker finishes, stop it silently if nothing needed pruning (do NOT message ${ownerName} with "nothing needed pruning"); only note a 1-line summary if files actually changed or an instruction tripwire fired.${instrNotice}`,
   );
   await ctx.saveState(nextState);
 }

@@ -414,12 +414,23 @@ test("bot-slack-notify.ts template parses direct and mcp-proxied slack_send_mess
       fakeCtx,
     );
 
-    // Successful mcp-proxied send to self-DM triggers pingWebhookUrl
+    // Routine Self-DM ack / status must stay silent on pingWebhookUrl (zero noise)
     handlers[0]!(
       {
         isError: false,
         toolName: "mcp",
-        input: { tool: "slack_send_message", args: JSON.stringify({ channel_id: "D111", message: "🤖 Reply ready" }) },
+        input: { tool: "slack_send_message", args: JSON.stringify({ channel_id: "D111", message: "🤖 On it — checking PR #1." }) },
+        content: [{ type: "text", text: "Sent https://example.slack.com/archives/D111/p1700000000000001" }],
+      },
+      fakeCtx,
+    );
+
+    // Actionable Decision Card sent via mcp proxy to self-DM triggers pingWebhookUrl
+    handlers[0]!(
+      {
+        isError: false,
+        toolName: "mcp",
+        input: { tool: "slack_send_message", args: JSON.stringify({ channel_id: "D111", message: "🤖 *Decision: Ship release v2?*" }) },
         content: [{ type: "text", text: "Sent https://example.slack.com/archives/D111/p1700000000000002" }],
       },
       fakeCtx,
@@ -429,7 +440,7 @@ test("bot-slack-notify.ts template parses direct and mcp-proxied slack_send_mess
     assert.equal(webhookCalls[0]?.url, "https://hooks.slack.com/triggers/T_EX/111/aaa");
     assert.deepEqual(webhookCalls[0]?.body, {
       bot: "chief-of-staff",
-      preview: "Reply ready",
+      preview: "*Decision: Ship release v2?*",
       link: "https://example.slack.com/archives/D111/p1700000000000002",
     });
 
@@ -452,12 +463,12 @@ test("bot-slack-notify.ts template parses direct and mcp-proxied slack_send_mess
       link: "https://example.slack.com/archives/C555/p1700000000000003",
     });
 
-    // mcp proxy with object-valued args triggers pingWebhookUrl
+    // mcp proxy with object-valued args (P0 urgent alert) triggers pingWebhookUrl
     handlers[0]!(
       {
         isError: false,
         toolName: "mcp",
-        input: { tool: "slack_send_message", args: { channel_id: "D111", message: "🤖 Object args ok" } },
+        input: { tool: "slack_send_message", args: { channel_id: "D111", message: "🤖 🚨 Production 500 spike" } },
         content: [{ type: "text", text: "Sent https://example.slack.com/archives/D111/p1700000000000004" }],
       },
       fakeCtx,
@@ -466,7 +477,7 @@ test("bot-slack-notify.ts template parses direct and mcp-proxied slack_send_mess
     assert.equal(webhookCalls[2]?.url, "https://hooks.slack.com/triggers/T_EX/111/aaa");
     assert.deepEqual(webhookCalls[2]?.body, {
       bot: "chief-of-staff",
-      preview: "Object args ok",
+      preview: "🚨 Production 500 spike",
       link: "https://example.slack.com/archives/D111/p1700000000000004",
     });
   } finally {

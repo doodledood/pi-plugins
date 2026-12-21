@@ -1,8 +1,10 @@
 // Optional local Pi extension template for zero-token Slack Workflow Webhook notifications.
 // Copy to ~/.pi/agent/extensions/bot-slack-notify.ts and run /reload in Pi.
 // Hooks `tool_result` for `slack_send_message` (direct or via `mcp` proxy) across all bots:
-//   - Self-DM replies -> #<name>-bot-pings (loud mobile/desktop Slack push notification)
-//   - Autonomous posts elsewhere -> #<name>-bot-log (quiet private audit timeline)
+//   - Actionable Self-DM messages (Decision Cards, waiting drafts/approvals, P0/urgent alerts)
+//     -> #<name>-bot-pings (push notification, gated by _shared/mode.json & deduped)
+//   - Routine Self-DM acks ("On it", "✅ Done", Morning/Index Briefs, FYIs) -> silent on pings
+//   - Autonomous posts in other rooms -> #<name>-bot-log (quiet audit timeline)
 // Webhook URLs are read from ~/.pi/agent/bot-notify-webhooks.json (create with chmod 600) via _shared/bot-notify.mjs.
 
 import { existsSync } from "node:fs";
@@ -81,14 +83,14 @@ export default function (pi: ExtensionAPI) {
 
     const botId = detectBotId(ctx.sessionManager.getSessionFile()) || "pi";
     const link = extractMessageLink(event.content);
-    // In-thread replies in self-DM answer an owner-initiated thread and bypass quiet notify modes;
-    // unsolicited top-level self-DM posts obey _shared/mode.json notify ("silent" / "p0_only").
-    const bypassQuiet = Boolean(typeof args.thread_ts === "string" && args.thread_ts.trim());
+    const threadTs = typeof args.thread_ts === "string" ? args.thread_ts.trim() : "";
 
     // Fire-and-forget: never block tool completion or surface transient webhook errors to the LLM.
+    // Classification (Decision Card / P0 urgent vs silent ack/FYI), mode.json gating, and rapid
+    // duplicate-ping deduplication all live deterministically inside _shared/bot-notify.mjs.
     void import(pathToFileURL(helperPath).href)
       .then((mod: { notifySlackSend?: (opts: Record<string, unknown>) => Promise<unknown> }) =>
-        mod.notifySlackSend?.({ bot: botId, channelId, message, link, agentDir, bypassQuiet }),
+        mod.notifySlackSend?.({ bot: botId, channelId, threadTs, message, link, agentDir }),
       )
       .catch(() => {});
   });
