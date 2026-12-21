@@ -89,6 +89,16 @@
       "apiKey": "$GEMINI_API_KEY",
       "contextWindow": 300000,
       "targetContextWindow": 1048576
+    },
+    {
+      "provider": "google",
+      "id": "gemini-helium-300k",
+      "name": "Gemini Helium (300K)",
+      "targetProvider": "google",
+      "targetModel": "gemini-helium",
+      "apiKey": "$GEMINI_API_KEY",
+      "contextWindow": 300000,
+      "targetContextWindow": 1048576
     }
   ]
 }
