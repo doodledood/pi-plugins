@@ -33,8 +33,6 @@ const expectedEnabledModels = [
   "anthropic/claude-fable-5-2:max",
   "google/gemini-4-neon-300k:high",
   "google/gemini-4-neon:high",
-  "google/gemini-helium-300k:xhigh",
-  "google/gemini-helium:xhigh",
 ];
 
 function readJson(path) {
@@ -200,10 +198,10 @@ if (setupAdvisor) {
 // claude-opus-5-6 the unrestricted 1M planning window. Sonnet 5.6 uses claude-sonnet-5-6-300k
 // for a 300K execution window while keeping the bare catalog id unrestricted. GPT-6.3 Astra pairs
 // gpt-6.3-astra-300k (300K execution window) with gpt-6.3-astra (unrestricted 1.05M planning
-// window, overriding the catalog's 272K default). Gemini 4 Neon and Gemini Helium each pair the
-// direct 1,048,576-token model with a -300k alias for a 300K execution window. Fable 5.2 is
-// unrestricted. claude-fable-5-1-full is the retired Fable 5.1 slot, kept only because Pi
-// continues a session whose model id has vanished on the default model.
+// window, overriding the catalog's 272K default). Gemini 4 Neon pairs the direct 1,048,576-token
+// model with gemini-4-neon-300k for a 300K execution window. Fable 5.2 is unrestricted.
+// claude-fable-5-1-full is the retired Fable 5.1 slot, kept only because Pi continues a session
+// whose model id has vanished on the default model.
 const expectedSetupAliases = new Map([
   ["gpt-6.3-astra-300k", { contextWindow: 300000, targetContextWindow: 1050000 }],
   ["gpt-6.3-astra", { contextWindow: 1050000, targetContextWindow: 1050000 }],
@@ -215,7 +213,6 @@ const expectedSetupAliases = new Map([
   ["claude-fable-5-2", { contextWindow: 1000000, targetContextWindow: 1000000 }],
   ["claude-fable-5-1-full", { contextWindow: 1000000, targetContextWindow: 1000000 }],
   ["gemini-4-neon-300k", { contextWindow: 300000, targetContextWindow: 1048576 }],
-  ["gemini-helium-300k", { contextWindow: 300000, targetContextWindow: 1048576 }],
 ]);
 const setupModelAliases = readJson(join(root, "setup", "configs", "model-aliases.json"));
 if (setupModelAliases) {

@@ -10,9 +10,7 @@
     "openai/gpt-6.3-astra:max",
     "anthropic/claude-fable-5-2:max",
     "google/gemini-4-neon-300k:high",
-    "google/gemini-4-neon:high",
-    "google/gemini-helium-300k:xhigh",
-    "google/gemini-helium:xhigh"
+    "google/gemini-4-neon:high"
   ],
   "followUpMode": "all",
   "steeringMode": "all",
