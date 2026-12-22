@@ -24,8 +24,9 @@ const expectedThemes = ["deep-focus-pi", "graphite"];
 const expectedSetupAgents = ["Explore"];
 const expectedSetupSkills = ["deletion-pass", "telegram"];
 const expectedEnabledModels = [
-  "anthropic/claude-opus-5-5:high",
-  "anthropic/claude-opus-5-5-full:high",
+  "anthropic/claude-opus-5-6-300k:high",
+  "anthropic/claude-opus-5-6:xhigh",
+  "anthropic/claude-sonnet-5-6-300k:xhigh",
   "openai/gpt-6.3-astra-300k:max",
   "openai/gpt-6.3-astra:max",
   "anthropic/claude-fable-5-2:max",
@@ -122,8 +123,8 @@ if (installedSettings && localSettings) {
   );
   for (const [label, settings] of [["installed", installedSettings], ["local", localSettings]]) {
     if (settings.defaultProvider !== "anthropic") errors.push(`setup ${label} settings: defaultProvider must be anthropic`);
-    if (settings.defaultModel !== "claude-opus-5-5-full") errors.push(`setup ${label} settings: defaultModel must be claude-opus-5-5-full`);
-    if (settings.defaultThinkingLevel !== "high") errors.push(`setup ${label} settings: defaultThinkingLevel must be high`);
+    if (settings.defaultModel !== "claude-opus-5-6") errors.push(`setup ${label} settings: defaultModel must be claude-opus-5-6`);
+    if (settings.defaultThinkingLevel !== "xhigh") errors.push(`setup ${label} settings: defaultThinkingLevel must be xhigh`);
     if (settings["pi-image-gen"]?.defaultModel !== "gpt-image-2.5-sunburst") {
       errors.push(`setup ${label} settings: pi-image-gen.defaultModel must be gpt-image-2.5-sunburst`);
     }
@@ -194,20 +195,23 @@ if (setupAdvisor) {
 }
 // The full profile's operating boundaries live here rather than in models.json, so this is
 // the one place they are stated: an exact id set (no stale aliases) with each window pair.
-// Opus 5.5 is a plan/execute pair: claude-opus-5-5 is the 300K execution window and claude-opus-5-5-full
-// the unrestricted planning window. GPT-6.3 Astra pairs gpt-6.3-astra-300k (300K execution window)
-// with gpt-6.3-astra (unrestricted 1.05M planning window, overriding the catalog's 272K default).
-// Gemini 4 Neon and Gemini Helium each pair the direct 1,048,576-token model with a -300k alias for
-// a 300K execution window. Fable 5.2 is unrestricted. claude-fable-5-1-full is the retired Fable 5.1
-// slot, kept only because Pi continues a session whose model id has vanished on the default model.
+// Opus 5.6 is a plan/execute pair: claude-opus-5-6-300k is the 300K execution window and
+// claude-opus-5-6 the unrestricted 1M planning window. Sonnet 5.6 uses claude-sonnet-5-6-300k
+// for a 300K execution window while keeping the bare catalog id unrestricted. GPT-6.3 Astra pairs
+// gpt-6.3-astra-300k (300K execution window) with gpt-6.3-astra (unrestricted 1.05M planning
+// window, overriding the catalog's 272K default). Gemini 4 Neon and Gemini Helium each pair the
+// direct 1,048,576-token model with a -300k alias for a 300K execution window. Fable 5.2 is
+// unrestricted. claude-fable-5-1-full is the retired Fable 5.1 slot, kept only because Pi
+// continues a session whose model id has vanished on the default model.
 const expectedSetupAliases = new Map([
   ["gpt-6.3-astra-300k", { contextWindow: 300000, targetContextWindow: 1050000 }],
   ["gpt-6.3-astra", { contextWindow: 1050000, targetContextWindow: 1050000 }],
   ["gpt-5.6-luna", { contextWindow: 270000, targetContextWindow: 1050000 }],
   ["gpt-6-luna", { contextWindow: 270000, targetContextWindow: 1050000 }],
-  ["claude-opus-5-5", { contextWindow: 300000, targetContextWindow: 1000000 }],
+  ["claude-opus-5-6-300k", { contextWindow: 300000, targetContextWindow: 1000000 }],
+  ["claude-opus-5-6", { contextWindow: 1000000, targetContextWindow: 1000000 }],
+  ["claude-sonnet-5-6-300k", { contextWindow: 300000, targetContextWindow: 1000000 }],
   ["claude-fable-5-2", { contextWindow: 1000000, targetContextWindow: 1000000 }],
-  ["claude-opus-5-5-full", { contextWindow: 1000000, targetContextWindow: 1000000 }],
   ["claude-fable-5-1-full", { contextWindow: 1000000, targetContextWindow: 1000000 }],
   ["gemini-4-neon-300k", { contextWindow: 300000, targetContextWindow: 1048576 }],
   ["gemini-helium-300k", { contextWindow: 300000, targetContextWindow: 1048576 }],
