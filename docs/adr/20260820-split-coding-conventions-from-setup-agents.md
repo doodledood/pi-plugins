@@ -8,7 +8,7 @@ setup
 
 ## Context
 
-`setup/AGENTS.md` is the template for Aviram's user-level agent instructions — the file a machine installs to `~/.pi/agent/AGENTS.md`. It carried two kinds of rule that had nothing to do with each other beyond both being his.
+`setup/AGENTS.md` is the template for the owner's user-level agent instructions — the file a machine installs to `~/.pi/agent/AGENTS.md`. It carried two kinds of rule that had nothing to do with each other beyond both being his.
 
 **Operating posture**: voice, evidence register, when to ask, how much autonomy, when to delegate a task. It describes how an agent should behave with him, and it is true of his machine rather than of any codebase.
 
@@ -49,4 +49,4 @@ Two constraints follow, and both are enforced rather than remembered:
 
 ## Source
 - Session: 2026-08-20, splitting the conventions so other repositories can adopt them
-- Related: consumed by the `sync-coding-conventions` skill in `doodledood/second-brain`
+- Related: consumed by a sync skill in another repository

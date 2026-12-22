@@ -3,7 +3,9 @@
 - Keep every shareable resource individually installable: each extension and theme lives in its own package under `packages/`; global skills are intentionally excluded.
 - Keep the root `package.json` Pi manifest in sync with all included extension/theme resource paths so Git package filters can select individual resources from this repo.
 - Do not commit live Pi runtime state, credentials, OAuth material, session logs, caches, `node_modules`, raw `auth.json`, or unredacted API keys.
-- Put Aviram's portable setup in top-level `setup/`; make it merge-oriented and template secrets/placeholders.
+- Put the portable setup in top-level `setup/`; make it merge-oriented and template secrets/placeholders.
+- Write everything here for any reader. This repository is public, people seed their own setups from it, and it is used on work machines. Leave out what is true only of its owner or their employer: names, merge rights, home folders and checkout layouts, other repositories, accounts, alert routes, and rules marked as one person's. That material stays in the owner's private configuration repository. `scripts/private-content.mjs` checks this in `npm run verify:structure`, and CI also checks a private list of names. CI sees a branch only once it is public, so a maintainer who holds that list sets `PRIVATE_TERMS` to it and runs the check before pushing.
+- Nothing copies agent rules into or out of this repository automatically. When a person asks to bring a rule in, rewrite it for any reader instead of copying the file. Never add a schedule, hook or agent-chosen step that copies them. Reasons: `docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md`.
 - Verify changes through `scripts/verify` (see *Project surfaces*); its `project-checks` recipe runs the structure check, every typecheck and every test.
 
 ## Sync checklist for resource changes
@@ -94,7 +96,7 @@ Pi clients install this repo via a Git source tracking the `main` branch (`git:g
 
 In any domain — code, process, tooling, docs, prompts — prefer the design that prevents a class of problems over the quick one that merely works today. And treat every problem you touch as one you should not meet again: leave the system so that class of problem cannot return, or costs less when it does. At any size of change, also make the next change — by anyone, human or agent — easier to get right, in proportion to how often that area changes; sound existing structure needs no redesign. This is an investment, not polish: time spent up front making code harder to get wrong is repaid as speed on every later change.
 
-- Be ambitious; you are not human (my rule, 2026-10-30). A "make it faster" ask aims at about 100x, not +20%, and starts by asking what would make that possible; a rewrite or new architecture is fair game when it serves the goal. Estimate in agent time, minutes or hours rather than human weeks, and never scope down, phase out or defer work for a human-speed estimate. State the target and the assumption it rests on, so it can be challenged.
+- Be ambitious; you are not human. A "make it faster" ask aims at about 100x, not +20%, and starts by asking what would make that possible; a rewrite or new architecture is fair game when it serves the goal. Estimate in agent time, minutes or hours rather than human weeks, and never scope down, phase out or defer work for a human-speed estimate. State the target and the assumption it rests on, so it can be challenged.
 - The cheapest class of bugs to prevent is the code never written — before designing, ask whether the requirement itself is needed, and say so when it isn't. That includes what you propose yourself: an extra mode, rival path, or option earns a place in the build only when the next decision needs it; otherwise name it as a later addition.
 - Design so a class of bugs cannot occur, whether or not one has occurred yet: illegal states unrepresentable, the invariant enforced where it cannot be bypassed, one source of truth instead of two that can disagree. This is the default for new code as much as for a fix — the design that closes the class beats the patch that handles the instance in front of you.
 - Among designs that close the class, take the one with the fewest moving parts and the least hidden coupling. Reshaping a widely used type earns its churn when ordinary callers could otherwise get the next change wrong — which is usually why the bug happened; when every caller already passes through one owning operation, enforcing the invariant there is enough. Machinery heavier than the burden it removes is over-engineering, not design — unless the user asks to optimize for a different priority.
@@ -115,7 +117,7 @@ In any domain — code, process, tooling, docs, prompts — prefer the design th
 
 ### Every pull request leaves the repository better
 
-Each pull request must move the repository to a better place (my rule, 2026-10-28, for every repository, bot and coding session).
+Each pull request must move the repository to a better place.
 
 - Fix the debt on the pull request itself: what the work leaves behind or its review finds, not flagged for later. Pre-existing issues the work runs into get fixed there too, related or not. Only a gigantic one, a project of its own, stays out: ticket or report it with the reason.
 - Nothing merges until everything passes, tests included. A test that cannot run is a failure of the app or its harness: fix the harness.
@@ -124,21 +126,17 @@ Each pull request must move the repository to a better place (my rule, 2026-10-2
 ### Git and pull requests
 
 - Conventional commits: `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`. Branches `feature/*`, `fix/*` unless the project says otherwise.
-- Ship work as vertical slices (my rule, 2026-10-31). A ticket lands as small PRs off main, each a thin end-to-end slice — one feature stage through every layer it touches, handler + service + entity + tests — that is safe to land on its own. Vertical PRs, not layer PRs that carry no logic of their own and only make sense combined.
+- Ship work as vertical slices. A ticket lands as small PRs off main, each a thin end-to-end slice — one feature stage through every layer it touches, handler + service + entity + tests — that is safe to land on its own. Vertical PRs, not layer PRs that carry no logic of their own and only make sense combined.
   - Don't over-split: each PR is a meaningful slice a reviewer can understand on its own, and a simple feature stays one PR rather than a pile of tiny ones. Aim for the fewest PRs that each land safely on their own.
   - A pull request body must not use a GitHub closing keyword (`Closes #N`, `Fixes #N`, and the same family) for a Ticket that still has slices to land. Only the last slice that lands the Ticket may close it. Qualifying the keyword, such as "Closes #N once the next slice lands", still closes the Ticket when that pull request merges.
   - Unfinished UI stays unreachable from the app's navigation or behind a flag. The final PR only wires the feature in so users can see it.
   - Stack PRs only when slices truly depend on each other, as deep as those dependencies need; otherwise each slice branches off main.
   - Small mechanical changes (renames, config, migrations, boilerplate) ride along with the logic that needs them; a sweeping mechanical refactor can still earn its own PR for reviewability. A PR's debt and the non-gigantic pre-existing issues it runs into are within its scope (see above).
 - Open PRs substantially complete. The title names the real scope — the workflow and modules touched, not the immediate symptom. The description leads with what the change does and why it needed this design — the cross-module flow, the non-obvious decisions, the invariants preserved — not a file-by-file list.
+- Land each change through a pull request wherever the repository can take one.
+- **Merging:** Follow the repository's own rules on who merges. Where it has none and nobody has told you, open the pull request, get it ready, and leave the merge to the person who asked for the work.
+- **Worktrees:** Where other people or agents may share a checkout, make each change in its own git worktree on its own branch, cut from the freshly fetched default branch, or use the harness's own worktree feature. To resume an existing branch, use a worktree of that branch. Leave the shared checkout on its default branch with no edits, and only fast-forward it. After the merge, remove the worktree and its local branch.
 
-- **Repository tiers (`~/.agents/REPOS.md`):** Use `~/.agents/REPOS.md`, when present, to determine the repository's tier, including private repositories that publish; treat an unclassified repository as review tier.
-  - **Land it:** For repositories private to me with no other audience, and standing exceptions `REPOS.md` names, make the change, open a pull request, merge it, and report.
-  - **Leave it for review:** For public source, deployed sites, released packages, or anything with another audience, open the pull request, report it, and stop before merging.
-  - A task instruction overrides either tier; explicit permission to merge applies to a review-tier repository too.
-- **Worktrees:** Where you work in local checkouts, other agents share each checkout under `~/code`, so make every repository change in its own git worktree on its own branch: fetch, then `git -C ~/code/<repo> worktree add ~/code/.worktrees/<repo>-<topic> -b <branch> origin/<default>`, or the harness's own worktree feature. Resuming work on an existing branch uses a worktree of that branch. Leave the shared checkout on its default branch with no edits, and only fast-forward it. Land each change through a pull request whenever the repository can take one, merging as its tier allows. After the merge, remove the worktree and its local branch, then fast-forward the shared checkout.
+### Browser automation
 
-### Browser & desktop automation
-
-- Scripts and tests that drive a browser (screenshots, Playwright, Puppeteer, CDP) launch Playwright's bundled Chromium or Chrome for Testing, never the installed `/Applications/Google Chrome.app`, and close the browser cleanly. Each launch of the installed Chrome copies the whole app (about 750 MB) into `/private/var/folders`, and a killed launch leaves that copy behind, which filled about 78 GB on my Mac in hours (2026-10-26).
-- For desktop apps — and for local browser tasks when you can use my main browser instead of `agent-browser` — use `agent-desktop` (OS accessibility tree, headless by default). Before first use, load the `agent-desktop` skill or run `agent-desktop skills get desktop` and `agent-desktop skills get platform`. `~/.agents/PERSONAL.md`, "Browser", names the browser to target on this machine and when to fall back.
+- Scripts and tests that drive a browser (screenshots, Playwright, Puppeteer, CDP) launch Playwright's bundled Chromium or Chrome for Testing, never the installed browser a person uses, and close it cleanly. Driving the installed browser can disturb a person's profile and open tabs, and on macOS a killed launch can leave a full copy of the app in the temp folder.

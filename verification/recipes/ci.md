@@ -4,15 +4,16 @@ covers: .github
 ---
 # Continuous integration
 
-The GitHub Actions workflows on pull requests to `main`: one fails a pull request touching
-`packages/**` without a root version bump; the other runs `npm run -s verify:structure` (the
+The GitHub Actions workflows: on a pull request to `main`, one fails a change touching
+`packages/**` without a root version bump; on a pull request and on a push to `main`, the other runs `npm run -s verify:structure` (the
 structure check, the `scripts/*.test.mjs` unit tests and the lockfile check, none of which need an
 npm install), so a root `AGENTS.md` whose embedded conventions drifted from
-`setup/CODING_CONVENTIONS.md` cannot merge green.
+`setup/CODING_CONVENTIONS.md` cannot merge green. It reads the private names from the
+`PRIVATE_TERMS` repository secret and logs only how many it checked.
 
 ## How a user reaches it
 
-- Opening or updating a pull request on GitHub.
+- Opening or updating a pull request on GitHub, or merging one.
 
 ## Scenarios
 

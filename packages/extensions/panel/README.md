@@ -70,7 +70,7 @@ If an Anthropic panelist still reports a ToS block, check whether the model answ
 From a local clone:
 
 ```bash
-git clone git@github.com:doodledood/pi-plugins.git
+git clone https://github.com/doodledood/pi-plugins.git
 pi install /path/to/pi-plugins/packages/extensions/panel
 ```
 

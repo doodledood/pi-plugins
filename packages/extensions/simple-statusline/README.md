@@ -1,6 +1,6 @@
 # simple-statusline
 
-Aviram's ambient custom Pi footer/statusline.
+An ambient custom Pi footer/statusline.
 
 Requires Pi 1.4.0 or later: cost totals bill Pi's own usage entries, including its cache-warming refreshes.
 

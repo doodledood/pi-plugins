@@ -19,8 +19,9 @@ runs, so there is still one definition of each check.
 ### structure
 Run: `npm run verify:structure`
 Proves: the script tests pass and every install surface lists the same extensions, themes,
-skills and setup files, with no workplace term in the published tree, and the lockfile matches
-the manifests.
+skills and setup files, and the lockfile matches the manifests. No file holds private content: a
+rule marked as one person's, a real home or checkout folder, a merge-rights file, or the owner's
+name outside `LICENSE`.
 
 ### types
 Run: `npm run typecheck`
@@ -32,6 +33,9 @@ Proves: every workspace's tests pass.
 
 ## Gotchas
 
+- Names this public repository cannot state, such as an employer's, come from the `PRIVATE_TERMS`
+  environment variable, which CI fills from a repository secret. Without it the run prints
+  `private terms: not checked`, so a local pass leaves that part to CI.
 - It covers the whole tree, so `verify affected` names it for every change; it never counts as
   covering a path a user reaches, which the other recipes cover.
 - A new workspace joins the root `test` and `typecheck` scripts by hand; until it does, these

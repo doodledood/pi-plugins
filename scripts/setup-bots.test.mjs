@@ -2029,17 +2029,17 @@ test("parseChannelMessages parses blockquoted > Thread lines and classifyOwnerCo
   const { classifyOwnerCommand } = await import("../packages/extensions/bots/templates/slack-takeover.mjs");
 
   const sample = [
-    "=== Message from Owner (U111) at 2026-12-10 08:15:12 IST ===",
+    "=== Message from Owner (U111) at 2026-12-10 08:15:12 EST ===",
     "Message TS: 1796883312.300599",
     "> Hey backend-ops, check this",
-    "> Thread: 4 replies (latest: 2026-12-10 08:38:10 IST)",
+    "> Thread: 4 replies (latest: 2026-12-10 08:38:10 EST)",
     "> Reactions: thumbsup (1)",
   ].join("\n");
 
   const parsed = parseChannelMessages(sample);
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0].threadReplyCount, 4);
-  assert.equal(parsed[0].threadLatest, "2026-12-10 08:38:10 IST");
+  assert.equal(parsed[0].threadLatest, "2026-12-10 08:38:10 EST");
   assert.equal(parsed[0].text, "Hey backend-ops, check this");
 
   // Forwarded self-DM link must never trigger takeover

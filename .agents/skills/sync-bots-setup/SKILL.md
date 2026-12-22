@@ -1,12 +1,13 @@
 ---
 name: sync-bots-setup
-description: Two-way sync between the local Pi bot fleet (~/.pi/agent/bots/) and this repository's bundled @doodledood/pi-bots templates (packages/extensions/bots/templates/) and built-in defaults. Use when reconciling drifted bot scripts, promoting portable bot improvements into the public repo, or pulling cleaner repo fixes back into local bots without leaking private or workplace material.
+description: Two-way sync between the local Pi bot fleet (~/.pi/agent/bots/) and this repository's bundled @doodledood/pi-bots templates (packages/extensions/bots/templates/) and built-in defaults. Runs only when a person invokes it by name.
+disable-model-invocation: true
 argument-hint: '<optional mode: both | to-repo | to-local | dry-run>'
 ---
 
 # Sync Bots Setup (Two-Way)
 
-**Sync goal:** Keep the public `packages/extensions/bots/templates/` and `@doodledood/pi-bots` defaults as close as possible to the owner's real daily bot setup — capturing the full operating model, workflows, and portable scripts/helpers — while keeping this public repository 100% clean of private or workplace specifics and never clobbering local runtime state.
+**Sync goal:** Bring what works in the owner's daily bot setup into the public `packages/extensions/bots/templates/` and `@doodledood/pi-bots` defaults wherever it holds for any reader — operating model, workflows, and portable scripts/helpers — while keeping this public repository 100% clean of private or workplace specifics and never clobbering local runtime state. A person starts each run; never put it in a schedule, hook or bot trigger.
 
 ## Modes
 
@@ -77,7 +78,7 @@ argument-hint: '<optional mode: both | to-repo | to-local | dry-run>'
 4. **Back-sync safely to local (`both` or `to-local`):**
    - Before overwriting any file in `~/.pi/agent/bots/_shared/` (or `~/.pi/agent/extensions/bot-slack-notify.ts`), run `diff -u` on each unified script and classify every hunk as **repo-only** (intended improvement), **local-only**, or **conflict**.
    - **Abort before copying** if any local-only or conflicting edit is not yet merged into `packages/extensions/bots/templates/`; reconcile it into `packages/extensions/bots/templates/` (or pause for the owner) and re-diff until every remaining diff is strictly repo-only.
-   - Back up every destination file to a timestamped folder under `/tmp/pi-bots-backsync-backup-<ts>/`, then copy the 12 unified `.mjs` scripts from `packages/extensions/bots/templates/` into `~/.pi/agent/bots/_shared/` (and `bot-slack-notify.ts` into `~/.pi/agent/extensions/bot-slack-notify.ts` when installed locally).
+   - Back up every destination file to a timestamped folder under `/tmp/pi-bots-backsync-backup-<ts>/`, then copy the unified `.mjs` scripts from `packages/extensions/bots/templates/` into `~/.pi/agent/bots/_shared/` (and `bot-slack-notify.ts` into `~/.pi/agent/extensions/bot-slack-notify.ts` when installed locally).
    - Verify byte-for-byte parity (`cmp`) on all unified scripts and run local offline unit tests in `~/.pi/agent/bots/_shared/`.
 
 5. **Verify:**

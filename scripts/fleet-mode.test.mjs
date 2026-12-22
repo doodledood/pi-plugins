@@ -74,7 +74,7 @@ test("resolveFleetMode deterministically auto-expires back to normal when until 
     execution: "frozen",
     until: "2026-12-20T07:00:00.000Z",
     setAt: "2026-12-17T06:01:30.000Z",
-    note: "OOO until Sunday 09:00 IST",
+    note: "OOO until Monday 09:00",
   };
 
   // 1ms before expiry -> still active
@@ -94,15 +94,15 @@ test("resolveFleetMode deterministically auto-expires back to normal when until 
   assert.deepEqual(at.expiredFrom, {
     mode: "vacation",
     until: "2026-12-20T07:00:00.000Z",
-    note: "OOO until Sunday 09:00 IST",
+    note: "OOO until Monday 09:00",
     setAt: "2026-12-17T06:01:30.000Z",
   });
 });
 
 test("formatFleetModeBanner returns empty string in normal mode (zero cache churn) and unmistakable rules when non-normal", () => {
   const normal = resolveFleetMode(null);
-  assert.equal(formatFleetModeBanner(normal, "Asia/Jerusalem"), "");
-  assert.equal(prependFleetModeBanner("Hello", normal, "Asia/Jerusalem"), "Hello");
+  assert.equal(formatFleetModeBanner(normal, "Europe/Athens"), "");
+  assert.equal(prependFleetModeBanner("Hello", normal, "Europe/Athens"), "Hello");
 
   const vac = resolveFleetMode(
     {
@@ -113,8 +113,8 @@ test("formatFleetModeBanner returns empty string in normal mode (zero cache chur
     },
     Date.parse("2026-12-17T10:00:00.000Z"),
   );
-  const banner = formatFleetModeBanner(vac, "Asia/Jerusalem");
-  assert.match(banner, /^\[FLEET MODE: vacation \| notify=silent, outbound=ooo_facts, execution=frozen \| until .*09:00 Asia\/Jerusalem \(2026-12-20T07:00:00\.000Z\)\]/);
+  const banner = formatFleetModeBanner(vac, "Europe/Athens");
+  assert.match(banner, /^\[FLEET MODE: vacation \| notify=silent, outbound=ooo_facts, execution=frozen \| until .*09:00 Europe\/Athens \(2026-12-20T07:00:00\.000Z\)\]/);
   assert.match(banner, /Note: OOO Thu-Sat/);
   assert.match(banner, /Daily spend cap: \$10/);
   assert.match(banner, /execution=frozen:.*Do NOT launch new workers.*merge any PR/i);
@@ -185,44 +185,44 @@ test("readFleetMode and writeFleetMode handle missing/corrupt/symlink files, ato
 test("parseModeCommand handles all crisp owner self-DM commands and rejects natural language", () => {
   const now = Date.parse("2026-12-17T08:00:00.000Z");
 
-  assert.deepEqual(parseModeCommand("hey bot mode", now, "Asia/Jerusalem"), { action: "status" });
-  assert.deepEqual(parseModeCommand("mode status", now, "Asia/Jerusalem"), { action: "status" });
-  assert.deepEqual(parseModeCommand("hey bot mode normal", now, "Asia/Jerusalem"), {
+  assert.deepEqual(parseModeCommand("hey bot mode", now, "Europe/Athens"), { action: "status" });
+  assert.deepEqual(parseModeCommand("mode status", now, "Europe/Athens"), { action: "status" });
+  assert.deepEqual(parseModeCommand("hey bot mode normal", now, "Europe/Athens"), {
     action: "set",
     mergeCurrent: false,
     spec: { mode: "normal" },
   });
-  assert.deepEqual(parseModeCommand("mode off", now, "Asia/Jerusalem"), {
+  assert.deepEqual(parseModeCommand("mode off", now, "Europe/Athens"), {
     action: "set",
     mergeCurrent: false,
     spec: { mode: "normal" },
   });
 
   // Relative durations
-  const focus3h = parseModeCommand("hey bot mode focus 3h", now, "Asia/Jerusalem");
+  const focus3h = parseModeCommand("hey bot mode focus 3h", now, "Europe/Athens");
   assert.equal(focus3h.action, "set");
   assert.equal(focus3h.mergeCurrent, false);
   assert.equal(focus3h.spec.mode, "focus");
   assert.equal(focus3h.spec.until, "2026-12-17T11:00:00.000Z");
 
-  const focusFor90m = parseModeCommand("mode focus for 90m -- deep work", now, "Asia/Jerusalem");
+  const focusFor90m = parseModeCommand("mode focus for 90m -- deep work", now, "Europe/Athens");
   assert.equal(focusFor90m.spec.until, "2026-12-17T09:30:00.000Z");
   assert.equal(focusFor90m.spec.note, "deep work");
 
   // Presets without duration
-  assert.deepEqual(parseModeCommand("hey bot mode weekend", now, "Asia/Jerusalem"), {
+  assert.deepEqual(parseModeCommand("hey bot mode weekend", now, "Europe/Athens"), {
     action: "set",
     mergeCurrent: false,
     spec: { mode: "weekend" },
   });
-  assert.deepEqual(parseModeCommand("hey bot mode sick", now, "Asia/Jerusalem"), {
+  assert.deepEqual(parseModeCommand("hey bot mode sick", now, "Europe/Athens"), {
     action: "set",
     mergeCurrent: false,
     spec: { mode: "sick" },
   });
 
-  // Date-only until defaults to 09:00 in owner timeZone (Asia/Jerusalem UTC+2 in Dec -> 07:00Z)
-  const vac = parseModeCommand("hey bot mode vacation until 2026-12-20", now, "Asia/Jerusalem");
+  // Date-only until defaults to 09:00 in owner timeZone (Europe/Athens UTC+2 in Dec -> 07:00Z)
+  const vac = parseModeCommand("hey bot mode vacation until 2026-12-20", now, "Europe/Athens");
   assert.deepEqual(vac, {
     action: "set",
     mergeCurrent: false,
@@ -230,7 +230,7 @@ test("parseModeCommand handles all crisp owner self-DM commands and rejects natu
   });
 
   // Explicit date + time and ISO until
-  const vacTime = parseModeCommand("mode vacation until 2026-12-20 11:30 cap=$15 -- family trip", now, "Asia/Jerusalem");
+  const vacTime = parseModeCommand("mode vacation until 2026-12-20 11:30 cap=$15 -- family trip", now, "Europe/Athens");
   assert.deepEqual(vacTime, {
     action: "set",
     mergeCurrent: false,
@@ -243,32 +243,32 @@ test("parseModeCommand handles all crisp owner self-DM commands and rejects natu
   });
 
   // Standalone dial shortcuts & key=value dials merge onto current mode
-  assert.deepEqual(parseModeCommand("hey bot mode stage_only", now, "Asia/Jerusalem"), {
+  assert.deepEqual(parseModeCommand("hey bot mode stage_only", now, "Europe/Athens"), {
     action: "set",
     mergeCurrent: true,
     spec: { execution: "stage_only" },
   });
-  assert.deepEqual(parseModeCommand("hey bot mode frozen", now, "Asia/Jerusalem"), {
+  assert.deepEqual(parseModeCommand("hey bot mode frozen", now, "Europe/Athens"), {
     action: "set",
     mergeCurrent: true,
     spec: { execution: "frozen" },
   });
-  assert.deepEqual(parseModeCommand("mode notify=silent execution=stage_only", now, "Asia/Jerusalem"), {
+  assert.deepEqual(parseModeCommand("mode notify=silent execution=stage_only", now, "Europe/Athens"), {
     action: "set",
     mergeCurrent: true,
     spec: { notify: "silent", execution: "stage_only" },
   });
 
   // Unmatched natural language MUST fall through to LLM (return null)
-  assert.equal(parseModeCommand("hey bot mode of failure on PR #42?", now, "Asia/Jerusalem"), null);
-  assert.equal(parseModeCommand("hey bot what mode is billing in?", now, "Asia/Jerusalem"), null);
-  assert.equal(parseModeCommand("mode focus is broken in CSS", now, "Asia/Jerusalem"), null);
-  assert.equal(parseModeCommand("mode normal please check my PRs", now, "Asia/Jerusalem"), null);
+  assert.equal(parseModeCommand("hey bot mode of failure on PR #42?", now, "Europe/Athens"), null);
+  assert.equal(parseModeCommand("hey bot what mode is billing in?", now, "Europe/Athens"), null);
+  assert.equal(parseModeCommand("mode focus is broken in CSS", now, "Europe/Athens"), null);
+  assert.equal(parseModeCommand("mode normal please check my PRs", now, "Europe/Athens"), null);
 
   // Status formatting sanity
   const statusStr = formatFleetModeStatus(
     resolveFleetMode({ mode: "vacation", until: "2026-12-20T07:00:00.000Z", note: "OOO" }, now),
-    "Asia/Jerusalem",
+    "Europe/Athens",
     { updated: true },
   );
   assert.match(statusStr, /🤖 Fleet mode set to \*vacation\* \(notify=`silent`, outbound=`ooo_facts`, execution=`frozen`\)/);
@@ -283,7 +283,7 @@ test("resolveFleetMode, readFleetMode, writeFleetMode, and banner handle per-bot
     outbound: "ooo_facts",
     execution: "frozen",
     until: "2026-12-20T14:00:00.000Z",
-    note: "OOO until Sunday",
+    note: "OOO until Monday",
     bots: {
       " Billing ": { execution: "NORMAL", outbound: "normal", notify: "invalid-ignored" },
       "full-normal": { notify: "all", outbound: "normal", execution: "normal" },
@@ -319,7 +319,7 @@ test("resolveFleetMode, readFleetMode, writeFleetMode, and banner handle per-bot
     assert.equal(billing.outbound, "normal");
     assert.equal(billing.execution, "normal");
     assert.equal(billing.until, "2026-12-20T14:00:00.000Z");
-    assert.equal(billing.note, "OOO until Sunday");
+    assert.equal(billing.note, "OOO until Monday");
     assert.equal(billing.botId, "billing");
     assert.deepEqual(billing.botOverride, { execution: "normal", outbound: "normal" });
 

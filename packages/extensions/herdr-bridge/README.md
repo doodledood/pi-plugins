@@ -48,7 +48,7 @@ It is safe to install everywhere: outside a Herdr pane, and in print, JSON or RP
 
 ## Use it
 
-Open Herdr, start `pi` in a pane, and ask it for sessions in plain words — "create 2 sessions in ~/code/api that each review one module", or run `/orchestrate`. The model calls `start_agent_session`, and each new session appears in Herdr's sidebar under a workspace for its folder: an existing workspace whose panes already work in that folder is reused, otherwise one is created. Click a session or use Herdr's keys to switch to it.
+Open Herdr, start `pi` in a pane, and ask it for sessions in plain words — "create 2 sessions in ~/projects/api that each review one module", or run `/orchestrate`. The model calls `start_agent_session`, and each new session appears in Herdr's sidebar under a workspace for its folder: an existing workspace whose panes already work in that folder is reused, otherwise one is created. Click a session or use Herdr's keys to switch to it.
 
 The starting session then hears about each one:
 

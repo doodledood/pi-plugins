@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { embedConventions, findHardcodedSlackIds, isRuntimeStateName, validateEmbeddedConventions, validateLocalSettings } from "./verify-structure-helpers.mjs";
+import { embedConventions, findHardcodedSlackIds, isPersonOnlySkill, isRuntimeStateName, validateEmbeddedConventions, validateLocalSettings } from "./verify-structure-helpers.mjs";
 
 const rootBundleSource = "git:github.com/doodledood/pi-plugins@main";
 const portablePackage = "git:github.com/doodledood/manifest-dev@main";
@@ -131,4 +132,28 @@ test("findHardcodedSlackIds catches real-looking Slack IDs while allowing explic
     { line: 2, id: "D01TESTDM999" },
     { line: 3, id: "C08CHAN12345" },
   ]);
+});
+
+test("a skill is person-only when its front matter and its Codex policy both say so", () => {
+  const skillText = "---\nname: sync\ndisable-model-invocation: true\n---\n\n# Sync\n";
+  const codexText = "interface:\n  display_name: Sync\npolicy:\n  allow_implicit_invocation: false\n";
+  assert.equal(isPersonOnlySkill({ skillText, codexText }), true);
+  assert.equal(isPersonOnlySkill({ skillText, codexText: "" }), false);
+  assert.equal(isPersonOnlySkill({ skillText: "", codexText }), false);
+  const markInBody = "---\nname: sync\n---\n\ndisable-model-invocation: true\n---\n";
+  assert.equal(isPersonOnlySkill({ skillText: markInBody, codexText }), false);
+});
+
+test("the structure check fails on a private term and never prints it", () => {
+  // "widget-dock" is in many file names and lines here, so it stands in for a private name.
+  const run = spawnSync(process.execPath, ["scripts/verify-structure.mjs"], { encoding: "utf8", env: { ...process.env, PRIVATE_TERMS: "Widget-Dock", PRIVATE_TERMS_REQUIRED: "true" } });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /packages\/extensions\/\[private\]\/package\.json:\d+: holds a term from the private list/);
+  assert.doesNotMatch(run.stdout + run.stderr, /widget-dock/i);
+});
+
+test("the structure check fails when the private list is required and empty", () => {
+  const run = spawnSync(process.execPath, ["scripts/verify-structure.mjs"], { encoding: "utf8", env: { ...process.env, PRIVATE_TERMS: "", PRIVATE_TERMS_REQUIRED: "true" } });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /^PRIVATE_TERMS: empty where it is required/m);
 });

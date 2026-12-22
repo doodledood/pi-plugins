@@ -84,16 +84,27 @@ const baseOptions = {
 };
 
 test("two panelists run concurrently and both answers are collected", async () => {
-  const spawn = spawnFor(
+  const stubs = spawnFor(
     new Map([
       ["stub/model-a", { answer: "answer A", sessionFile: "/tmp/a.jsonl", delayMs: 20 }],
       ["stub/model-b", { answer: "answer B", sessionFile: "/tmp/b.jsonl", delayMs: 20 }],
     ]),
   );
-  const started = Date.now();
+  // The order of events shows concurrency on a slow machine too, where elapsed time does not.
+  const events: string[] = [];
+  const spawn: SpawnPanelist = async (request) => {
+    const session = await stubs(request);
+    return {
+      ...session,
+      async prompt(text: string) {
+        events.push("start");
+        await session.prompt(text);
+        events.push("end");
+      },
+    };
+  };
   const results = await runPanel({ ...baseOptions, specs: [specA, specB], spawn });
-  // Concurrency: two 20ms runs should not take 40ms+ sequential time (generous bound).
-  assert.ok(Date.now() - started < 200);
+  assert.deepEqual(events, ["start", "start", "end", "end"]);
   assert.equal(results.length, 2);
   assert.deepEqual(results.map((r) => [r.ok, r.answer]), [[true, "answer A"], [true, "answer B"]]);
   assert.equal(results[0]?.sessionFile, "/tmp/a.jsonl");

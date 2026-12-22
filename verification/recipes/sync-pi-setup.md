@@ -4,18 +4,20 @@ covers: .agents/skills/sync-pi-setup
 ---
 # Sync Pi setup skill
 
-The project skill that copies the owner's local Pi setup back into the portable templates under
-`setup/`.
+The project skill that brings a local Pi config back into the portable templates under `setup/`,
+leaving out the shared instruction files.
 
 ## How a user reaches it
 
-- Asking an agent in this repository to sync or refresh the setup from the local install.
+- Naming the skill in an agent session in this repository, such as `/sync-pi-setup`. An agent cannot
+  choose it on its own.
 
 ## Scenarios
 
 ### structure
 Run: `node scripts/verify-structure.mjs`
-Proves: the skill names both companion files referenced by the portable agent instructions.
+Proves: the skill names both companion files referenced by the portable agent instructions, and is
+marked user-only for Claude Code, Pi and Codex.
 
 ## Gotchas
 
