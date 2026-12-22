@@ -20,7 +20,7 @@ runs, so there is still one definition of each check.
 Run: `npm run verify:structure`
 Proves: the script tests pass and every install surface lists the same extensions, themes,
 skills and setup files, and the lockfile matches the manifests. No file holds private content: a
-rule marked as one person's, a real home or checkout folder, a merge-rights file, or the owner's
+rule marked as one person's, a real home or checkout folder, a merge-rights file, a real Slack ID, or the owner's
 name outside `LICENSE`.
 
 ### types

@@ -63,7 +63,7 @@ The BTW example uses the package-root `index.ts` entry declared by `@doodledood/
 
 Do not rely on undocumented Git subdirectory install syntax.
 
-The examples track the `@main` branch so `pi update --extensions` always reconciles to the latest version. Pin a specific commit (or one of the old historical `@vX.Y.Z` tags) only when you intentionally want a frozen snapshot.
+The examples track the `@main` branch so `pi update --extensions` always reconciles to the latest version. Pin a specific commit (or one of the old historical `@vX.Y.Z` tags) only when you intentionally want a frozen snapshot. Commits from before 22 December 2026 got new IDs when [the history was rewritten](adr/20261222-rewrite-public-history-once-to-remove-private-details.md), so replace an older commit pin with its new ID or a tag.
 
 ## Install one local package after cloning
 

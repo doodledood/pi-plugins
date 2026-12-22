@@ -1,7 +1,7 @@
 # ADR: Keep this repository a general seed that nothing copies into automatically
 
 ## Status
-Accepted
+Accepted; amended by 20261222-rewrite-public-history-once-to-remove-private-details (history was left alone here and rewritten afterwards)
 
 ## Area
 publishing

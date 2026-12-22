@@ -1,7 +1,7 @@
 # ADR: Keep workplace material out of the repository with a structure scan
 
 ## Status
-Accepted; amended by 20261222-keep-this-repository-a-general-seed-that-nothing-copies-into (the terms come from a repository secret instead of a list in the check, and the scan covers other personal content too)
+Accepted; superseded in part by 20261222-rewrite-public-history-once-to-remove-private-details (the owner has since had history rewritten, which this record rejected); amended by 20261222-keep-this-repository-a-general-seed-that-nothing-copies-into (the terms come from a repository secret instead of a list in the check, and the scan covers other personal content too)
 
 ## Area
 publishing
