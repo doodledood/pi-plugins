@@ -122,7 +122,7 @@ Read on demand when changing fleet work mode, adding/removing watches, muting Sl
   - `includeGitHubPrs`: set `false` on machines without `gh` CLI (defaults to `true`)
   - `extraChecks`: optional strings appended to the brief's checklist (for example, your issue tracker)
 - When `ownerUserId` and Slack MCP are available, `morning-brief.mjs` deterministically pre-verifies overnight `slack-inbox.jsonl` candidates via `slack_read_thread`, `slack_read_channel`, and a lightweight cross-room *"answered elsewhere"* search (`from:<@owner> with:<@sender> after:<day>` resolved in the configured `timeZone`) to drop already-answered threads/DMs before waking the LLM (retaining saved reminders and failing safe on lookup errors).
-- Also reads each bot's local `<bot>/MEMORY.md` `## Active` section (zero extra Slack calls, safely bounded per bot and under the `<4 KB` hot memory contract) to populate a crisp `*Overnight progress*` section when active efforts exist.
+- Also reads each bot's local `<bot>/MEMORY.md` `## Active` section (zero extra Slack calls, safely bounded per bot and under the `<4 KB` hot memory contract) to populate a crisp `**What moved**` section when active efforts exist.
 - Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured, or directly in the Pi bot tab when Slack is not configured.
 
 ## Calibration & cost/redundancy retro (`calibration-and-cost-retro.mjs`)

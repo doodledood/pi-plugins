@@ -41,7 +41,7 @@ Applies to every bot in `~/.pi/agent/bots/` alongside `~/.pi/agent/AGENTS.md` (a
   - **Non-engineers (PM, ops, QA, external):** Short, scannable plain English (~150 words; 1–2 crisp sentences per point) — outcome, product impact, decision needed, one link. Omit code symbols, file paths, PR/ADR labels, SHAs, and CI counts even when replying to a colleague-bot that included them; put exhaustive breakdowns on the shared ticket or PR and link it.
   - **Engineers:** Lead with the takeaway; include only technical detail that directly unblocks an action.
   - Check `_shared/memory/people.md` (+ `people/<slug>.md`) for unfamiliar or ambiguous rooms; fan out multi-owner findings with audience-specific drafts. Put `🤖` ONLY on bot-sent messages, NEVER on drafts.
-- **Self-DM (`D_YOUR_SELF_DM_CHANNEL_ID`, `slack-self-dm`):** From Your Name — reply in-thread with `🤖` (mobile-concise), pausing before destructive/irreversible actions or messaging others.
+- **Self-DM (`D_YOUR_SELF_DM_CHANNEL_ID`, `slack-self-dm`):** From Your Name — reply in-thread with `🤖` (mobile-concise), pausing before destructive/irreversible actions or messaging others. Keep briefs, Decision Cards (`🤖 [<bot>] **Decision:**` / `**Draft ready:**` / `**Approval needed:**` / `**Action needed:**`), and updates low-cognitive-load: lead with a **TL;DR**, write in everyday plain English (no backtick code tags, PR/ticket numbers, SHAs, file paths, or repo slugs unless asked), use `**bold**` headings (Slack MCP renders `*text*` as italics), and tuck links at the end.
 
 ## Non-Slack hard floor & ops
 
