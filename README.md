@@ -333,6 +333,7 @@ Use these descriptions when guiding a partial sync. The user may select individu
 
 ### Skills
 
+- `attack-assumptions` — portable global truth-seeking skill. Exhaustively lists every explicit and hidden assumption behind a plan, blocker, decision, or conclusion, attacks each one against live ground truth, verdicts what survives (`Busted` / `Mostly busted / nuanced` / `Unverified` / `Stands`), and re-frames strictly from what still stands — before acting/escalating and before finalizing verdicts, RCAs, or ready/blocked claims. Ships as a setup template; copy `setup/skills/attack-assumptions/` to `~/.agents/skills/attack-assumptions/` to install it at the user level.
 - `deletion-pass` — portable global audit skill. Runs an ordered "deletion pass" (question requirements, delete or absorb parts, simplify only what survives, accelerate/automate last) over a plan, design, architecture, or process and reports what to cut and what to question — audit only, it never rewrites the artifact. Ships as a setup template; copy `setup/skills/deletion-pass/` to `~/.agents/skills/deletion-pass/` to install it at the user level.
 - Emil Kowalski's design skills — eleven selected upstream skills installed by [`setup/install-external-skills.sh`](setup/install-external-skills.sh) for Claude Code, Codex, and Pi. Their content remains upstream; see [installation and updates](setup/README.md#external-skills).
 

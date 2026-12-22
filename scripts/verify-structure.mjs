@@ -23,7 +23,7 @@ const expectedSkills = [
 ];
 const expectedThemes = ["deep-focus-pi", "graphite"];
 const expectedSetupAgents = ["Explore"];
-const expectedSetupSkills = ["deletion-pass", "telegram"];
+const expectedSetupSkills = ["attack-assumptions", "deletion-pass", "telegram"];
 const expectedEnabledModels = [
   "anthropic/claude-opus-5-6-300k:high",
   "anthropic/claude-opus-5-6:xhigh",

@@ -42,5 +42,6 @@
 
 - **Code, PRs, worktrees, browser automation:** Read `~/.agents/CODING_CONVENTIONS.md`.
 - **Cloud coding sessions, alerts, scheduled tasks:** Read `~/.agents/CLOUD_PLATFORM.md` before launching a session, answering for one you launched, alerting me outside the app, or creating or changing a scheduled task.
+- **Substantive plans, escalations, blockers, or verdicts:** Load the `attack-assumptions` skill, where installed, before committing or escalating and before finalizing an RCA, recommendation, or ready/blocked claim (skip routine reversible work).
 - **Prompts, skills, agents, or `AGENTS.md`/`CLAUDE.md` edits:** Load the `prompt-engineering` skill, where installed, before proposing or making changes.
 - **My own rules:** Read `~/.agents/PERSONAL.md`, when present, before starting work. It holds what is true only of me: my machines and paths, accounts, alert routes, and which repositories you may merge. Where it differs from this file or the two it points to, it wins. When running as a persistent Pi bot, `_shared/INSTRUCTIONS.md` governs Slack tiers, watches, and non-blocking worker routing alongside this file.
