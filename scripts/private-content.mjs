@@ -10,6 +10,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
+import { REAL_LOOKING_SLACK_ID_RE } from "./verify-structure-helpers.mjs";
 
 /** Home folder names that stand for "some user" in docs and fixtures. */
 const PLACEHOLDER_HOMES = new Set(["Shared", "alice", "example", "me", "name", "owner", "runner", "someone", "tester", "user", "x", "you"]);
@@ -36,7 +37,7 @@ const RULES = [
     message: "points at one person's merge rights; state the general rule instead",
   },
   {
-    pattern: /(?<![A-Za-z0-9_])[CDEGTUW]0[A-Z0-9]{7,11}(?![A-Za-z0-9_])/g,
+    pattern: REAL_LOOKING_SLACK_ID_RE,
     allows: (match) => FAKE_SLACK_ID.test(match[0]),
     message: "looks like a real Slack ID; use a made-up one such as C0FAKE0001",
   },

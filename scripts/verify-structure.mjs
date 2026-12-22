@@ -443,9 +443,10 @@ for (const contract of recordTypeContracts) {
   }
 }
 
-// Holds docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md and what
-// still stands of docs/adr/20260811-keep-workplace-material-out-by-a-structure-scan.md: a file here
-// is published, and a private name cannot be unpublished once pushed.
+// Holds docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md,
+// docs/adr/20261222-rewrite-public-history-once-to-remove-private-details.md and what still stands of
+// docs/adr/20260811-keep-workplace-material-out-by-a-structure-scan.md: a file here is published, and
+// a private name cannot be unpublished once pushed.
 const privateTerms = parsePrivateTerms(process.env.PRIVATE_TERMS);
 errors.push(...scanRepository(root, { privateTerms, required: process.env.PRIVATE_TERMS_REQUIRED === "true" }));
 
