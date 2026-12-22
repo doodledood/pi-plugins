@@ -158,6 +158,14 @@ function normalizeStoredDecision(raw) {
   const status = VALID_STATUSES.has(String(raw.status || "").toLowerCase())
     ? String(raw.status).toLowerCase()
     : "pending_gate";
+  const slackThreadTs = sanitizeString(raw.slackThreadTs, 64);
+  const createdAt = sanitizeString(raw.createdAt, 64);
+  const updatedAt = sanitizeString(raw.updatedAt, 64);
+  const surfacedAt = raw.surfacedAt
+    ? sanitizeString(raw.surfacedAt, 64)
+    : status === "open" && slackThreadTs
+      ? updatedAt || createdAt || null
+      : null;
   return {
     id,
     ownerBot,
@@ -166,11 +174,12 @@ function normalizeStoredDecision(raw) {
     recommendation: sanitizeString(raw.recommendation, 1000),
     urgency,
     status,
-    slackThreadTs: sanitizeString(raw.slackThreadTs, 64),
+    slackThreadTs,
     slackLink: sanitizeString(raw.slackLink, 500),
     dedupeKey: sanitizeString(raw.dedupeKey, 200),
-    createdAt: sanitizeString(raw.createdAt, 64),
-    updatedAt: sanitizeString(raw.updatedAt, 64),
+    createdAt,
+    updatedAt,
+    surfacedAt,
     closedAt: raw.closedAt ? sanitizeString(raw.closedAt, 64) : null,
     resolution: sanitizeString(raw.resolution, 1000),
   };
@@ -261,6 +270,12 @@ export function upsertDecision(botsRoot = DEFAULT_BOTS_ROOT, input = {}, nowMs =
         requestedStatus ||
         (prev.status === "pending_gate" && nextThreadTs ? "open" : prev.status);
       const isNowClosed = CLOSED_STATUSES.has(nextStatus);
+      const surfacedAt =
+        nextStatus === "open" && nextThreadTs
+          ? prev.surfacedAt && prev.slackThreadTs === nextThreadTs
+            ? prev.surfacedAt
+            : nowIso
+          : prev.surfacedAt || null;
       const updated = {
         ...prev,
         ownerBot,
@@ -273,6 +288,7 @@ export function upsertDecision(botsRoot = DEFAULT_BOTS_ROOT, input = {}, nowMs =
         slackLink: nextLink,
         dedupeKey: dedupeKey || prev.dedupeKey,
         updatedAt: nowIso,
+        surfacedAt,
         closedAt: isNowClosed ? prev.closedAt || nowIso : null,
         resolution: input.resolution !== undefined ? sanitizeString(input.resolution, 1000) : prev.resolution,
       };
@@ -296,6 +312,7 @@ export function upsertDecision(botsRoot = DEFAULT_BOTS_ROOT, input = {}, nowMs =
       dedupeKey,
       createdAt: nowIso,
       updatedAt: nowIso,
+      surfacedAt: status === "open" && slackThreadTs ? nowIso : null,
       closedAt: isNowClosed ? nowIso : null,
       resolution: sanitizeString(input.resolution, 1000),
     };
@@ -340,6 +357,7 @@ export function markSurfaced(
       status: "open",
       slackThreadTs: threadTs,
       slackLink: link || prev.slackLink,
+      surfacedAt: nowIso,
       updatedAt: nowIso,
       closedAt: null,
     };
@@ -427,6 +445,7 @@ export function getOpenPinnedThreads(botsRoot = DEFAULT_BOTS_ROOT) {
       urgency: d.urgency,
       title: d.title,
       slackLink: d.slackLink,
+      surfacedAt: d.surfacedAt || d.updatedAt || d.createdAt || "",
     });
   }
   return pinned;
