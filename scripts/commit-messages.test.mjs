@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { enableHook, findCredentials, keptMessage, scanHistory } from "./commit-messages.mjs";
 
 const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
-/** Joins a made-up credential at run time, so that no scanner reads one in this file. */
+/** Joins a made-up credential or banned phrase at run time, so that no scanner reads one in this file. */
 const made = (...parts) => parts.join("");
 const googleKey = made("AI", "za", "Sy0aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV");
 const says = (text, env) => findCredentials(text, env).map((hit) => `${hit.line}: ${hit.message}`);
@@ -118,7 +118,7 @@ test("a key the shell writes into a double-quoted message never becomes a commit
 
   const kept = shell("git commit -q --allow-empty -F - <<'EOF'\nfeat: add the alias (300K, $DEMO_API_KEY)\nEOF");
   assert.equal(kept.status, 0, kept.stderr);
-  assert.match(shell('git commit -q --allow-empty -m "docs: my rule"').stderr, /line 1: marks a rule as one person's own/);
+  assert.match(shell(`git commit -q --allow-empty -m "docs: ${made("my", " rule")}"`).stderr, /line 1: marks a rule as one person's own/);
   assert.equal(shell("git log -1 --format=%s").stdout.trim(), "feat: add the alias (300K, $DEMO_API_KEY)");
 });
 
