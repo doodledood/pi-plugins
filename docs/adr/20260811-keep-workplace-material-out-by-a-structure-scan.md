@@ -1,7 +1,7 @@
 # ADR: Keep workplace material out of the repository with a structure scan
 
 ## Status
-Accepted
+Accepted; amended by 20261222-keep-this-repository-a-general-seed-that-nothing-copies-into (the terms come from a repository secret instead of a list in the check, and the scan covers other personal content too)
 
 ## Area
 publishing
@@ -28,7 +28,7 @@ Employer-specific material lives in the owner's local install, never in this rep
 - The term list is maintained by hand; a workplace term not on it passes.
 
 ## Enforced by
-`scripts/verify-structure.mjs` (the `employerTerms` scan) — fails on any tracked text file containing a listed workplace term.
+`scripts/private-content.mjs`, run by `scripts/verify-structure.mjs` — fails on any file containing a term from the `PRIVATE_TERMS` list, which CI fills from a repository secret.
 
 ## Source
 - Retroactive — reconstructed from the commit (2026-08-11, "chore: keep workplace material out of the repo, and enforce it"), whose message carries the reasoning, and the comment above the scan in `scripts/verify-structure.mjs`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Regenerates the root AGENTS.md "## Coding Conventions" section from setup/CODING_CONVENTIONS.md.
-// Run it after every sync of setup/CODING_CONVENTIONS.md; the structure check fails, naming this
-// command, until the two match. `--check` writes nothing and exits 1 when the section is stale.
+// Run it by hand after every edit of setup/CODING_CONVENTIONS.md; the structure check fails, naming
+// this command, until the two match. `--check` writes nothing and exits 1 when the section is stale.
 // Holds docs/adr/20261108-embed-the-coding-conventions-in-the-root-agents-md.md.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

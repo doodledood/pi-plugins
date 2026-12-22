@@ -1,9 +1,9 @@
 {
   "name": "@doodledood/pi-plugins",
-  "version": "0.84.10",
+  "version": "0.84.11",
   "private": true,
   "type": "module",
-  "description": "The owner's portable Pi setup, extensions, and themes.",
+  "description": "A portable, general-purpose Pi setup, with extensions and themes.",
   "keywords": [
     "pi-package",
     "pi",

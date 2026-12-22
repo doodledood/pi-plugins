@@ -30,7 +30,7 @@ From the Git repo with a package filter, add this to `~/.pi/agent/settings.json`
 
 ## Configuration
 
-See `config/` for a safe example config. The package defaults both checker model and thinking to `inherit`. The owner's portable setup adds a separate, setup-specific [`goal-controller.config.json`](../../../setup/configs/goal-controller.config.json) that pins its checker to `openai/gpt-5.6-luna` at `high`; installing this package alone does not apply that override.
+See `config/` for a safe example config. The package defaults both checker model and thinking to `inherit`. This repository's portable setup adds a separate, setup-specific [`goal-controller.config.json`](../../../setup/configs/goal-controller.config.json) that pins its checker to `openai/gpt-6-luna` at `medium`; installing this package alone does not apply that override.
 
 ## Original extension notes
 
@@ -299,7 +299,7 @@ To go back to `@narumitw/pi-goal`, add its entry to `packages` in `~/.pi/agent/s
 "npm:@narumitw/pi-goal"
 ```
 
-To roll back, add that package entry back to `packages`, remove or disable this `goal-controller` extension directory, then reload/restart Pi.
+Then remove or disable this `goal-controller` extension directory, then reload/restart Pi.
 
 ## Current limitations
 

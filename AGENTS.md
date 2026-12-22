@@ -3,7 +3,9 @@
 - Keep every shareable resource individually installable: each extension and theme lives in its own package under `packages/`; global skills are intentionally excluded.
 - Keep the root `package.json` Pi manifest in sync with all included extension/theme resource paths so Git package filters can select individual resources from this repo.
 - Do not commit live Pi runtime state, credentials, OAuth material, session logs, caches, `node_modules`, raw `auth.json`, or unredacted API keys.
-- Put the owner's portable setup in top-level `setup/`; make it merge-oriented and template secrets/placeholders.
+- Put the portable setup in top-level `setup/`; make it merge-oriented and template secrets/placeholders.
+- Write everything here for any reader. This repository is public, people seed their own setups from it, and it is used on work machines. Leave out what is true only of its owner or their employer: names, merge rights, home folders and checkout layouts, other repositories, accounts, alert routes, and rules marked as one person's. That material stays in the owner's private configuration repository. `scripts/private-content.mjs` checks this in `npm run verify:structure`, and CI also checks a private list of names. CI sees a branch only once it is public, so a maintainer who holds that list sets `PRIVATE_TERMS` to it and runs the check before pushing.
+- Nothing copies agent rules into or out of this repository automatically. When a person asks to bring a rule in, rewrite it for any reader instead of copying the file. Never add a schedule, hook or agent-chosen step that copies them. Reasons: `docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md`.
 - Verify changes through `scripts/verify` (see *Project surfaces*); its `project-checks` recipe runs the structure check, every typecheck and every test.
 
 ## Sync checklist for resource changes

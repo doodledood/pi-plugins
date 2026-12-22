@@ -49,4 +49,4 @@ Two constraints follow, and both are enforced rather than remembered:
 
 ## Source
 - Session: 2026-08-20, splitting the conventions so other repositories can adopt them
-- Related: consumed by the `sync-coding-conventions` skill in `owner/private-repo-a`
+- Related: consumed by a sync skill in another repository

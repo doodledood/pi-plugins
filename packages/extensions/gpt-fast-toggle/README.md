@@ -28,7 +28,7 @@ From the Git repo with a package filter, add this to `~/.pi/agent/settings.json`
 
 ## Configuration
 
-See `config/` for safe example config and `setup/configs/` for the owner's current non-secret defaults.
+See `config/` for safe example config and `setup/configs/` for this repository's setup defaults.
 
 `~/.pi/agent/gpt-fast-toggle.json` (in Pi's agent directory) holds one key, `mode`: `"fast"` or `"deep"` — the toggle's own state. It is shared by every pi process, and each request reads it, so a toggle in one session applies to the next request of every other.
 

@@ -65,7 +65,7 @@ Keep GPT/OpenAI out of this mechanism. OpenAI uses a different prompt-cache and 
 - Provider behavior can drift; the usage-proven success criterion and fail-closed miss handling are mandatory.
 
 ## Verification
-- Live direct-Anthropic probes recorded in `/Users/example/.manifest-dev/logs/figure-out-log-20260707-133032.md`.
+- Live direct-Anthropic probes recorded in `~/.manifest-dev/logs/figure-out-log-20260707-133032.md`.
 - Unit tests cover adaptive classification, exact opaque replay, SSE `message_start` usage parsing, cache-read success, cache-creation/miss disarm, error/missing-message-start failure, budget-style rejection, GPT/OpenAI exclusion, direct-route guards, and existing standard keepalive behavior.
 
 ## Enforced by

@@ -1,6 +1,6 @@
 # pi-plugins
 
-The owner's portable Pi setup plus the Pi extensions and themes it installs.
+A portable, general-purpose Pi setup, plus the Pi extensions and themes it installs. Use it as it is, or as the seed for your own.
 
 The main use case is agentic setup sync: point an agent at this repo and ask it to make a machine's Pi configuration match this setup. The agent should use `setup/` as the source of truth, preserve local/private values as placeholders, and verify the result.
 
@@ -10,12 +10,21 @@ Give an agent this repo and ask: **“Configure Pi on this computer from this re
 
 The agent's completion contract is:
 
-- the target machine has the selected subset of the owner's Pi defaults, packages, extension configs, agent definitions, and operating instructions;
+- the target machine has the selected subset of this setup's Pi defaults, packages, extension configs, agent definitions, and operating instructions;
 - unrelated existing settings and credentials remain intact unless the user explicitly chose replacement;
 - private values stay local—nothing secret is copied from another machine, printed in chat, or committed;
 - the agent verifies the effective installation and reports what changed, what was preserved, and what still needs local input.
 
 Unless the user asks for a narrower scope, default to a **full portable sync**: settings defaults, package list, bundled extensions/themes, non-secret extension configs, agent definitions, and portable operating instructions. On a machine with existing config, full sync still means merge-and-preserve—not blind replacement. Authentication, private endpoints, credentials, and machine-specific paths always require local choices. Every part can be excluded or customized during questioning.
+
+### What belongs here
+
+This repository is public, and people install from it on machines and at jobs the maintainer never sees. So everything in it is written for any reader:
+
+- **Here:** extensions, themes, setup templates, and agent rules that hold for whoever installs them.
+- **In your own private place:** your merge rights, folders and machines, accounts, alert routes, employer material, and any rule that is only yours. On an installed machine these go in `~/.agents/PERSONAL.md`, which the shared instructions read when it exists and which never belongs in this repository.
+
+Nothing copies into or out of this repository on its own. Installing this setup, `sync-pi-setup` and `sync-bots-setup` each run only when a person asks for them, and `npm run verify:structure` fails on private content. The [decision record](docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md) has the reasons.
 
 ### Guided agent workflow
 
@@ -55,7 +64,7 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
 2. **Guide the user through full vs. partial sync**
    First summarize what was discovered on the target machine and make a recommendation:
 
-   - recommend **full portable sync** when Pi is fresh or the user wants this machine to match the owner's setup closely;
+   - recommend **full portable sync** when Pi is fresh or the user wants this machine to match this setup closely;
    - recommend **partial sync** when the target already has intentional model, theme, agent, or integration choices, or the user wants only specific capabilities;
    - offer **dry run** when the user wants to inspect the proposed delta before anything changes.
 
@@ -63,7 +72,7 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
 
    - **Change strategy:** merge and preserve existing values (recommended when config exists), replace selected files after timestamped backups, or dry run only.
    - **Sync scope:** full portable sync (default), or choose parts. In a full sync, ask what to opt out of rather than forcing the user to select every item.
-   - **Existing conflicts:** for each selected part whose target differs, apply the owner's portable default, preserve the current value, or customize it.
+   - **Existing conflicts:** for each selected part whose target differs, apply this setup's default, preserve the current value, or customize it.
    - **Agent behavior:** choose the shared instructions (`AGENTS.md` with `CODING_CONVENTIONS.md` and `CLOUD_PLATFORM.md`) and the Luna-backed `Explore` override independently. Choose neither to keep current behavior.
    - **Optional integrations:** configure web search, MCP servers, browser tools, image generation, or none. Preserve working local integrations by default.
 
@@ -103,7 +112,7 @@ Unless the user asks for a narrower scope, default to a **full portable sync**: 
 | `setup/skills/*` | `~/.agents/skills/` | The matching global skill is selected |
 | `packages/extensions/bots/templates/*` | `~/.pi/agent/bots/_shared/` (and optional `<coordinator>/`) | `@doodledood/pi-bots` fleet setup is selected; run `/setup_bots` inside Pi (or follow [`packages/extensions/bots/templates/README.md`](packages/extensions/bots/templates/README.md)) for the interactive onboarding interview, template setup, and custom trigger suggestions |
 | `setup/install-external-skills.sh` | Shared global skills for Claude Code, Codex, and Pi | The upstream design skill selection is wanted |
-| `setup/AGENTS.md` | `~/.agents/AGENTS.md`, with `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` as symlinks onto it | The owner's operating posture is selected; an existing file at a symlink path is backed up first |
+| `setup/AGENTS.md` | `~/.agents/AGENTS.md`, with `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` as symlinks onto it | The shared agent instructions are selected; an existing file at a symlink path is backed up first |
 | `setup/CODING_CONVENTIONS.md` | `~/.agents/CODING_CONVENTIONS.md` | With every install or merge of `AGENTS.md`. Agents read it for coding tasks. |
 | `setup/CLOUD_PLATFORM.md` | `~/.agents/CLOUD_PLATFORM.md` | With every install or merge of `AGENTS.md`. Agents read it for cloud coding sessions, notifications, messaging, and scheduled tasks. |
 | `setup/auth.example.json` | `~/.pi/agent/auth.json` | API-key-via-environment auth is selected and no auth file should be preserved |
@@ -157,7 +166,7 @@ The normal setup template is [`setup/settings.example.json`](setup/settings.exam
 
 The setup makes `anthropic/claude-opus-5-6` the default at xhigh thinking, so a session starts on the planning window. The model cycle contains Opus 5.6 300K at high, Opus 5.6 at xhigh, Sonnet 5.6 300K at xhigh, Astra 6.3 at max twice, Fable 5.2 at max, Gemini 4 Neon at high twice, and Gemini Helium at xhigh twice. The two Opus 5.6 entries are a plan/execute pair: plan and figure things out on `claude-opus-5-6`, which exposes the whole 1,000,000-token window at xhigh, then switch to `claude-opus-5-6-300k`, which compacts at 300,000 at high, to execute. Sonnet 5.6 runs in the cycle as `claude-sonnet-5-6-300k`, which compacts at 300,000 at xhigh while leaving bare `claude-sonnet-5-6` unrestricted. Astra 6.3 has the same split: `gpt-6.3-astra` exposes the full 1,050,000-token window (overriding Pi's 272K catalog cap) with no visible boundary, and `gpt-6.3-astra-300k` compacts at 300,000. Gemini 4 Neon and Gemini Helium each have the same split: `gemini-4-neon` and `gemini-helium` run directly on Google's own 1,048,576-token window with no visible boundary, and `gemini-4-neon-300k` and `gemini-helium-300k` compact at 300,000. Fable 5.2 is unrestricted. The Luna helper models remain selectable outside the quick-switch cycle. [`setup/configs/model-aliases.json`](setup/configs/model-aliases.json) defines visible operating windows of 270,000 tokens for both Luna generations and 300,000 for Opus 5.6 300K, Sonnet 5.6 300K, Astra 6.3 300K, Gemini 4 Neon 300K, and Gemini Helium 300K; Opus 5.6, Fable 5.2, and `gpt-6.3-astra` have no visible boundary. Pi starts automatic compaction one configured response reserve below the visible window; a tool loop that reaches the edge first triggers native compact-and-retry. Delegated calls and Pi-owned summaries retain the existing target windows: 1,050,000 for OpenAI, 1,000,000 for Anthropic, and 1,048,576 for Google.
 
-[`setup/configs/goal-controller.config.json`](setup/configs/goal-controller.config.json) pins the owner's goal checker to `openai/gpt-6-luna` at `medium`, regardless of the active session model. This is a setup-specific override; the goal-controller package still defaults both checker fields to `inherit`.
+[`setup/configs/goal-controller.config.json`](setup/configs/goal-controller.config.json) pins the goal checker to `openai/gpt-6-luna` at `medium`, regardless of the active session model. This is a setup-specific override; the goal-controller package still defaults both checker fields to `inherit`.
 
 [`setup/configs/advisor-consult.json`](setup/configs/advisor-consult.json) sets the advisor to `openai/gpt-6.3-astra` at `max`, so it comes from a different model family than the Opus sessions that call it. The setup config overrides only model and thinking; the advisor-consult package default stays Fable 5.2 at `xhigh`, and the config is read on every consult, so editing it needs no reload.
 
@@ -256,7 +265,7 @@ Merge is the default when target configuration exists. Do not run the fresh-prof
 5. Copy the Explore definition only if the user selected the Luna-backed override. Copy selected global skills from `setup/skills/` to `~/.agents/skills/` as whole skill directories, backing up any same-named skill first.
 6. If the user selected shared instructions, merge `setup/AGENTS.md` into `~/.agents/AGENTS.md` without duplicating rules. Install `CODING_CONVENTIONS.md` and `CLOUD_PLATFORM.md` beside it so both references resolve. Merge existing files with their `setup/` templates and copy missing ones.
    - Merge local rules from `~/.pi/agent/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.codex/AGENTS.md` before replacing those files with symlinks to `~/.agents/AGENTS.md`. Keep the timestamped backups from step 1.
-   - If `~/.pi/agent/APPEND_SYSTEM.md` remains from an earlier sync, fold its rules into `AGENTS.md` before removing it.
+   - If `~/.pi/agent/APPEND_SYSTEM.md` exists, fold its rules into `AGENTS.md` before removing it.
 7. Preserve existing auth and private integration files. If a selected integration is absent, create its local file from the example and leave unresolved private values for the user to fill locally.
 
 The full-profile defaults available for an explicit merge are:
@@ -302,7 +311,7 @@ Use these descriptions when guiding a partial sync. The user may select individu
 - `btw` — `/btw` side conversations with separate child history and a shared project workspace; the aside persists under the parent session so its spend stays countable.
 - `cache-optimization` — prompt-cache diagnostics and TTL keepalive.
 - `context-breakdown` — `/context` command for context-window usage breakdown.
-- `goal-controller` — checker-only long-running goal controller; the owner's portable config pins its checker to `openai/gpt-6-luna` at `medium` while the extension default remains `inherit`.
+- `goal-controller` — checker-only long-running goal controller; this setup's config pins its checker to `openai/gpt-6-luna` at `medium` while the extension default remains `inherit`.
 - `gpt-fast-toggle` — OpenAI GPT priority service-tier toggle; Pi prices priority turns itself.
 - `herdr-bridge` — Pi sessions in [Herdr](https://herdr.dev): `start_agent_session` starts a separate interactive Pi session in its own Herdr tab, the session that started it gets a wake-up when it finishes a turn, waits at a question, stays working with no change for 10 minutes, or exits; while its started sessions are open, the starting session is told it is their orchestrator and routes their work and questions to them, and only a main session orchestrates: a started session gets no start tool and reports back; and any Pi waiting at a dialog shows in Herdr as blocked.
 - `mcp-tool-loadout` — compact MCP catalog and cache-safe schema loading.

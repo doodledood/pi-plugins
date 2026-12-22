@@ -1,11 +1,14 @@
 # Holds docs/adr/20261108-embed-the-coding-conventions-in-the-root-agents-md.md: a pull request whose
 # root AGENTS.md "Coding Conventions" section drifted from setup/CODING_CONVENTIONS.md cannot merge
-# green. Runs the repo's structure check, its unit tests and the lockfile check, none of which need
-# an npm install.
+# green. Holds docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md: no
+# private content merges, and a push straight to main is checked too. Runs the repo's structure check,
+# its unit tests and the lockfile check, none of which need an npm install.
 name: Structure check
 
 on:
   pull_request:
+    branches: [main]
+  push:
     branches: [main]
 
 permissions:
@@ -23,3 +26,8 @@ jobs:
 
       - name: Structure, unit tests and lockfile
         run: npm run -s verify:structure
+        env:
+          # Names this public repository must not hold. GitHub gives secrets to no fork and to no
+          # Dependabot pull request, so the list is required only where it can arrive.
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+          PRIVATE_TERMS_REQUIRED: ${{ github.repository == 'doodledood/pi-plugins' && (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) }}

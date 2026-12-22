@@ -50,6 +50,6 @@ Do not pass the parent transcript path to the advisor by default. The parent-aut
 partly — `packages/extensions/advisor-consult/extensions/advisor-consult/runner.test.ts` ("advisorArgs builds the expected subprocess invocation") and `child-profile.test.ts` ("resolveExcludedTools always includes the hard denylist") pin the independent subprocess and its denylist; the prompt-governed side-effect boundary stays judgment.
 
 ## Source
-- Session: figure-out log `/Users/example/.manifest-dev/logs/figure-out-log-20260709-080151.md`
-- Manifest: `/Users/example/.manifest-dev/manifests/manifest-20260709-090540.md`
+- Session: figure-out log `~/.manifest-dev/logs/figure-out-log-20260709-080151.md`
+- Manifest: `~/.manifest-dev/manifests/manifest-20260709-090540.md`
 - Related: `packages/extensions/goal-controller` checker subprocess pattern
