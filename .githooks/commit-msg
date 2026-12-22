@@ -1,3 +1,7 @@
 #!/bin/sh
 # Refuses a commit whose message holds a credential. `npm install` in a clone switches this on.
+command -v node >/dev/null 2>&1 || {
+  echo "The commit was not made: the check of its message (.githooks/commit-msg) needs node on PATH." >&2
+  exit 1
+}
 exec node "$(git rev-parse --show-toplevel)/scripts/commit-messages.mjs" "$1"

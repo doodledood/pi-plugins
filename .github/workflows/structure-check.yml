@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # the commit-message check reads every commit
+          fetch-depth: 0 # the commit-message checks compare with main and with the commit before a push
 
       - uses: actions/setup-node@v4
         with:
@@ -33,3 +33,13 @@ jobs:
           # Dependabot pull request, so the list is required only where it can arrive.
           PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
           PRIVATE_TERMS_REQUIRED: ${{ github.repository == 'doodledood/pi-plugins' && (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) }}
+
+      # A merge writes its commit message from the pull request's title and text, which no check of
+      # the branch reads, so this reads what each push added to main. Holds
+      # docs/adr/20261222-rewrite-public-history-once-to-remove-private-details.md.
+      - name: Messages of the commits this push added
+        if: github.event_name == 'push'
+        run: node scripts/commit-messages.mjs --history "$BEFORE..$GITHUB_SHA"
+        env:
+          BEFORE: ${{ github.event.before }}
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
