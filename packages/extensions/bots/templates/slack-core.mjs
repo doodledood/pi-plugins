@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 export const DEFAULT_AGENT_DIR = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 export const DEFAULT_BOTS_ROOT = join(DEFAULT_AGENT_DIR, "bots");
 
-const MCP_FOOTER_RE = /\*Sent using\*\s*<@[A-Z0-9]+\|[^>]*>\s*$/i;
+const MCP_FOOTER_RE = /[*_]+Sent using[*_]+\s*<@[A-Z0-9]+\|[^>]*>\s*$/i;
 const THREAD_LINE_RE = /^Thread:\s*(\d+)\s+repl(?:y|ies)\s*(?:\(latest:\s*(.+?)\))?\s*$/i;
 
 let inboxSeq = 0;

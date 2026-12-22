@@ -363,7 +363,7 @@ export function resolveBotPostOwner({
   defaultBotId = "chief-of-staff",
 } = {}) {
   const validIds = new Set((bots || []).map((b) => b.id));
-  const taggedId = String(text || "").match(/^\s*(?::robot_face:|🤖)\s*\[([a-z0-9_-]+)\]/i)?.[1]?.toLowerCase();
+  const taggedId = String(text || "").match(/^\s*(?::robot_face:|🤖)\s*[*_~]*\[([a-z0-9_-]+)\]/i)?.[1]?.toLowerCase();
   if (taggedId && validIds.has(taggedId)) {
     return { botId: taggedId, attributed: true, source: "tag" };
   }

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { cleanPreview, notifySlackSend, resolveRoomLabel } from "../packages/extensions/bots/templates/bot-notify.mjs";
+import { classifySelfDmNotification, cleanPreview, notifySlackSend, resolveRoomLabel } from "../packages/extensions/bots/templates/bot-notify.mjs";
 import {
   buildCalibrationRetroPrompt,
   extractFleetRetroTelemetry,
@@ -16,6 +16,7 @@ import {
 import { collectInstructionSizeAlerts, run as runMemoryPrune } from "../packages/extensions/bots/templates/memory-prune.mjs";
 import {
   buildMorningBriefPrompt,
+  checkConfirmedBriefDelivery,
   collectSlackCandidates,
   extractSearchHitTimestampsSec,
   filterUnanswered,
@@ -7640,6 +7641,78 @@ test("pinned decision cold-seeding & slack-watch paginated thread cold-seeding n
     assert.equal(watchState.cursors["paginated-thread"], "1797842100.000001");
     await runSlackWatch(watchCtx);
     assert.equal(watchEmitted.length, 0, "must not replay old paginated replies on Tick 2");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("morning-brief & bot-notify match Slack MCP markdown-converted italic/bold headers (:robot_face: _Morning brief — Tue, Dec 22_)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-morning-brief-mrkdwn-"));
+  try {
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    mkdirSync(join(dir, "chief-of-staff"), { recursive: true });
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "UOWNER1",
+        ownerName: "Owner",
+        selfDmChannelId: "DSELF1",
+        morningBrief: { timeZone: "UTC", workdays: [0, 1, 2, 3, 4], startHour: 10, catchupEndHour: 15 },
+      }),
+    );
+
+    const emittedAtMs = Date.parse("2026-12-22T10:02:00.000Z");
+    const checkNowMs = Date.parse("2026-12-22T10:25:00.000Z");
+    const msgTs = `${Math.floor(Date.parse("2026-12-22T10:05:00.000Z") / 1000)}.000001`;
+    const channelHistory = [
+      "Channel: DM (DSELF1)",
+      "",
+      "=== Message from Owner (UOWNER1) at 10:05 ===",
+      `Message TS: ${msgTs}`,
+      "> :robot_face: _Morning brief — Tue, Dec 22_",
+      "> All clear today.",
+    ].join("\n");
+
+    let state = {
+      pendingBrief: {
+        date: "2026-12-22",
+        emittedAtMs,
+        attempts: 1,
+      },
+    };
+    const emitted = [];
+    const ctx = {
+      botsRoot: dir,
+      bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+      now: () => checkNowMs,
+      get state() {
+        return state;
+      },
+      saveState: async (next) => {
+        state = next;
+      },
+      emit: (m) => emitted.push(m),
+      mcp: {
+        call: async (tool) => (tool === "slack_read_channel" ? { messages: channelHistory } : { messages: "" }),
+      },
+    };
+
+    const confirmed = await checkConfirmedBriefDelivery(ctx, { selfDmChannelId: "DSELF1", sinceMs: emittedAtMs });
+    assert.equal(confirmed.confirmed, true);
+    assert.equal(confirmed.messageTs, msgTs);
+
+    await runMorningBrief(ctx);
+    assert.equal(emitted.length, 0, "must NOT re-emit when Slack MCP italic brief is already delivered");
+    assert.equal(state.lastSentDate, "2026-12-22");
+    assert.equal(state.pendingBrief, undefined);
+
+    // bot-notify classifies bold (**...**), mrkdwn (*...*), and MCP-converted italic (_..._) identically
+    assert.equal(classifySelfDmNotification(":robot_face: [ops] _Decision: Hold or ship?_"), "needs_you");
+    assert.equal(classifySelfDmNotification("🤖 [ops] **Decision: Hold or ship?**"), "needs_you");
+    assert.equal(classifySelfDmNotification(":robot_face: [billing] _P0:_ checkout bridge down"), "urgent");
+    assert.equal(classifySelfDmNotification("🤖 [billing] **P0:** checkout bridge down"), "urgent");
+    assert.equal(classifySelfDmNotification(":robot_face: _Morning brief — Tue, Dec 22_"), "none");
+    assert.equal(classifySelfDmNotification("🤖 **Morning brief — Tue, Dec 22**"), "none");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
