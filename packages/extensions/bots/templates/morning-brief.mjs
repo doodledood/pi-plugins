@@ -6,7 +6,7 @@
 // candidates via `slack_read_thread`, `slack_read_channel`, and a targeted cross-room
 // `slack_search_public_and_private` check so already-answered threads are dropped deterministically
 // before waking the LLM. Also reads each bot's local `MEMORY.md` `## Active` section (zero extra
-// Slack calls, bounded under the `<4 KB` hot memory contract) for `*Overnight progress*`.
+// Slack calls, bounded under the `<4 KB` hot memory contract) for `**What moved**`.
 // Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured in
 // `_shared/slack-inbox.config.json`, or directly in the Pi bot tab when Slack is not used.
 
@@ -707,7 +707,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
       [
         "**Active efforts per bot (from each bot's local `MEMORY.md` `## Active`, zero extra Slack calls):**",
         botActive,
-        `   Use this for a short *Overnight progress* section: what each effort is doing and the next decision for ${ownerName}, if any. Skip efforts with nothing to say.`,
+        `   Use this for a short **What moved** section: what each effort is doing and the next decision for ${ownerName}, if any. Skip efforts with nothing to say.`,
       ].join("\n"),
     );
   }
@@ -750,41 +750,45 @@ export function buildMorningBriefPrompt(now, options = {}) {
     }
     checks.unshift(
       [
-        "**Open decisions register (`_shared/state/decisions.json` — single source of truth for `*Needs you now*`):**",
+        "**Open decisions register (`_shared/state/decisions.json` — single source of truth for `**Needs your call**`):**",
         ...decLines,
         `   Keep the top 5 inline (linked to each decision's own thread) + \`+ N more queued\` if more than 5 exist.`,
       ].join("\n"),
     );
   }
 
+  const isReturnFromOoo = Boolean(options.returnedFromMode?.mode && options.returnedFromMode?.until);
+  const briefTitle = isReturnFromOoo ? `Re-entry brief — ${dateLabel}` : `Morning brief — ${dateLabel}`;
+
   const sectionRules = botActive
     ? [
-        "- Otherwise use at most three short sections:",
-        "  1. `*Needs you now*` — max 5 inline bullets (ranked P0-first), each linking to its own Self-DM thread, plus `+ N more queued` if >5 open.",
-        "  2. `*Overnight progress*` — max 4 bullets, one per active effort: what moved (with link) and the next decision or wait. Skip efforts with no movement.",
-        "  3. `*Worth knowing*` *(optional, max 2 bullets — omit if empty)*.",
+        "- Use real `**bold**` headings (Slack MCP renders single `*text*` as italics) and at most three short sections:",
+        "  1. `**Needs your call**` — max 5 inline bullets (ranked P0-first), 1 crisp plain-English line per decision with the recommended path and direct link to its own Self-DM thread tucked at the end, plus `+ N more queued` if >5 open.",
+        "  2. `**What moved**` — max 4 bullets, one per active effort that actually landed or changed (plain English, link tucked at the end). Skip efforts with no movement.",
+        "  3. `**Worth knowing**` *(optional, max 2 bullets — omit if empty)*.",
       ]
     : [
-        "- Otherwise use at most two short sections:",
-        "  1. `*Needs you now*` — max 5 inline bullets (ranked P0-first), each linking to its own Self-DM thread, plus `+ N more queued` if >5 open.",
-        "  2. `*Worth knowing*` *(optional, max 3 bullets — omit if empty)*.",
+        "- Use real `**bold**` headings (Slack MCP renders single `*text*` as italics) and at most two short sections:",
+        "  1. `**Needs your call**` — max 5 inline bullets (ranked P0-first), 1 crisp plain-English line per decision with the recommended path and direct link to its own Self-DM thread tucked at the end, plus `+ N more queued` if >5 open.",
+        "  2. `**Worth knowing**` *(optional, max 3 bullets — omit if empty)*.",
       ];
 
-  const returnedNote =
-    options.returnedFromMode?.mode && options.returnedFromMode?.until
-      ? `[Returned from ${options.returnedFromMode.mode} mode (ended ${options.returnedFromMode.until}) — widen Slack lookback to cover missed OOO window concisely]`
-      : "";
+  const returnedNote = isReturnFromOoo
+    ? `[Returned from ${options.returnedFromMode.mode} mode (ended ${options.returnedFromMode.until}) — widen Slack lookback to cover missed OOO window concisely]`
+    : "";
 
   return [
     ...(returnedNote ? [returnedNote, ""] : []),
-    `Compile ${ownerName}'s signal-only Index morning brief for ${dateLabel}.`,
+    `Compile ${ownerName}'s signal-only Index ${isReturnFromOoo ? "re-entry" : "morning"} brief for ${dateLabel}.`,
     "",
     "### What to check (signal only — never dump unchanged backlogs):",
     ...checks.map((line, idx) => `${idx + 1}. ${line}`),
     "",
-    "### Formatting rules (scannable, zero fluff):",
-    `- Open with \`🤖 *Morning brief — ${dateLabel}*\`.`,
-    `- If nothing actually needs ${ownerName}, keep it to one line: \`🤖 *Morning brief — ${dateLabel}* — all clear today.\``,
+    "### Formatting rules (calm, low cognitive load, plain English):",
+    `- Open with \`🤖 **${briefTitle}**\`.`,
+    `- If nothing actually needs ${ownerName}, keep it to one line: \`🤖 **${briefTitle}** — all clear today.\``,
+    "- Lead right at the top with a 1–2 sentence **TL;DR** summarizing the whole picture in plain English.",
+    "- Write in warm, everyday plain English — **no backtick code tags, PR/ticket numbers, commit hashes, file paths, or repo slugs**; name projects and work in plain words and tuck links cleanly at the end of bullets.",
     ...sectionRules,
     "- Never invite replies inside the Morning Brief thread itself — every decision gets its own thread.",
     "",

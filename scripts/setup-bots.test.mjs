@@ -2463,7 +2463,7 @@ test("morning-brief: cross-room answered-elsewhere check respects configured tim
   }
 });
 
-test("morning-brief: reads local MEMORY.md ## Active sections (zero Slack calls) within <4 KB bound and populates *Overnight progress*", async () => {
+test("morning-brief: reads local MEMORY.md ## Active sections (zero Slack calls) within <4 KB bound and populates **What moved**", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-setup-brief-active-"));
   try {
     mkdirSync(join(dir, "_shared"), { recursive: true });
@@ -2550,12 +2550,23 @@ test("morning-brief: reads local MEMORY.md ## Active sections (zero Slack calls)
     assert.equal(emitted.length, 1);
     assert.match(emitted[0], /Active efforts per bot.*zero extra Slack calls/);
     assert.match(emitted[0], /Billing queue retry PR #42 ready for review/);
-    assert.match(emitted[0], /\*Overnight progress\*/);
+    assert.match(emitted[0], /🤖 \*\*Morning brief — Thu, Dec 10\*\*/);
+    assert.match(emitted[0], /\*\*TL;DR\*\*/);
+    assert.match(emitted[0], /\*\*Needs your call\*\*/);
+    assert.match(emitted[0], /\*\*What moved\*\*/);
+    assert.match(emitted[0], /\*\*Worth knowing\*\*/);
+    assert.match(emitted[0], /no backtick code tags/i);
 
-    // Without any active sections, prompt omits *Overnight progress* cleanly
+    // Without any active sections, prompt omits **What moved** cleanly; returnedFromMode uses **Re-entry brief — ...**
     const plainPrompt = buildMorningBriefPrompt(new Date("2026-12-10T09:05:00Z"), { timeZone: "UTC", ownerName: "Alex" });
     assert.doesNotMatch(plainPrompt, /Active efforts per bot/);
-    assert.doesNotMatch(plainPrompt, /\*Overnight progress\*/);
+    assert.doesNotMatch(plainPrompt, /\*\*What moved\*\*/);
+    const reentryPrompt = buildMorningBriefPrompt(new Date("2026-12-10T09:05:00Z"), {
+      timeZone: "UTC",
+      ownerName: "Alex",
+      returnedFromMode: { mode: "vacation", until: "2026-12-10T07:00:00Z" },
+    });
+    assert.match(reentryPrompt, /🤖 \*\*Re-entry brief — Thu, Dec 10\*\*/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -7713,6 +7724,132 @@ test("morning-brief & bot-notify match Slack MCP markdown-converted italic/bold 
     assert.equal(classifySelfDmNotification("🤖 [billing] **P0:** checkout bridge down"), "urgent");
     assert.equal(classifySelfDmNotification(":robot_face: _Morning brief — Tue, Dec 22_"), "none");
     assert.equal(classifySelfDmNotification("🤖 **Morning brief — Tue, Dec 22**"), "none");
+    assert.equal(classifySelfDmNotification("🤖 **Re-entry brief — Sun, Dec 20**"), "none");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("slack-self-dm resolveBotPostOwner anchors [<botId>] strictly to line 1: Morning Brief with [billing] bullets stays on chief-of-staff while 🤖 [billing] Decision Card routes to billing", async () => {
+  const fleet = [
+    { id: "chief-of-staff", name: "CoS", role: "General" },
+    { id: "billing", name: "Billing", role: "Billing" },
+  ];
+  const morningBriefText = [
+    "🤖 **Morning brief — Tue, Dec 22**",
+    "**TL;DR:** One item needs your call.",
+    "",
+    "**Needs your call**",
+    "• [billing] Approve invoice retry rollout",
+  ].join("\n");
+  const decisionCardText = "🤖 [billing] **Decision:** Ready to ship invoice retries?\n**TL;DR:** Checks passed; reply A to proceed.";
+  const newlineTagText = "🤖\n[billing] Tag on line 2 must not route";
+
+  assert.deepEqual(
+    resolveBotPostOwner({ text: morningBriefText, bots: fleet, defaultBotId: "chief-of-staff" }),
+    { botId: "chief-of-staff", attributed: false, source: "default" },
+  );
+  assert.deepEqual(
+    resolveBotPostOwner({ text: decisionCardText, bots: fleet, defaultBotId: "chief-of-staff" }),
+    { botId: "billing", attributed: true, source: "tag" },
+  );
+  assert.deepEqual(
+    resolveBotPostOwner({ text: newlineTagText, bots: fleet, defaultBotId: "chief-of-staff" }),
+    { botId: "chief-of-staff", attributed: false, source: "default" },
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-brief-routing-"));
+  try {
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    mkdirSync(join(dir, "chief-of-staff"), { recursive: true });
+    mkdirSync(join(dir, "billing"), { recursive: true });
+    writeFileSync(join(dir, "chief-of-staff", "bot.json"), JSON.stringify(fleet[0]));
+    writeFileSync(join(dir, "billing", "bot.json"), JSON.stringify(fleet[1]));
+    writeFileSync(join(dir, "billing", ".lock"), JSON.stringify({ pid: process.pid }));
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "UOWNER1",
+        ownerName: "Owner",
+        selfDmChannelId: "DSELF1",
+        defaultBotId: "chief-of-staff",
+        selfDmMinPollIntervalMs: 0,
+        triage: { enabled: false },
+      }),
+    );
+
+    const emitted = [];
+    const sentToBots = [];
+    const briefTs = "1797926522.849919";
+    const cardTs = "1797926600.000001";
+    let channelPayload = JSON.stringify({
+      messages: "Channel: DM (DSELF1)\n\n=== Message from Owner (UOWNER1) at 08:00 ===\nMessage TS: 1797926500.000001\n> init",
+    });
+    const threadPayloads = {};
+
+    const makeCtx = (nowMs) => ({
+      botsRoot: dir,
+      bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+      state: {},
+      saveState: async () => {},
+      emit: (m) => emitted.push(m),
+      sendToBot: (botId, message) => {
+        sentToBots.push({ botId, message });
+        return { botId, active: true };
+      },
+      listBots: () => fleet.map((b) => ({ ...b, active: true })),
+      now: () => nowMs,
+      mcp: {
+        async call(tool, args) {
+          if (tool === "slack_read_channel") return channelPayload;
+          if (tool === "slack_read_thread") return threadPayloads[args.message_ts] || "";
+          return "";
+        },
+      },
+    });
+
+    const t0 = 1797926510 * 1000;
+    await runSelfDm(makeCtx(t0));
+
+    channelPayload = JSON.stringify({
+      messages: `Channel: DM (DSELF1)
+
+=== Message from Owner (UOWNER1) at 08:03 ===
+Message TS: ${cardTs}
+> ${decisionCardText.split("\n").join("\n> ")}
+
+=== Message from Owner (UOWNER1) at 08:02 ===
+Message TS: ${briefTs}
+> ${morningBriefText.split("\n").join("\n> ")}`,
+    });
+    await runSelfDm(makeCtx(t0 + 100_000));
+
+    channelPayload = JSON.stringify({
+      messages: `Channel: DM (DSELF1)
+
+=== Message from Owner (UOWNER1) at 08:03 ===
+Message TS: ${cardTs}
+> ${decisionCardText.split("\n").join("\n> ")}
+Thread: 1 reply (latest: 08:05)
+
+=== Message from Owner (UOWNER1) at 08:02 ===
+Message TS: ${briefTs}
+> ${morningBriefText.split("\n").join("\n> ")}
+Thread: 1 reply (latest: 08:04)`,
+    });
+    threadPayloads[briefTs] = JSON.stringify({
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (UOWNER1)\nTime: 08:02\nMessage TS: ${briefTs}\n> ${morningBriefText.split("\n").join("\n> ")}\n\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\nFrom: Owner (UOWNER1)\nTime: 08:04\nMessage TS: 1797926640.000001\n> follow up on the brief`,
+    });
+    threadPayloads[cardTs] = JSON.stringify({
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (UOWNER1)\nTime: 08:03\nMessage TS: ${cardTs}\n> ${decisionCardText.split("\n").join("\n> ")}\n\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\nFrom: Owner (UOWNER1)\nTime: 08:05\nMessage TS: 1797926700.000001\n> A — ship it`,
+    });
+
+    await runSelfDm(makeCtx(t0 + 200_000));
+    assert.equal(emitted.length, 1, "Morning Brief reply must stay routed to chief-of-staff");
+    assert.match(emitted[0], /follow up on the brief/);
+    assert.equal(sentToBots.length, 1, "Decision Card starting with 🤖 [billing] must route to billing");
+    assert.equal(sentToBots[0].botId, "billing");
+    assert.match(sentToBots[0].message, /A — ship it/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
