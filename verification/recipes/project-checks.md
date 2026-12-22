@@ -21,7 +21,8 @@ Run: `npm run verify:structure`
 Proves: the script tests pass and every install surface lists the same extensions, themes,
 skills and setup files, and the lockfile matches the manifests. No file holds private content: a
 rule marked as one person's, a real home or checkout folder, a merge-rights file, a real Slack ID, or the owner's
-name outside `LICENSE`.
+name outside `LICENSE`. No commit reachable from `HEAD` holds a credential or private content in its
+message, or a private name in its author or committer.
 
 ### types
 Run: `npm run typecheck`

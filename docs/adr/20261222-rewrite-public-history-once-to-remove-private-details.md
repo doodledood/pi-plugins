@@ -40,7 +40,7 @@ This is a repair, not a practice. Later private content is stopped before a merg
 - Old versions of the shared instruction files no longer show how those rules developed.
 
 ## Enforced by
-partly — `scripts/private-content.mjs`, run by `scripts/verify-structure.mjs`, keeps private content out of the files of new commits. Commit messages and author addresses are checked by the owner from outside this repository, because the names to look for cannot be listed here.
+partly — `scripts/private-content.mjs`, run by `scripts/verify-structure.mjs`, keeps private content out of the files of new commits. `scripts/commit-messages.mjs`, run by the same command, reads the message, author and committer of every commit on the branch. Neither sees a branch or tag that is pushed without a pull request.
 
 ## Source
 - Session: 2026-12-22, the owner's decision to rewrite the history

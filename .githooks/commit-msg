@@ -1,0 +1,3 @@
+#!/bin/sh
+# Refuses a commit whose message holds a credential. `npm install` in a clone switches this on.
+exec node "$(git rev-parse --show-toplevel)/scripts/commit-messages.mjs" "$1"
