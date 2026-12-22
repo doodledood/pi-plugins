@@ -18,6 +18,7 @@ const {
   appendJsonlRolling,
   compareSlackTs,
   computeTickDeadlineMs,
+  extractSlackPaginationCursor,
   hasConfiguredTriageModel,
   isBotAuthoredText,
   isRobotPrefixed,
@@ -48,6 +49,7 @@ const REACTION_USER_BARE_RE = /^(?:<@)?([UWB][A-Z0-9_]+)(?:\|([^>]+))?>?$/;
 const MAX_RECENT_SKIPS = 20;
 const ERROR_ALERT_THRESHOLD = 2;
 const SLACK_POLL_CONCURRENCY = 5;
+const MAX_THREAD_PAGES = 10;
 const WATCH_POLL_RESERVE_MS = 35_000;
 const MIN_PREFILTER_BUDGET_MS = MIN_FAIR_SHARE_MS;
 export { TRANSPORT_BACKOFF_STEPS_MS, TRANSPORT_DEFER_MAX_AGE_MS };
@@ -406,6 +408,25 @@ export function extractWatchMessages(raw, kind) {
   return { text, parsed, newest };
 }
 
+function extractWatchPages(rawPages, kind) {
+  if (!Array.isArray(rawPages) || rawPages.length <= 1) {
+    return extractWatchMessages(Array.isArray(rawPages) ? rawPages[0] : rawPages, kind);
+  }
+  const texts = [];
+  const byTs = new Map();
+  let newest = "";
+  for (const pageRaw of rawPages) {
+    const one = extractWatchMessages(pageRaw, kind);
+    if (one.text.trim()) texts.push(one.text.trim());
+    if (one.newest && (!newest || compareSlackTs(one.newest, newest) > 0)) newest = one.newest;
+    for (const m of one.parsed) {
+      if (m.ts && !byTs.has(m.ts)) byTs.set(m.ts, m);
+    }
+  }
+  const parsed = [...byTs.values()].sort((a, b) => compareSlackTs(a.ts, b.ts));
+  return { text: texts.join("\n\n"), parsed, newest };
+}
+
 export function buildWatchPreFilterPrompt(updates, config = {}) {
   const ownerName = config.ownerName || "the owner";
   const sysPrompt = [
@@ -665,7 +686,37 @@ export async function run(ctx, deps = {}) {
 
     const toolName = target.kind === "thread" ? "slack_read_thread" : "slack_read_channel";
     try {
-      const raw = await ctx.mcp.call(toolName, args, "slack");
+      let raw;
+      let rawPages = null;
+      let truncated = false;
+      if (target.kind === "thread") {
+        const pages = [];
+        let cursor = "";
+        const seenCursors = new Set();
+        for (let page = 0; page < MAX_THREAD_PAGES; page++) {
+          const pageRaw = await ctx.mcp.call(
+            toolName,
+            cursor ? { ...args, cursor } : args,
+            "slack",
+          );
+          pages.push(pageRaw);
+          const nextCursor = extractSlackPaginationCursor(pageRaw);
+          if (!nextCursor || seenCursors.has(nextCursor)) {
+            truncated = false;
+            break;
+          }
+          if (page + 1 >= MAX_THREAD_PAGES) {
+            truncated = true;
+            break;
+          }
+          seenCursors.add(nextCursor);
+          cursor = nextCursor;
+        }
+        raw = pages[0];
+        rawPages = pages;
+      } else {
+        raw = await ctx.mcp.call(toolName, args, "slack");
+      }
       const rawReactions = rxConfig
         ? await ctx.mcp.call(
             "slack_get_reactions",
@@ -673,7 +724,7 @@ export async function run(ctx, deps = {}) {
             "slack",
           )
         : null;
-      return { ok: true, watch: w, target, rxConfig, id, prev, raw, rawReactions };
+      return { ok: true, watch: w, target, rxConfig, id, prev, raw, rawPages, truncated, rawReactions };
     } catch (err) {
       if (ctx.signal?.aborted || isMcpTransportError(err)) throw err;
       return { ok: false, watch: w, target, rxConfig, id, prev, err };
@@ -743,13 +794,20 @@ export async function run(ctx, deps = {}) {
       continue;
     }
     succeededCount++;
-    const { text, parsed, newest } = extractWatchMessages(item.raw, target.kind);
+    const { text, parsed, newest } = item.rawPages
+      ? extractWatchPages(item.rawPages, target.kind)
+      : extractWatchMessages(item.raw, target.kind);
 
     let msgBody = "";
     let latestTs = prev;
     if (!prev) {
       // Cold baseline: record latest existing ts without replaying history unless emitExisting is true.
-      const baseline = newest || `${Math.floor(nowMs / 1000)}.000000`;
+      // If a huge thread hit MAX_THREAD_PAGES without reaching the end, clamp to nowMs so unreached history is never replayed.
+      const nowSecTs = `${Math.floor(nowMs / 1000)}.000000`;
+      const baseline =
+        item.truncated && (!newest || compareSlackTs(nowSecTs, newest) > 0)
+          ? nowSecTs
+          : newest || nowSecTs;
       nextCursors[id] = baseline;
       latestTs = baseline;
       if (w.emitExisting && text.trim()) {

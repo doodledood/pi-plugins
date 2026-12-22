@@ -96,6 +96,31 @@ export const isBotAuthoredMessage = isBotAuthoredText;
 export const parseSelfDmChannelMessages = parseChannelMessages;
 export const matchWakePhrase = parseOwnerWakePhrase;
 
+export function isoToSlackTs(iso) {
+  if (!iso || typeof iso !== "string") return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const sec = Math.floor(ms / 1000);
+  const micros = Math.floor((ms % 1000) * 1000);
+  return `${sec}.${String(micros).padStart(6, "0")}`;
+}
+
+export function computePinnedColdSeedTs({ threadTs = "", messages = [], surfacedAt = "" } = {}) {
+  let latestBotTs = "";
+  for (const m of messages) {
+    if (!m?.ts || !isBotAuthoredText(m.text)) continue;
+    if (!latestBotTs || compareSlackTs(m.ts, latestBotTs) > 0) latestBotTs = m.ts;
+  }
+  if (latestBotTs) {
+    return threadTs && compareSlackTs(threadTs, latestBotTs) > 0 ? threadTs : latestBotTs;
+  }
+  const surfacedTs = isoToSlackTs(surfacedAt);
+  if (surfacedTs) {
+    return threadTs && compareSlackTs(threadTs, surfacedTs) > 0 ? threadTs : surfacedTs;
+  }
+  return threadTs || "";
+}
+
 export function parseStandaloneOwnerCommand(rawText) {
   const original = String(rawText || "").trim();
   if (!original || isBotAuthoredText(original)) return null;
@@ -601,7 +626,7 @@ export async function run(ctx, deps = {}) {
           attributed: true,
           pinned: true,
           decisionId: p.decisionId,
-          lastTs: p.threadTs,
+          lastTs: "",
           replyCount: 0,
           threadLatest: "",
           createdAtMs: nowMs,
@@ -988,7 +1013,8 @@ export async function run(ctx, deps = {}) {
 
     // 2. Prefix-free follow-ups inside active & pinned decision threads (paginated, deliver-before-advance)
     for (const [threadTs, info] of Object.entries(state.activeThreads)) {
-      const isPinned = pinnedByTs.has(threadTs);
+      const pinnedInfo = pinnedByTs.get(threadTs) || null;
+      const isPinned = Boolean(pinnedInfo);
       const expiresAtMs = Number(info.expiresAtMs || Number(info.updatedAtMs || 0) + (info.kind === "bot_post" ? botPostTtlMs : userThreadTtlMs));
       if (!isPinned && nowMs >= expiresAtMs) {
         delete state.activeThreads[threadTs];
@@ -996,16 +1022,26 @@ export async function run(ctx, deps = {}) {
       }
 
       const root = rootByTs.get(threadTs);
-      if (root && root.threadReplyCount === Number(info.replyCount || 0) && (root.threadLatest || "") === (info.threadLatest || "")) continue;
+      if (root && root.threadReplyCount === Number(info.replyCount || 0) && (root.threadLatest || "") === (info.threadLatest || "")) {
+        if (!info.lastTs && root.threadReplyCount === 0) info.lastTs = threadTs;
+        continue;
+      }
       if (!root && !isPinned && nowMs - Number(info.lastScrolledPollMs || 0) < 180_000) continue;
 
       try {
         const tMsgs = await fetchThreadMessagesPaginated(ctx.mcp, channelId, threadTs);
+        const effectiveLastTs = info.lastTs
+          ? info.lastTs
+          : computePinnedColdSeedTs({
+              threadTs,
+              messages: tMsgs,
+              surfacedAt: pinnedInfo?.surfacedAt || "",
+            });
         const newOwnerReplies = [];
-        let newestTs = info.lastTs || threadTs;
+        let newestTs = effectiveLastTs || threadTs;
         for (const r of tMsgs.filter((m) => !m.isParent)) {
           if (compareSlackTs(r.ts, newestTs) > 0) newestTs = r.ts;
-          if (compareSlackTs(r.ts, info.lastTs || threadTs) <= 0 || r.senderId !== ownerId || isBotAuthoredText(r.text)) continue;
+          if (compareSlackTs(r.ts, effectiveLastTs || threadTs) <= 0 || r.senderId !== ownerId || isBotAuthoredText(r.text)) continue;
           newOwnerReplies.push(r);
         }
 

@@ -7480,3 +7480,167 @@ test("decisions register + slack-self-dm CEO console durability: 96h pinned deci
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("pinned decision cold-seeding & slack-watch paginated thread cold-seeding never replay pre-existing history", async () => {
+  const { getOpenPinnedThreads, markSurfaced, upsertDecision } = await import(
+    new URL("../packages/extensions/bots/templates/decisions.mjs", import.meta.url).href
+  );
+  const dir = mkdtempSync(join(tmpdir(), "pi-cold-seed-replay-"));
+  try {
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    mkdirSync(join(dir, "chief-of-staff"), { recursive: true });
+    mkdirSync(join(dir, "billing"), { recursive: true });
+    writeFileSync(join(dir, "chief-of-staff", "bot.json"), JSON.stringify({ id: "chief-of-staff", name: "CoS", role: "General" }));
+    writeFileSync(join(dir, "billing", "bot.json"), JSON.stringify({ id: "billing", name: "Billing", role: "Billing" }));
+    writeFileSync(join(dir, "billing", ".lock"), JSON.stringify({ pid: process.pid }));
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "U111",
+        ownerName: "Owner",
+        selfDmChannelId: "D111",
+        workspaceUrl: "https://example.slack.com",
+        defaultBotId: "chief-of-staff",
+        selfDmMinPollIntervalMs: 0,
+        triage: { enabled: false },
+      }),
+    );
+
+    const emitted = [];
+    const sentToBots = [];
+    const channelPayload = JSON.stringify({
+      messages: "Channel: DM (D111)\n\n=== Message from Owner (U111) at 08:00 ===\nMessage TS: 1797926522.849919\n> init",
+    });
+    const threadPayloads = {};
+
+    const makeCtx = (nowMs) => ({
+      botsRoot: dir,
+      bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+      state: {},
+      saveState: async () => {},
+      emit: (m) => emitted.push(m),
+      sendToBot: (botId, message) => {
+        sentToBots.push({ botId, message });
+        return { botId, active: true };
+      },
+      listBots: () => [
+        { id: "chief-of-staff", name: "CoS", role: "General", active: true },
+        { id: "billing", name: "Billing", role: "Billing", active: true },
+      ],
+      now: () => nowMs,
+      mcp: {
+        async call(tool, args) {
+          if (tool === "slack_read_channel") return channelPayload;
+          if (tool === "slack_read_thread") return threadPayloads[args.message_ts] || "";
+          return "";
+        },
+      },
+    });
+
+    const tBase = 1797926530 * 1000;
+    await runSelfDm(makeCtx(tBase));
+
+    // Case A: brand-new Decision Card thread T0, human replies at T0 + 5s -> DELIVERED
+    const caseAT0 = "1797926600.000001";
+    const caseAReply = "1797926605.000001";
+    const decA = upsertDecision(dir, { ownerBot: "billing", title: "New Decision Card A", dedupeKey: "case-a" }, tBase + 60_000).decision;
+    assert.equal(decA.surfacedAt, null);
+    const surfA = markSurfaced(dir, decA.id, { slackThreadTs: caseAT0, nowMs: tBase + 72_000 });
+    assert.equal(surfA.surfacedAt, new Date(tBase + 72_000).toISOString());
+    threadPayloads[caseAT0] = JSON.stringify({
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: 08:03\nMessage TS: ${caseAT0}\n> 🤖 [billing] *Decision: New Decision Card A*\n\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\nFrom: Owner (U111)\nTime: 08:03\nMessage TS: ${caseAReply}\n> Option A`,
+    });
+
+    // Case B: existing thread T0 -> old human T1..T2 -> bot reply T3, pinned AFTER T3 -> NOT replayed; seeds cleanly to T3
+    const caseBT0 = "1797840758.674969";
+    const caseBT1 = "1797843027.000001";
+    const caseBT2 = "1797843373.000001";
+    const caseBT3 = "1797861587.201199";
+    const decB = upsertDecision(dir, { ownerBot: "billing", title: "Pinned onto existing thread B", dedupeKey: "case-b" }, tBase).decision;
+    markSurfaced(dir, decB.id, { slackThreadTs: caseBT0, nowMs: tBase + 10_000 });
+    threadPayloads[caseBT0] = JSON.stringify({
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: yesterday 08:12\nMessage TS: ${caseBT0}\n> 🤖 [billing] Earlier thread\n\n=== THREAD REPLIES (3 total) ===\n\n--- Reply 1 of 3 ---\nFrom: Owner (U111)\nTime: yesterday 08:50\nMessage TS: ${caseBT1}\n> old human message 1\n\n--- Reply 2 of 3 ---\nFrom: Owner (U111)\nTime: yesterday 08:56\nMessage TS: ${caseBT2}\n> old human message 2\n\n--- Reply 3 of 3 ---\nFrom: Owner (U111)\nTime: yesterday 14:00\nMessage TS: ${caseBT3}\n> 🤖 [billing] Status update`,
+    });
+
+    // Case D: existing human-only thread (no bot message) pinned at surfacedAt -> falls back to surfacedAt
+    const caseDT0 = "1797840100.000001";
+    const caseDT1 = "1797840200.000001";
+    const decD = upsertDecision(dir, { ownerBot: "billing", title: "Human-only thread D", dedupeKey: "case-d" }, tBase).decision;
+    markSurfaced(dir, decD.id, { slackThreadTs: caseDT0, nowMs: tBase + 10_000 });
+    threadPayloads[caseDT0] = JSON.stringify({
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: yesterday 08:01\nMessage TS: ${caseDT0}\n> hey billing check something\n\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\nFrom: Owner (U111)\nTime: yesterday 08:03\nMessage TS: ${caseDT1}\n> old human note`,
+    });
+
+    const pinned = getOpenPinnedThreads(dir);
+    assert.ok(pinned.every((p) => typeof p.surfacedAt === "string" && p.surfacedAt.length > 0));
+
+    await runSelfDm(makeCtx(tBase + 80_000));
+    assert.equal(emitted.length, 0);
+    assert.equal(sentToBots.length, 1, "only Case A new reply should deliver on cold seed");
+    assert.match(sentToBots[0].message, /Option A/);
+
+    const stAfterSeed = JSON.parse(readFileSync(join(dir, "_shared", "state", "slack-self-dm-state.json"), "utf8"));
+    assert.equal(stAfterSeed.activeThreads[caseAT0].lastTs, caseAReply);
+    assert.equal(stAfterSeed.activeThreads[caseBT0].lastTs, caseBT3);
+    assert.equal(stAfterSeed.activeThreads[caseDT0].lastTs, "1797926540.000000");
+
+    // Case C: after seeding, human replies at T4 > T3 -> DELIVERED!
+    const caseCT4 = "1797926700.000001";
+    threadPayloads[caseBT0] = JSON.stringify({
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: yesterday 08:12\nMessage TS: ${caseBT0}\n> 🤖 [billing] Earlier thread\n\n=== THREAD REPLIES (4 total) ===\n\n--- Reply 1 of 4 ---\nFrom: Owner (U111)\nTime: yesterday 08:50\nMessage TS: ${caseBT1}\n> old human message 1\n\n--- Reply 2 of 4 ---\nFrom: Owner (U111)\nTime: yesterday 08:56\nMessage TS: ${caseBT2}\n> old human message 2\n\n--- Reply 3 of 4 ---\nFrom: Owner (U111)\nTime: yesterday 14:00\nMessage TS: ${caseBT3}\n> 🤖 [billing] Status update\n\n--- Reply 4 of 4 ---\nFrom: Owner (U111)\nTime: today 08:05\nMessage TS: ${caseCT4}\n> approved`,
+    });
+    await runSelfDm(makeCtx(tBase + 180_000));
+    assert.equal(sentToBots.length, 2);
+    const wroteBody = sentToBots[1].message.split("**Owner wrote:**\n")[1]?.split("\n\n**Recent thread context:**")[0] || "";
+    assert.equal(wroteBody, "approved");
+
+    // Sibling check: slack-watch cold-seeding onto an existing paginated thread (>30 replies)
+    const watchThreadTs = "1797840000.000001";
+    writeFileSync(
+      join(dir, "billing", "slack-watches.json"),
+      JSON.stringify([
+        {
+          id: "paginated-thread",
+          kind: "thread",
+          channel_id: "C123",
+          thread_ts: watchThreadTs,
+          until: "Done",
+          expiresAt: "2026-12-28T20:00:00Z",
+        },
+      ]),
+    );
+    const watchEmitted = [];
+    let watchState = {};
+    const p1 = {
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Alice (U_A)\nTime: 08:00\nMessage TS: ${watchThreadTs}\n> root\n\n=== THREAD REPLIES (35 total) ===\n\n--- Reply 30 of 35 ---\nFrom: Bob (U_B)\nTime: 08:30\nMessage TS: 1797841800.000001\n> old reply 30`,
+      pagination_info: "To view the next page, use cursor: `cur_p2`",
+    };
+    const p2 = {
+      messages: `=== THREAD PARENT MESSAGE ===\nFrom: Alice (U_A)\nTime: 08:00\nMessage TS: ${watchThreadTs}\n> root\n\n=== THREAD REPLIES (35 total) ===\n\n--- Reply 35 of 35 ---\nFrom: Carol (U_C)\nTime: 08:35\nMessage TS: 1797842100.000001\n> old reply 35`,
+      pagination_info: "No more messages.",
+    };
+    const watchCtx = {
+      botsRoot: dir,
+      bot: { id: "billing", dir: join(dir, "billing") },
+      get state() { return watchState; },
+      async saveState(s) { watchState = s; },
+      emit: (m) => watchEmitted.push(m),
+      now: () => 1797845000 * 1000,
+      mcp: {
+        async call(_tool, args) {
+          if (args.oldest === "1797841800.000001") return p2;
+          if (args.oldest === "1797842100.000001") return { messages: `=== THREAD PARENT MESSAGE ===\nFrom: Alice (U_A)\nTime: 08:00\nMessage TS: ${watchThreadTs}\n> root\n\n=== THREAD REPLIES (35 total) ===` };
+          if (args.cursor === "cur_p2") return p2;
+          return p1;
+        },
+      },
+    };
+    await runSlackWatch(watchCtx);
+    assert.equal(watchEmitted.length, 0);
+    assert.equal(watchState.cursors["paginated-thread"], "1797842100.000001");
+    await runSlackWatch(watchCtx);
+    assert.equal(watchEmitted.length, 0, "must not replay old paginated replies on Tick 2");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
