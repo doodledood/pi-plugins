@@ -1,4 +1,4 @@
-// simple-statusline.ts — local custom Pi footer for Aviram.
+// simple-statusline.ts — ambient custom Pi footer.
 // Design goal: ambient, low-hierarchy footer. No emoji, no tool activity.
 // Left side is quiet location context, π marker included: the working line above
 // the editor already says pi is busy, so the footer does not say it again.

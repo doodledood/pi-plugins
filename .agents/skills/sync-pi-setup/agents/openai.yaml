@@ -1,0 +1,5 @@
+interface:
+  display_name: "Sync Pi setup"
+  short_description: "Refresh setup templates from local Pi config"
+policy:
+  allow_implicit_invocation: false

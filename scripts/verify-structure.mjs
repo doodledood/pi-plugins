@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readlinkSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { findHardcodedSlackIds, isRuntimeStateName, validateEmbeddedConventions, validateLocalSettings } from "./verify-structure-helpers.mjs";
+import { parsePrivateTerms, redact, scanRepository } from "./private-content.mjs";
+import { findHardcodedSlackIds, isPersonOnlySkill, isRuntimeStateName, validateEmbeddedConventions, validateLocalSettings } from "./verify-structure-helpers.mjs";
 
 const root = process.cwd();
 const errors = [];
@@ -266,7 +267,7 @@ for (const file of agentCompanions) {
   if (!syncSkill.includes(file)) errors.push(`sync-pi-setup: missing companion ${file}`);
 }
 if (existsSync(setupConventions) && !readFileSync(setupConventions, "utf8").startsWith("# Coding Conventions\n")) {
-  errors.push("setup/CODING_CONVENTIONS.md: must open with '# Coding Conventions' — repo syncs anchor on that title");
+  errors.push("setup/CODING_CONVENTIONS.md: must open with '# Coding Conventions' — repositories that adopt this file merge it in under that title");
 }
 // This repo's own AGENTS.md embeds the conventions as a section; a hand-kept copy drifts.
 // Holds docs/adr/20261108-embed-the-coding-conventions-in-the-root-agents-md.md.
@@ -386,6 +387,19 @@ if (existsSync(botTemplatesDir)) {
     }
   }
 }
+// Holds docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md: a skill that
+// copies between a machine and this repository starts only when a person names it. Claude Code and Pi
+// read the first mark, Codex the second.
+const manualSkills = ["sync-bots-setup", "sync-pi-setup"];
+for (const name of manualSkills) {
+  const read = (...parts) => {
+    const path = join(root, ".agents", "skills", name, ...parts);
+    return existsSync(path) ? readFileSync(path, "utf8") : "";
+  };
+  if (!isPersonOnlySkill({ skillText: read("SKILL.md"), codexText: read("agents", "openai.yaml") })) {
+    errors.push(`.agents/skills/${name}: must be started by a person only: disable-model-invocation: true in SKILL.md's front matter, and allow_implicit_invocation: false in agents/openai.yaml for Codex`);
+  }
+}
 for (const name of expectedSkills) {
   mustExist(join(root, ".agents", "skills", name, "SKILL.md"));
   const claudeSkillPath = join(root, ".claude", "skills", name);
@@ -429,32 +443,17 @@ for (const contract of recordTypeContracts) {
   }
 }
 
-// Holds docs/adr/20260811-keep-workplace-material-out-by-a-structure-scan.md.
-// Employer-specific material belongs in the local install, never in this repo. This is
-// published, and a term naming a workplace cannot be unpublished once pushed. A scan is
-// what keeps it out; the rule "don't commit work material" already let a stale test
-// fixture and a bot-specific PR rule through. This file is exempt because it has to
-// contain the terms to look for them.
-const employerTerms = ["lemonade", "lmnd", "lmcp", "cxllm", "devctx", "fibery", "arnica", "pi-nexus", "viber-orchestrate"];
-const employerScanExempt = new Set([join(root, "scripts", "verify-structure.mjs")]);
-for (const path of walkFiles(
-  root,
-  (p) => /\.(md|json|mjs|js|ts|tsx|yml|yaml|txt|html|py|sh)$/.test(p) && !employerScanExempt.has(p),
-)) {
-  const lines = readFileSync(path, "utf8").split("\n");
-  for (const term of employerTerms) {
-    const index = lines.findIndex((line) => line.toLowerCase().includes(term));
-    if (index === -1) continue;
-    errors.push(
-      `${path.slice(root.length + 1)}:${index + 1}: employer-specific term "${term}" — keep workplace material in the local install, not in this repo`,
-    );
-  }
-}
+// Holds docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md and what
+// still stands of docs/adr/20260811-keep-workplace-material-out-by-a-structure-scan.md: a file here
+// is published, and a private name cannot be unpublished once pushed.
+const privateTerms = parsePrivateTerms(process.env.PRIVATE_TERMS);
+errors.push(...scanRepository(root, { privateTerms, required: process.env.PRIVATE_TERMS_REQUIRED === "true" }));
 
 ensureNoForbiddenNames();
 
 if (errors.length) {
-  console.error(errors.join("\n"));
+  console.error(redact(errors.join("\n"), privateTerms)); // CI logs are public
   process.exit(1);
 }
 console.log(`structure ok: ${expectedExtensions.length} extensions, ${expectedSkills.length} project skill, ${expectedThemes.length} theme, ${expectedSetupAgents.length} setup agent, ${expectedSetupSkills.length} setup skill`);
+console.log(privateTerms.length > 0 ? `private terms: ${privateTerms.length} checked` : "private terms: not checked (PRIVATE_TERMS is not set)");

@@ -1,0 +1,5 @@
+interface:
+  display_name: "Sync bots setup"
+  short_description: "Two-way sync of bot templates with a local fleet"
+policy:
+  allow_implicit_invocation: false

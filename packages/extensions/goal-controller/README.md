@@ -30,7 +30,7 @@ From the Git repo with a package filter, add this to `~/.pi/agent/settings.json`
 
 ## Configuration
 
-See `config/` for a safe example config. The package defaults both checker model and thinking to `inherit`. Aviram's portable setup adds a separate, setup-specific [`goal-controller.config.json`](../../../setup/configs/goal-controller.config.json) that pins its checker to `openai/gpt-5.6-luna` at `high`; installing this package alone does not apply that override.
+See `config/` for a safe example config. The package defaults both checker model and thinking to `inherit`. This repository's portable setup adds a separate, setup-specific [`goal-controller.config.json`](../../../setup/configs/goal-controller.config.json) that pins its checker to `openai/gpt-6-luna` at `medium`; installing this package alone does not apply that override.
 
 ## Original extension notes
 
@@ -40,7 +40,7 @@ Local Pi extension for long-running goals with **checker-only completion**.
 
 ## What this replaces
 
-This extension replaces `@narumitw/pi-goal` for this machine. The old package exposed a model-callable `goal_complete` tool, which let the same worker model doing the task mark the goal complete. `goal-controller` keeps goal start model-callable, but completion is controlled only by an independent checker subprocess run by the extension.
+This extension replaces `@narumitw/pi-goal`. That package exposed a model-callable `goal_complete` tool, which let the same worker model doing the task mark the goal complete. `goal-controller` keeps goal start model-callable, but completion is controlled only by an independent checker subprocess run by the extension.
 
 ## Commands
 
@@ -293,13 +293,13 @@ or restart Pi.
 
 ## Rollback
 
-The old package was removed from `~/.pi/agent/settings.json`:
+To go back to `@narumitw/pi-goal`, add its entry to `packages` in `~/.pi/agent/settings.json`:
 
 ```json
 "npm:@narumitw/pi-goal"
 ```
 
-To roll back, add that package entry back to `packages`, remove or disable this `goal-controller` extension directory, then reload/restart Pi.
+Then remove or disable this `goal-controller` extension directory, then reload/restart Pi.
 
 ## Current limitations
 

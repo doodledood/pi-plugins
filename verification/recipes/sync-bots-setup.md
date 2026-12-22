@@ -10,10 +10,16 @@ The project skill that performs privacy-safe two-way sync between the owner's lo
 
 ## How a user reaches it
 
-- Asking an agent in this repository to run `sync-bots-setup` (in `both`, `to-repo`, `to-local`, or
-  `dry-run` mode).
+- Naming the skill in an agent session in this repository, such as `/sync-bots-setup dry-run` (modes
+  `both`, `to-repo`, `to-local` and `dry-run`). An agent cannot choose it on its own.
 
 ## Scenarios
 
-None yet: a scenario would start an agent session against a live local bot fleet, and the first
-change to the skill that needs it adds one, marked ask-first.
+### structure
+Run: `node scripts/verify-structure.mjs`
+Proves: the skill is marked user-only for Claude Code, Pi and Codex.
+
+## Gotchas
+
+- No scenario runs a sync: it would start an agent session against a live local bot fleet. The first
+  change that needs one adds it, marked ask-first.

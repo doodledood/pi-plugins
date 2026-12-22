@@ -10,7 +10,7 @@ slack-companion
 The user ruled the constraints: no webhooks and no Slack bot; a deterministic read loop that runs until stopped and spends no model tokens; and tool names that are configurable, with the owner's as defaults, so the package works in other setups. An agent chose the mechanism. The owner did not review this record's text.
 
 ## Context
-A local Pi session has no public endpoint for Slack's Events API, and creating a Slack app for Socket Mode means a second identity and, in many workspaces, an admin approval. The owner reaches Slack through an MCP server (Slack's official server, behind a company gateway) used through pi-mcp-adapter.
+A local Pi session has no public endpoint for Slack's Events API, and creating a Slack app for Socket Mode means a second identity and, in many workspaces, an admin approval. The owner reaches Slack through an MCP server (Slack's official server) used through pi-mcp-adapter.
 
 Pi lets extension code call another tool only inside a tool's own execution, and Pi's built-in MCP support exposes no way for code to call its tools. pi-mcp-adapter documents a runtime tool-call event, `pi-mcp-adapter:runtime-tool-call:v1`, for exactly this. Slack applies its Web API limits to MCP calls: thread and history reads allow 50 or more calls a minute, while search is limited per user and is unsuitable for polling. The official server returns messages as formatted text, not JSON; its detailed format carries each message's id and author, and every message sent through it ends with a "Sent using" footer naming the app.
 

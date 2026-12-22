@@ -11,7 +11,7 @@ and the Ticket store config.
 ## How a user reaches it
 
 - Every session reads `AGENTS.md` (also `CLAUDE.md`), `NORTH_STAR.md` and `CONTEXT.md` at start.
-- Syncing `setup/CODING_CONVENTIONS.md`, after which `node scripts/embed-conventions.mjs`
+- Editing `setup/CODING_CONVENTIONS.md`, after which `node scripts/embed-conventions.mjs`
   regenerates the conventions section `AGENTS.md` embeds.
 - Writing a decision record, which rebuilds `docs/adr/README.md` and the North Star's strategy list
   (`node scripts/adr-index.mjs`).

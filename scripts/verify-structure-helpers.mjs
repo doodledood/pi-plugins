@@ -118,3 +118,9 @@ export function findHardcodedSlackIds(text) {
   }
   return hits;
 }
+
+/** Whether both marks that stop an agent from choosing a skill are set: one in SKILL.md's front matter, one in Codex's policy file. */
+export function isPersonOnlySkill({ skillText, codexText }) {
+  const frontMatter = /^---\n([\s\S]*?)\n---\n/.exec(skillText)?.[1] ?? "";
+  return /^disable-model-invocation: true$/m.test(frontMatter) && /^policy:\n {2}allow_implicit_invocation: false$/m.test(codexText);
+}

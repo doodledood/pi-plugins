@@ -27,8 +27,8 @@ In the way: making a tuned Pi setup — its extensions, themes, configuration an
 In the way: Pi's stock behavior leaves daily agent work with friction the owner meets, such as cache breaks, unattended goals, supervision of parallel sessions and noisy tool output.
 — hypothesis: most of the history is extensions addressing the owner's own daily work; the README does not state this as the purpose. 2026-10
 
-For: the owner, running Pi daily across several machines; and Pi users who install one extension or theme from this repository on its own.
-— ruled: the owner — resources here are built to work in other people's Pi setups, not only in his ("it should work in other setups as well, that's my point"); record: Rule that this repository is also for Pi users beyond the owner. 2026-11
+For: the owner, running Pi daily across several machines; Pi users who install one extension or theme from this repository on its own; and people who seed their own setup from it.
+— ruled: the owner — resources here are built to work in other people's Pi setups, not only in his ("it should work in other setups as well, that's my point"), and the setup is a general-purpose version others seed from; records: Rule that this repository is also for Pi users beyond the owner, Keep this repository a general seed that nothing copies into automatically. 2026-12
 
 Not for: nobody is named.
 — empty: no artifact excludes anyone. What would fill it: the owner naming whom this setup is deliberately not built for. 2026-10
@@ -42,8 +42,8 @@ Where the project is headed has not been stated.
 
 - Every shareable resource stays individually installable: one package per extension or theme, never a bundle that must be taken whole.
   — hypothesis: stated as a standing repository rule in AGENTS.md and checked by `scripts/verify-structure.mjs`; not yet confirmed by the owner as held against evidence. 2026-10
-- Nothing private is published: no live Pi state, credentials, session logs or workplace material enters the repository.
-  — hypothesis: stated in AGENTS.md and checked by `scripts/verify-structure.mjs` (forbidden state files and employer terms); not yet confirmed by the owner as held against evidence. 2026-10
+- Nothing private is published: no live Pi state, credentials, session logs, workplace material, or rule or detail true only of the owner enters the repository, and nothing copies agent rules into it automatically.
+  — ruled: the owner; record: Keep this repository a general seed that nothing copies into automatically. 2026-12
 
 ## How we know
 
@@ -54,7 +54,7 @@ Where the project is headed has not been stated.
 
 ## What this rests on
 
-- An agent given this repository can bring a machine to the owner's setup safely, preserving local values and secrets.
+- An agent given this repository can bring a machine to this setup safely, preserving local values and secrets.
   — hypothesis: the README's whole replication workflow rests on it; no recorded run on a second machine is cited. 2026-10
 
 ## Open

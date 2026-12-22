@@ -7,7 +7,7 @@ Accepted
 cache-optimization
 
 ## Context
-A forensic pass over 14 days of Pi session files (~$4,700 spend, 1,359 sessions; investigation log `~/.manifest-dev/logs/figure-out-log-20260706-133500.md`) attributed ~$609 of modeled avoidable waste to named prompt-cache break mechanisms:
+A forensic pass over 14 days of Pi session files (investigation log `~/.manifest-dev/logs/figure-out-log-20260706-133500.md`) attributed about 13% of the spend, modeled as avoidable waste, to named prompt-cache break mechanisms:
 
 - Pi places exactly three Anthropic `cache_control` breakpoints — last tool, system block, last user message (`pi-ai` `anthropic-messages.js`). Anthropic allows four, its cache lookup walks at most **20 content blocks** backward per breakpoint, and its 5-minute TTL refreshes free on every read (Anthropic prompt-caching docs).
 - **>20-block bursts** (subagent notification floods, parallel tool turns) push the previous cache write out of the lookback window: the whole message history re-bills as a cache write (observed: read 36k of 568k, ~$6/hit at 500k contexts).
