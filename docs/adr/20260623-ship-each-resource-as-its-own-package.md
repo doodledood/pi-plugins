@@ -33,5 +33,5 @@ _Not recovered._
 `scripts/verify-structure.mjs` — fails when an expected extension or theme lacks its package, README or entry file, or when the root manifest, setup templates or docs name a different set of resources.
 
 ## Source
-- Retroactive — reconstructed from the bootstrap commit bca7321 (2026-06-23), the repository guidance in `AGENTS.md` ("Keep every shareable resource individually installable … so Git package filters can select individual resources") and `scripts/verify-structure.mjs`.
+- Retroactive — reconstructed from the bootstrap commit (2026-06-23), the repository guidance in `AGENTS.md` ("Keep every shareable resource individually installable … so Git package filters can select individual resources") and `scripts/verify-structure.mjs`.
 - Session: (no session — captured post-hoc)

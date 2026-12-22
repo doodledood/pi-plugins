@@ -7,12 +7,12 @@ Accepted
 goal-controller
 
 ## Context
-The goal checker runs `pi --mode json` as a subprocess and reads its verdict from the JSONL event stream. A run of hardening commits (`6c70665` through `e8e5cd7`) made the controller schema-check every record in that stream: every known event type, every message role, every assistant content block and usage field, every session-entry type and every streaming sub-event, each against a closed list. Any record outside the list counted as a "malformed recognized event envelope" and failed the whole checker run, which pauses the goal.
+The goal checker runs `pi --mode json` as a subprocess and reads its verdict from the JSONL event stream. A run of hardening commits (2026-07-19) made the controller schema-check every record in that stream: every known event type, every message role, every assistant content block and usage field, every session-entry type and every streaming sub-event, each against a closed list. Any record outside the list counted as a "malformed recognized event envelope" and failed the whole checker run, which pauses the goal.
 
 Pi evolves that stream freely, and each extension broke every goal check until the controller caught up:
 
-- Pi 0.83 added `stopReason: "pending"` to in-flight assistant messages (fixed in `04bcc38`).
-- Pi 0.84 stripped the cumulative snapshot from `message_update` (fixed in `89e039e`).
+- Pi 0.83 added `stopReason: "pending"` to in-flight assistant messages (fixed on 2026-07-30).
+- Pi 0.84 stripped the cumulative snapshot from `message_update` (fixed on 2026-08-06).
 - Pi 0.86/0.87 added a `role: "system"` transcript message on `message_start`, `message_end` and `agent_end`. Every checker run then failed with "3 malformed recognized event envelopes" even though the checker had returned a valid verdict with `stopReason: "stop"`.
 
 The deep checks guarded nothing the verdict depends on. The verdict comes from the text of the last settled assistant `message_end`; the other records are progress, bookkeeping and transcript copies. `advisor-consult` already parses the same stream by reading only the assistant `message_end` and has not broken across these Pi releases.

@@ -200,7 +200,7 @@ test("temporary rules with expiresAt stop matching after expiry, reject invalid 
       {
         id: "opt-in-thread",
         tool: "*slack_send_message",
-        match: '*"thread_ts":"1796201446.670349"*',
+        match: '*"thread_ts":"1700000000.000100"*',
         effect: "allow",
         expiresAt: exp,
         note: "24h thread Q&A opt-in",
@@ -209,7 +209,7 @@ test("temporary rules with expiresAt stop matching after expiry, reject invalid 
     );
 
     const policy = loadEffectivePolicy(store, "ops");
-    const args = { channel_id: "C0CNPRALM26", thread_ts: "1796201446.670349", message: "🤖 answer" };
+    const args = { channel_id: "C0FAKE0001", thread_ts: "1700000000.000100", message: "🤖 answer" };
 
     // Active before expiry -> matches bot allow rule
     assert.equal(
@@ -218,7 +218,7 @@ test("temporary rules with expiresAt stop matching after expiry, reject invalid 
     );
     // Other threads still hit shared ask gate
     assert.equal(
-      evaluatePolicy(policy, ["mcp:slack/slack_send_message"], { channel_id: "C0CNPRALM26", thread_ts: "9999999999.000000" }, t0 + 60_000).effect,
+      evaluatePolicy(policy, ["mcp:slack/slack_send_message"], { channel_id: "C0FAKE0001", thread_ts: "9999999999.000000" }, t0 + 60_000).effect,
       "ask",
     );
     // Past expiry -> falls through to shared ask gate!

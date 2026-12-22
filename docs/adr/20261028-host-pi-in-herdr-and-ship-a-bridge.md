@@ -12,7 +12,7 @@ An agent, under the owner's explicit delegation of the host choice ("dont really
 ## Context
 The owner runs many Pi sessions at once and wants to see each one's live status, switch into any of them by keyboard or mouse, and have one orchestrator session that can start sessions, read them, answer their questions and steer them. The manifest-dev `/orchestrate` skill must work on the result without setup: it starts each run "by whatever means the host offers", relies on the host to report whether a session is alive, and checks in when a run ends or every ten minutes.
 
-Three earlier attempts in this repo's history failed for this owner: a chat-hub orchestrator, the planned Mission Control layer, and the HQ extension (removed in `ec73fcb`). HQ fell short because work ran headless and could not be entered, because its doctrine, packets and graduation were heavy ceremony, and because sessions had no project identity.
+Three earlier attempts in this repo's history failed for this owner: a chat-hub orchestrator, the planned Mission Control layer, and the HQ extension (removed on 2026-10-22). HQ fell short because work ran headless and could not be entered, because its doctrine, packets and graduation were heavy ceremony, and because sessions had no project identity.
 
 Facts that shape the choice:
 - Inside one Pi process, switching sessions aborts and disposes the session left behind (`dist/core/agent-session-runtime.js`, `teardownCurrent`), so several live sessions need several processes or a custom in-process host.

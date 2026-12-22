@@ -33,5 +33,5 @@ Every Pi install snippet references the Git source on `main` (`git:github.com/do
 partly — `.github/workflows/version-bump-check.yml` fails a pull request that touches `packages/**` without bumping the root version; that snippets reference `@main`, and that Prime Agent snippets stay ref-less, rests on review.
 
 ## Source
-- Retroactive — reconstructed from commit 7d16bb7 (2026-07-06, "docs: track @main for installs instead of pinned release tags"), commit 2251832 (2026-07-23, "chore(ci): remove tag-release workflow; installs track @main, tags no longer auto-published"), commit d1dc160 (2026-08-06, the Prime Agent ref-less policy) and the "Version and install-ref policy" section of `AGENTS.md`.
+- Retroactive — reconstructed from three commits (2026-07-06, "docs: track @main for installs instead of pinned release tags"), (2026-07-23, "chore(ci): remove tag-release workflow; installs track @main, tags no longer auto-published"), (2026-08-06, "docs: document the Prime Agent setup and its ref-less install policy") and the "Version and install-ref policy" section of `AGENTS.md`.
 - Session: (no session — captured post-hoc)

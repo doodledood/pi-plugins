@@ -16,6 +16,7 @@ test("each kind of personal content is reported on its own line", () => {
     [join("Session: /home", "/grace/logs/run.md"), /real home folder/],
     [join("Worktrees live in ~", "/code/.worktrees."), /checkout folder/],
     [join("Read ~/.agents/REPOS", ".md for the merge tier."), /merge rights/],
+    [join('channel_id: "C0', 'B7XQ2MN9"'), /real Slack ID/],
     ["Ada's portable setup.", /names the owner/],
     ["Contact: adalovelace on GitHub.", /names the owner/],
   ];
@@ -36,6 +37,7 @@ test("general text that comes close is left alone", () => {
     "Open ~/codebase or ~/code-samples.",
     "Read ~/.agents/PERSONAL.md when present.",
     "Two repos: api and web, behind one adapter.",
+    'channel: "C0FAKE0001", user: "U0123456789", constant: C0NFIG_VALUE',
   ].join("\n");
   assert.deepEqual(findPrivateContent(text, { holders: ["Ada"], privateTerms: ["acme"] }), []);
 });

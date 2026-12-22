@@ -1,7 +1,8 @@
 // Finds content that belongs to one person, employer or machine rather than to this public,
 // general-purpose repository. scripts/verify-structure.mjs runs it over every file.
-// Holds docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md and
-// docs/adr/20260811-keep-workplace-material-out-by-a-structure-scan.md.
+// Holds docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md,
+// docs/adr/20260811-keep-workplace-material-out-by-a-structure-scan.md and
+// docs/adr/20261222-rewrite-public-history-once-to-remove-private-details.md.
 //
 // Rules a public file can state are patterns here. Names a public file must not state arrive in the
 // PRIVATE_TERMS environment variable, one per line, and are never printed.
@@ -12,6 +13,9 @@ import { join } from "node:path";
 
 /** Home folder names that stand for "some user" in docs and fixtures. */
 const PLACEHOLDER_HOMES = new Set(["Shared", "alice", "example", "me", "name", "owner", "runner", "someone", "tester", "user", "x", "you"]);
+
+/** Marks a Slack ID in a fixture as made up. Real IDs are random letters and digits. */
+const FAKE_SLACK_ID = /FAKE|TEST|OWNER|COLL|OTHR|FORGED|EVIL|CHAN|0123456789/;
 
 const RULES = [
   {
@@ -30,6 +34,11 @@ const RULES = [
   {
     pattern: /\bREPOS\.md\b/g,
     message: "points at one person's merge rights; state the general rule instead",
+  },
+  {
+    pattern: /(?<![A-Za-z0-9_])[CDEGTUW]0[A-Z0-9]{7,11}(?![A-Za-z0-9_])/g,
+    allows: (match) => FAKE_SLACK_ID.test(match[0]),
+    message: "looks like a real Slack ID; use a made-up one such as C0FAKE0001",
   },
 ];
 

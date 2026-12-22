@@ -13,7 +13,7 @@ An agent, with no review of this record. The user asked to move the Fable slot t
 
 Anthropic released `claude-fable-5-2` on 2026-11-09, and Pi 1.5.0's catalog did not carry it, even after `pi update --models`. Every alias in `setup/configs/model-aliases.json` inherits its metadata from Pi's catalog record for its target, so an alias for a missing model has nothing to inherit.
 
-When Fable 5.1 hit the same gap (commit 6c1d3af), its aliases spelled out `api`, `baseUrl`, `reasoning`, `input`, `maxTokens`, `cost` and `compat` themselves. That approach has three faults now:
+When Fable 5.1 hit the same gap (2026-09-02), its aliases spelled out `api`, `baseUrl`, `reasoning`, `input`, `maxTokens`, `cost` and `compat` themselves. That approach has three faults now:
 
 - The alias config has no `promptCache` or `inputLimits`, and Pi warms only cache tiers with a known lifetime, so the most expensive model in the cycle loses cache warming.
 - It also left out `thinkingLevelMap`, which Pi needs before it allows `xhigh` or `max`, and the cycle runs Fable at `max`.
@@ -49,4 +49,4 @@ partly — `scripts/verify-structure.mjs` allows only `models` entries in `setup
 
 ## Source
 - Session: Fable 5.2 switch, 2026-11-09
-- Related: commit 6c1d3af (Fable 5.1 spelled out in the alias)
+- Related: the commit "feat(setup): move the Fable slot to Claude Fable 5.1" (2026-09-02; Fable 5.1 spelled out in the alias)
