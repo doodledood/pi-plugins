@@ -67,22 +67,22 @@ test("supportsNativeMidConvoToolChanges and selectChildToolMode classify provide
     supportsMidConvoSystemMessages: true,
     supportsAdditionalTools: true,
   });
-  const geminiNexus = fakeModel("openai-completions");
+  const geminiGateway = fakeModel("openai-completions");
   const geminiDirect = fakeModel("google-generative-ai");
-  const openaiNexus = fakeModel("openai-responses");
+  const openaiGateway = fakeModel("openai-responses");
 
   assert.equal(supportsNativeMidConvoToolChanges(anthropicNative), true);
   assert.equal(supportsNativeMidConvoToolChanges(openaiDirect), true);
-  assert.equal(supportsNativeMidConvoToolChanges(geminiNexus), false);
+  assert.equal(supportsNativeMidConvoToolChanges(geminiGateway), false);
   assert.equal(supportsNativeMidConvoToolChanges(geminiDirect), false);
-  assert.equal(supportsNativeMidConvoToolChanges(openaiNexus), false);
+  assert.equal(supportsNativeMidConvoToolChanges(openaiGateway), false);
 
   assert.equal(selectChildToolMode(anthropicNative, [dummyTool]), "native-delta");
   assert.equal(selectChildToolMode(openaiDirect, [dummyTool]), "native-delta");
-  assert.equal(selectChildToolMode(geminiNexus, [dummyTool]), "preserve-prefix");
+  assert.equal(selectChildToolMode(geminiGateway, [dummyTool]), "preserve-prefix");
   assert.equal(selectChildToolMode(geminiDirect, [dummyTool]), "preserve-prefix");
-  assert.equal(selectChildToolMode(openaiNexus, [dummyTool]), "preserve-prefix");
-  assert.equal(selectChildToolMode(geminiNexus, []), "native-delta", "no cached prefix exists yet");
+  assert.equal(selectChildToolMode(openaiGateway, [dummyTool]), "preserve-prefix");
+  assert.equal(selectChildToolMode(geminiGateway, []), "native-delta", "no cached prefix exists yet");
 });
 
 function makeNormalizedOptions(overrides: Partial<NormalizedBuildSystemPromptOptions> = {}): NormalizedBuildSystemPromptOptions {
@@ -245,7 +245,7 @@ function makeParentCtx(session: any, cwd: string): ExtensionCommandContext {
 }
 
 // Holds docs/adr/20261207-preserve-parent-prompt-cache-on-btw-fork.md.
-test("real Pi openai-completions (Gemini/Nexus shape): BTW preserves byte-0 tools & system prefix, hard-blocks writes, inlines updates & relays", { timeout: 15_000 }, async () => {
+test("real Pi openai-completions (Gemini gateway shape): BTW preserves byte-0 tools & system prefix, hard-blocks writes, inlines updates & relays", { timeout: 15_000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "btw-wire-oai-"));
   const agentDir = join(dir, "agent");
   const cwd = join(dir, "workspace");
