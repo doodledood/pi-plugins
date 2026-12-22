@@ -793,7 +793,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
   ].join("\n");
 }
 
-async function checkConfirmedBriefDelivery(ctx, { selfDmChannelId, sinceMs }) {
+export async function checkConfirmedBriefDelivery(ctx, { selfDmChannelId, sinceMs }) {
   if (!selfDmChannelId || typeof ctx.mcp?.call !== "function") return { confirmed: false };
   try {
     const raw = await ctx.mcp.call(
@@ -801,14 +801,14 @@ async function checkConfirmedBriefDelivery(ctx, { selfDmChannelId, sinceMs }) {
       { channel_id: selfDmChannelId, limit: 15, response_format: "detailed" },
       "slack",
     );
-    const text = unwrapMcpText(raw);
+    const text = mcpText(raw);
     const blocks = text.split(/(?====\s*Message from\b)/i);
     for (const block of blocks) {
       const tsMatch = /Message TS:\s*(\d+\.\d+)/i.exec(block);
       if (!tsMatch) continue;
       const msgMs = Math.floor(Number.parseFloat(tsMatch[1]) * 1000);
       if (!Number.isFinite(msgMs) || msgMs < sinceMs - 60_000) continue;
-      if (/\*(?:Morning brief|Re-entry index|Re-entry brief)\b/i.test(block)) {
+      if (/(?:🤖|:robot_face:)\s*[*_~]*(?:Morning\s+brief|Re-?entry\s+(?:index|brief))\b/i.test(block)) {
         return { confirmed: true, messageTs: tsMatch[1] };
       }
     }

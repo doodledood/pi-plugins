@@ -21,15 +21,15 @@ const DEFAULT_PING_DEDUPE_WINDOW_MS = 60_000;
 const MAX_DEDUPE_ENTRIES = 100;
 
 const SILENT_HEADER_RE =
-  /^(?:on\s+it\b|(?:✅|:white_check_mark:)\s*(?:done|locked|merged|sent|saved|completed)\b|\*?(?:morning\s+brief|re-?entry\s+(?:brief|index)|index\s+brief|slack\s+digest|fyi|status|progress|update|summary|recap|note)\b(?:\*?\s*[:—–\-]|[\s*]*$)|fleet\s+mode\b|stopped\b|handed\s+off\s+to\b|took\s+over\b|no\s+active\b|multiple\s+active\b)/i;
+  /^(?:on\s+it\b|(?:✅|:white_check_mark:)\s*(?:done|locked|merged|sent|saved|completed)\b|[*_~]*(?:morning\s+brief|re-?entry\s+(?:brief|index)|index\s+brief|slack\s+digest|fyi|status|progress|update|summary|recap|note)\b(?:[*_~]*\s*[:—–\-]|[\s*_~]*$)|fleet\s+mode\b|stopped\b|handed\s+off\s+to\b|took\s+over\b|no\s+active\b|multiple\s+active\b)/i;
 
 const URGENT_EMOJI_RE = /(?:🚨|:rotating_light:)/u;
-const URGENT_HEADER_CI_RE = /^\*?\[?(?:P0|URGENT|CRITICAL|OUTAGE|INCIDENT)\]?\*?(?:\s*[:—–\-|]|$)/i;
-const URGENT_HEADER_CS_RE = /^\*?\[?(?:ERROR|FAILED)\]?\*?(?:\s*[:—–\-|]|$)/;
+const URGENT_HEADER_CI_RE = /^[*_~]*\[?(?:P0|URGENT|CRITICAL|OUTAGE|INCIDENT)\]?[*_~]*(?:\s*[:—–\-|]|$)/i;
+const URGENT_HEADER_CS_RE = /^[*_~]*\[?(?:ERROR|FAILED)\]?[*_~]*(?:\s*[:—–\-|]|$)/;
 
 const NEEDS_YOU_MARKER_RE = /(?:^|[\s\[#(])(?:needs_owner|needs_you)(?:$|[\s\]):,])/i;
 const NEEDS_YOU_HEADER_RE =
-  /^\*?(?:decision(?:\s+needed)?(?:\s*\([^)]*\))?|draft\s+ready|approval\s+needed|action\s+needed|needs\s+you|needs\s+your(?:\s+[a-z]+)?|your\s+call|blocked\s+on\s+you)\*?\s*:/i;
+  /^[*_~]*(?:decision(?:\s+needed)?(?:\s*\([^)]*\))?|draft\s+ready|approval\s+needed|action\s+needed|needs\s+you|needs\s+your(?:\s+[a-z]+)?|your\s+call|blocked\s+on\s+you)[*_~]*\s*:/i;
 
 const inMemoryPingDedupe = new Map();
 
