@@ -18,6 +18,7 @@ Rewrite `main` and every tag once, and publish the result with a forced push.
 - **Identity**: every commit and tag by the owner carries the `doodledood` account and its GitHub no-reply address.
 - **Names**: in every version of every file and in commit messages, private names became neutral words such as "the owner", and real home folders became placeholders. `LICENSE` keeps its holder.
 - **Personal rules**: every old version of the shared instruction files became the general text of the day of the rewrite, because replacing names does not make a personal rule general. Commits that changed nothing else became empty and were dropped.
+- **One file**: an old diagnostics file that recorded one person's session is gone from every version.
 - **Today's files do not change**: the tree of `main` is the same before and after.
 
 This is a repair, not a practice. Later private content is stopped before a merge by the structure check, and a second rewrite needs the owner's word.
