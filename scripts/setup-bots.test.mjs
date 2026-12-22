@@ -18,11 +18,13 @@ import {
   buildMorningBriefPrompt,
   checkConfirmedBriefDelivery,
   collectSlackCandidates,
+  computeBriefFingerprint,
   extractSearchHitTimestampsSec,
   filterUnanswered,
   loadMorningBriefConfig,
   parsePermalink,
   readBotActiveSections,
+  resolveDueBriefSlot,
   run as runMorningBrief,
   shouldFireMorningBrief,
 } from "../packages/extensions/bots/templates/morning-brief.mjs";
@@ -1579,8 +1581,9 @@ test("morning-brief: timezone/workdays/catch-up, once-per-day dedup, invalid con
 
     await runAt("2026-12-07T09:05:00Z");
     assert.equal(emitted.length, 1);
-    assert.deepEqual(Object.keys(state).sort(), ["firedAt", "lastSentDate"]);
+    assert.deepEqual(Object.keys(state).sort(), ["firedAt", "lastBriefFingerprint", "lastSentDate", "lastSentSlot"]);
     assert.equal(state.lastSentDate, "2026-12-07");
+    assert.equal(state.lastSentSlot, "2026-12-07@09");
     assert.match(emitted[0], /Post the concise Index Brief directly in this Pi chat/);
     assert.match(emitted[0], /Example issue tracker:/);
     assert.doesNotMatch(emitted[0], /gh search prs/, "includeGitHubPrs=false must omit GitHub PR check");
@@ -7850,6 +7853,153 @@ Thread: 1 reply (latest: 08:04)`,
     assert.equal(sentToBots.length, 1, "Decision Card starting with 🤖 [billing] must route to billing");
     assert.equal(sentToBots[0].botId, "billing");
     assert.match(sentToBots[0].message, /A — ship it/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("morning-brief multi-slot workday updates: schedules [10,12,14,16], skips unchanged midday slots at 0 tokens/0 MCP calls, wakes on change or open decision, confirms Status update per slot, and bot-notify keeps Status update silent", async () => {
+  const opts = { timeZone: "UTC", workdays: [0, 1, 2, 3, 4], hours: [10, 12, 14, 16] };
+
+  assert.equal(resolveDueBriefSlot(new Date("2026-12-22T09:59:00Z"), {}, opts).shouldFire, false);
+  const s10 = resolveDueBriefSlot(new Date("2026-12-22T10:00:00Z"), {}, opts);
+  assert.equal(s10.shouldFire, true);
+  assert.equal(s10.slotHour, 10);
+  assert.equal(s10.slotKey, "2026-12-22@10");
+  assert.equal(s10.isFirstSlot, true);
+
+  // Legacy lastSentDate without lastSentSlot counts as first slot sent -> skips 10:30, fires 12:15
+  assert.equal(resolveDueBriefSlot(new Date("2026-12-22T10:30:00Z"), { lastSentDate: "2026-12-22" }, opts).shouldFire, false);
+  const s12 = resolveDueBriefSlot(new Date("2026-12-22T12:15:00Z"), { lastSentDate: "2026-12-22" }, opts);
+  assert.equal(s12.shouldFire, true);
+  assert.equal(s12.slotHour, 12);
+  assert.equal(s12.slotKey, "2026-12-22@12");
+  assert.equal(s12.isFirstSlot, false);
+
+  // Already sent @14 -> skips @12 & @14, fires @16, stops at 17:00 (max+1)
+  assert.equal(resolveDueBriefSlot(new Date("2026-12-22T12:30:00Z"), { lastSentSlot: "2026-12-22@14" }, opts).shouldFire, false);
+  assert.equal(resolveDueBriefSlot(new Date("2026-12-22T14:30:00Z"), { lastSentSlot: "2026-12-22@14" }, opts).shouldFire, false);
+  assert.equal(resolveDueBriefSlot(new Date("2026-12-22T16:30:00Z"), { lastSentSlot: "2026-12-22@14" }, opts).slotKey, "2026-12-22@16");
+  assert.equal(resolveDueBriefSlot(new Date("2026-12-22T17:00:00Z"), { lastSentSlot: "2026-12-22@14" }, opts).shouldFire, false);
+
+  // bot-notify keeps Status update headers completely silent
+  assert.equal(classifySelfDmNotification("🤖 **Status update — Tue, Dec 22 (14:00)**\n**TL;DR:** Steady."), "none");
+  assert.equal(classifySelfDmNotification(":robot_face: _Status update — Tue, Dec 22 (14:00)_"), "none");
+  assert.equal(classifySelfDmNotification("🤖 **Status update — Tue, Dec 22 (16:00)** [needs_owner]"), "none");
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-setup-brief-slots-"));
+  try {
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    mkdirSync(join(dir, "chief-of-staff"), { recursive: true });
+    mkdirSync(join(dir, "billing", "state"), { recursive: true });
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({
+        ownerUserId: "UOWNER1",
+        ownerName: "Owner",
+        selfDmChannelId: "DSELF1",
+        morningBrief: { timeZone: "UTC", workdays: [0, 1, 2, 3, 4], hours: [10, 12, 14, 16] },
+      }),
+    );
+    writeFileSync(join(dir, "billing", "MEMORY.md"), "# Billing\n## Active\n- Steady\n");
+    writeFileSync(join(dir, "billing", "pr-watches.json"), "[]\n");
+    writeFileSync(
+      join(dir, "billing", "state", "trigger-pr-watch.json"),
+      JSON.stringify({ lastRunAt: "2026-12-22T10:00:00Z", scriptState: { snapshots: { "example/api#1": { state: "OPEN" } } } }),
+    );
+    writeFileSync(join(dir, "_shared", "state", "slack-inbox.jsonl"), "");
+
+    let state = {};
+    const emitted = [];
+    let mcpCalls = 0;
+    let channelHistory = "Channel: DM (DSELF1)\n";
+
+    const makeCtx = (iso) => ({
+      botsRoot: dir,
+      bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+      now: () => Date.parse(iso),
+      state,
+      saveState: async (next) => {
+        state = next;
+      },
+      emit: (m) => emitted.push(m),
+      mcp: {
+        call: async (tool) => {
+          mcpCalls++;
+          return tool === "slack_read_channel" ? { messages: channelHistory } : { messages: "" };
+        },
+      },
+    });
+
+    // 1. 10:00 -> Morning brief fires & confirms
+    await runMorningBrief(makeCtx("2026-12-22T10:00:00Z"));
+    assert.equal(emitted.length, 1);
+    assert.match(emitted[0], /🤖 \*\*Morning brief — Tue, Dec 22\*\*/);
+    const ts10 = `${Math.floor(Date.parse("2026-12-22T10:02:00Z") / 1000)}.000001`;
+    channelHistory += `\n=== Message from Owner (UOWNER1) at 10:02 ===\nMessage TS: ${ts10}\n> :robot_face: _Morning brief — Tue, Dec 22_\n> All clear.\n`;
+    await runMorningBrief(makeCtx("2026-12-22T10:05:00Z"));
+    assert.equal(state.lastSentSlot, "2026-12-22@10");
+    assert.ok(state.lastBriefFingerprint);
+
+    // Volatile lastRunAt update must not change fingerprint
+    const fpBefore = computeBriefFingerprint(dir).fingerprint;
+    writeFileSync(
+      join(dir, "billing", "state", "trigger-pr-watch.json"),
+      JSON.stringify({ lastRunAt: "2026-12-22T11:55:00Z", history: [{ at: "2026-12-22T11:55:00Z" }], scriptState: { snapshots: { "example/api#1": { state: "OPEN" } } } }),
+    );
+    assert.equal(computeBriefFingerprint(dir).fingerprint, fpBefore);
+
+    // 2. 12:05 -> unchanged & 0 open decisions -> skip silently (0 emissions, 0 MCP calls)
+    const callsBefore12 = mcpCalls;
+    await runMorningBrief(makeCtx("2026-12-22T12:05:00Z"));
+    assert.equal(emitted.length, 1);
+    assert.equal(mcpCalls, callsBefore12);
+    assert.equal(state.lastSentSlot, "2026-12-22@12");
+
+    // 3. 14:05 -> MEMORY.md changed -> emits Status update (14:00)
+    writeFileSync(join(dir, "billing", "MEMORY.md"), "# Billing\n## Active\n- Invoice retry PR merged\n");
+    await runMorningBrief(makeCtx("2026-12-22T14:05:00Z"));
+    assert.equal(emitted.length, 2);
+    assert.match(emitted[1], /🤖 \*\*Status update — Tue, Dec 22 \(14:00\)\*\*/);
+    assert.match(emitted[1], /\*\*Done \/ moved since last update\*\*/);
+    assert.match(emitted[1], /\*\*In motion\*\*/);
+
+    // Confirm 14:00 delivery
+    const ts14 = `${Math.floor(Date.parse("2026-12-22T14:07:00Z") / 1000)}.000001`;
+    channelHistory += `\n=== Message from Owner (UOWNER1) at 14:07 ===\nMessage TS: ${ts14}\n> :robot_face: _Status update — Tue, Dec 22 (14:00)_\n> TL;DR: PR merged.\n`;
+    await runMorningBrief(makeCtx("2026-12-22T14:10:00Z"));
+    assert.equal(state.lastSentSlot, "2026-12-22@14");
+
+    // 4. 16:05 -> open decision wakes even if fingerprint matches
+    writeFileSync(
+      join(dir, "_shared", "state", "decisions.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        decisions: [
+          {
+            id: "dec-1",
+            ownerBot: "billing",
+            title: "Ship invoice retries",
+            status: "open",
+            urgency: "normal",
+            updatedAt: "2026-12-22T15:00:00Z",
+          },
+        ],
+      }),
+    );
+    state.lastBriefFingerprint = computeBriefFingerprint(dir).fingerprint;
+    await runMorningBrief(makeCtx("2026-12-22T16:05:00Z"));
+    assert.equal(emitted.length, 3);
+    assert.match(emitted[2], /🤖 \*\*Status update — Tue, Dec 22 \(16:00\)\*\*/);
+    assert.equal(
+      (await checkConfirmedBriefDelivery(makeCtx("2026-12-22T16:06:00Z"), {
+        selfDmChannelId: "DSELF1",
+        sinceMs: Date.parse("2026-12-22T14:00:00Z"),
+        slotHour: 16,
+        isMiddayCheckin: true,
+      })).confirmed,
+      false,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

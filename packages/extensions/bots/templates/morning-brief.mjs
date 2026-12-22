@@ -1,15 +1,21 @@
-// Portable zero-token daily morning brief trigger for a coordinator Pi bot (bot-local trigger).
-// Fires once per configured workday at/after `startHour` until `catchupEndHour` (same-morning
-// catch-up if the Pi tab or laptop was closed), using the configured IANA timezone (defaulting
-// to the host timezone) and workdays (defaulting to Mon–Fri `[1, 2, 3, 4, 5]`).
-// When Slack MCP and `ownerUserId` are configured, pre-verifies overnight `slack-inbox.jsonl`
+// Portable zero-token workday brief & midday status-update trigger for a coordinator Pi bot.
+// Fires on configured workday slots (`morningBrief.hours`, defaulting to `[startHour]` -> `[9]`,
+// or multi-slot schedules like `[10, 12, 14, 16]` with catch-up until `catchupEndHour`), using the
+// configured IANA timezone (defaulting to the host timezone) and workdays (defaulting to Mon–Fri
+// `[1, 2, 3, 4, 5]`).
+//   - First slot (morning brief or return-from-OOO re-entry brief): ALWAYS fires once per workday.
+//   - Midday slots (`slotHour > hours[0]`): run a fast deterministic fingerprint over open decisions,
+//     each bot's `MEMORY.md`, `slack-inbox.jsonl`, and open watch states; if 0 open decisions and the
+//     fingerprint is unchanged since the last brief, silently advance `lastSentSlot` at 0 tokens.
+// When Slack MCP and `ownerUserId` are configured, pre-verifies overnight/recent `slack-inbox.jsonl`
 // candidates via `slack_read_thread`, `slack_read_channel`, and a targeted cross-room
 // `slack_search_public_and_private` check so already-answered threads are dropped deterministically
 // before waking the LLM. Also reads each bot's local `MEMORY.md` `## Active` section (zero extra
-// Slack calls, bounded under the `<4 KB` hot memory contract) for `**What moved**`.
+// Slack calls, bounded under the `<4 KB` hot memory contract).
 // Delivers to Slack self-DM (+ 1-line Pi link) when `selfDmChannelId` is configured in
 // `_shared/slack-inbox.config.json`, or directly in the Pi bot tab when Slack is not used.
 
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -73,16 +79,27 @@ const DEFAULT_WORKDAYS = [1, 2, 3, 4, 5]; // Mon–Fri (0=Sun .. 6=Sat)
 const DEFAULT_START_HOUR = 9;
 const DEFAULT_CATCHUP_END_HOUR = 15;
 const DEFAULT_LOOKBACK_MS = 18 * 60 * 60 * 1000;
+const DEFAULT_MIDDAY_LOOKBACK_MS = 6 * 60 * 60 * 1000;
 const BRIEF_RETRY_COOLDOWN_MS = 20 * 60 * 1000;
 const BRIEF_MAX_ATTEMPTS = 3;
 const DEFAULT_MAX_ACTIVE_BYTES_PER_BOT = 1200;
 const DEFAULT_MAX_ACTIVE_TOTAL_BYTES = 3600;
+const WATCH_CONFIG_FILES = ["pr-watches.json", "deploy-watches.json", "soak-watches.json"];
+const WATCH_STATE_FILES = ["trigger-pr-watch.json", "trigger-deploy-watch.json", "trigger-soak-watch.json"];
 const WEEKDAY_MAP = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 const PLACEHOLDER_OWNER_NAMES = new Set(["", "your name"]);
 const PLACEHOLDER_OWNER_IDS = new Set(["", "U_YOUR_SLACK_USER_ID"]);
 const PLACEHOLDER_CHANNELS = new Set(["", "D_YOUR_SELF_DM_CHANNEL_ID"]);
 const FORMATTED_TS_RE =
   /(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:\s*(Z|[+-]\d{2}:?\d{2}|(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?|[A-Z]{2,5}))?/g;
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 export function resolveBotsRoot(ctx) {
   if (typeof ctx?.botsRoot === "string" && ctx.botsRoot.trim()) return ctx.botsRoot;
@@ -116,6 +133,26 @@ function validateWorkdays(workdays) {
   return normalized;
 }
 
+export function normalizeBriefHours(rawHours, fallbackStartHour = DEFAULT_START_HOUR) {
+  if (rawHours === undefined) {
+    if (!Number.isInteger(fallbackStartHour) || fallbackStartHour < 0 || fallbackStartHour > 23) {
+      throw new Error(`Invalid morningBrief.startHour "${fallbackStartHour}" (expected integer 0..23).`);
+    }
+    return [fallbackStartHour];
+  }
+  if (!Array.isArray(rawHours) || rawHours.length === 0) {
+    throw new Error("Invalid morningBrief.hours (expected a non-empty array of integers 0..23).");
+  }
+  const seen = new Set();
+  for (const h of rawHours) {
+    if (!Number.isInteger(h) || h < 0 || h > 23) {
+      throw new Error(`Invalid hour "${h}" in morningBrief.hours (expected integers 0..23).`);
+    }
+    seen.add(h);
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
 function validateHourWindow(startHour, catchupEndHour) {
   if (!Number.isInteger(startHour) || startHour < 0 || startHour > 23) {
     throw new Error(`Invalid morningBrief.startHour "${startHour}" (expected integer 0..23).`);
@@ -126,6 +163,18 @@ function validateHourWindow(startHour, catchupEndHour) {
   if (startHour >= catchupEndHour) {
     throw new Error(`Invalid morningBrief window: startHour (${startHour}) must be less than catchupEndHour (${catchupEndHour}).`);
   }
+}
+
+export function formatSlotKey(dateKey, slotHour) {
+  return `${dateKey}@${pad2(slotHour)}`;
+}
+
+function parseSlotKey(slotKey) {
+  const m = /^(\d{4}-\d{2}-\d{2})@(\d{2})$/.exec(String(slotKey || "").trim());
+  if (!m) return null;
+  const hour = Number(m[2]);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) return null;
+  return { dateKey: m[1], hour };
 }
 
 export function loadMorningBriefConfig(botsRoot = DEFAULT_BOTS_ROOT) {
@@ -147,8 +196,14 @@ export function loadMorningBriefConfig(botsRoot = DEFAULT_BOTS_ROOT) {
   validateTimeZone(timeZone);
 
   const workdays = mb.workdays !== undefined ? validateWorkdays(mb.workdays) : DEFAULT_WORKDAYS;
-  const startHour = mb.startHour !== undefined ? Number(mb.startHour) : DEFAULT_START_HOUR;
-  const catchupEndHour = mb.catchupEndHour !== undefined ? Number(mb.catchupEndHour) : DEFAULT_CATCHUP_END_HOUR;
+  const rawHours = mb.hours !== undefined ? mb.hours : user.morningBriefHours;
+  const fallbackStart = mb.startHour !== undefined ? Number(mb.startHour) : DEFAULT_START_HOUR;
+  const hours = normalizeBriefHours(rawHours, fallbackStart);
+  const startHour = hours[0];
+  const maxHour = hours[hours.length - 1];
+  const defaultCatchupEnd =
+    hours.length === 1 ? Math.min(24, Math.max(DEFAULT_CATCHUP_END_HOUR, maxHour + 1)) : Math.min(24, maxHour + 1);
+  const catchupEndHour = mb.catchupEndHour !== undefined ? Number(mb.catchupEndHour) : defaultCatchupEnd;
   validateHourWindow(startHour, catchupEndHour);
 
   const rawOwner = String(user.ownerName || "").trim();
@@ -170,6 +225,7 @@ export function loadMorningBriefConfig(botsRoot = DEFAULT_BOTS_ROOT) {
   return {
     timeZone,
     workdays,
+    hours,
     startHour,
     catchupEndHour,
     ownerName,
@@ -203,11 +259,21 @@ export function getZonedParts(date, timeZone = defaultHostTimeZone()) {
   };
 }
 
-export function shouldFireMorningBrief(now, lastSentDate, options = {}) {
+/**
+ * Resolves whether a configured workday brief / midday status-update slot is currently due.
+ * Accepts either a legacy `lastSentDate` string ("YYYY-MM-DD"), a `lastSentSlot` string
+ * ("YYYY-MM-DD@HH"), or a state object `{ lastSentSlot, lastSentDate }`.
+ */
+export function resolveDueBriefSlot(now, stateOrLastSent = "", options = {}) {
   const timeZone = options.timeZone || defaultHostTimeZone();
   const workdays = options.workdays !== undefined ? validateWorkdays(options.workdays) : DEFAULT_WORKDAYS;
-  const startHour = options.startHour ?? DEFAULT_START_HOUR;
-  const catchupEndHour = options.catchupEndHour ?? DEFAULT_CATCHUP_END_HOUR;
+  const fallbackStart = options.startHour !== undefined ? Number(options.startHour) : DEFAULT_START_HOUR;
+  const hours = normalizeBriefHours(options.hours, fallbackStart);
+  const startHour = hours[0];
+  const maxHour = hours[hours.length - 1];
+  const defaultCatchupEnd =
+    hours.length === 1 ? Math.min(24, Math.max(DEFAULT_CATCHUP_END_HOUR, maxHour + 1)) : Math.min(24, maxHour + 1);
+  const catchupEndHour = options.catchupEndHour !== undefined ? Number(options.catchupEndHour) : defaultCatchupEnd;
   validateHourWindow(startHour, catchupEndHour);
 
   const { dateKey, weekday, hour } = getZonedParts(now, timeZone);
@@ -221,10 +287,176 @@ export function shouldFireMorningBrief(now, lastSentDate, options = {}) {
   if (hour >= catchupEndHour) {
     return { shouldFire: false, today: dateKey, reason: `past ${catchupEndHour}:00 catch-up window (${timeZone})` };
   }
-  if (lastSentDate === dateKey) {
-    return { shouldFire: false, today: dateKey, reason: `already sent for ${dateKey}` };
+
+  let slotHour = startHour;
+  for (const h of hours) {
+    if (h <= hour) slotHour = h;
   }
-  return { shouldFire: true, today: dateKey };
+  const slotKey = formatSlotKey(dateKey, slotHour);
+  const isFirstSlot = slotHour === startHour;
+
+  let lastSentSlot = "";
+  let lastSentDate = "";
+  if (typeof stateOrLastSent === "string") {
+    if (parseSlotKey(stateOrLastSent)) {
+      lastSentSlot = stateOrLastSent.trim();
+    } else {
+      lastSentDate = stateOrLastSent.trim();
+    }
+  } else if (stateOrLastSent && typeof stateOrLastSent === "object") {
+    lastSentSlot = typeof stateOrLastSent.lastSentSlot === "string" ? stateOrLastSent.lastSentSlot.trim() : "";
+    lastSentDate = typeof stateOrLastSent.lastSentDate === "string" ? stateOrLastSent.lastSentDate.trim() : "";
+  }
+
+  // Backwards compatibility: legacy lastSentDate === today without lastSentSlot counts as first slot sent.
+  const effectiveLastSlot = lastSentSlot || (lastSentDate === dateKey ? formatSlotKey(dateKey, startHour) : "");
+  const parsedLast = parseSlotKey(effectiveLastSlot);
+  if (parsedLast && parsedLast.dateKey === dateKey && parsedLast.hour >= slotHour) {
+    return {
+      shouldFire: false,
+      today: dateKey,
+      slotHour,
+      slotKey,
+      isFirstSlot,
+      reason: `already sent ${effectiveLastSlot}`,
+    };
+  }
+
+  return {
+    shouldFire: true,
+    today: dateKey,
+    slotHour,
+    slotKey,
+    isFirstSlot,
+    hours,
+    catchupEndHour,
+  };
+}
+
+export function shouldFireMorningBrief(now, stateOrLastSent, options = {}) {
+  return resolveDueBriefSlot(now, stateOrLastSent, options);
+}
+
+function stableJsonStringify(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJsonStringify).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJsonStringify(value[k])}`).join(",")}}`;
+}
+
+function readStableWatchState(filePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    const ss = parsed?.scriptState;
+    if (ss && typeof ss === "object") {
+      // Ignore volatile polling timestamps (lastRunAt, history, checkedAt, rulesCache.fetchedAtMs).
+      return stableJsonStringify({
+        snapshots: ss.snapshots ?? null,
+        lastAlerts: ss.lastAlerts ?? null,
+        tripCounts: ss.tripCounts ?? null,
+        checkedCommits: ss.checkedCommits ?? null,
+      });
+    }
+    const st = statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    try {
+      const st = statSync(filePath);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return "missing";
+    }
+  }
+}
+
+/**
+ * Fast, deterministic, zero-token fingerprint over:
+ *   - Open/pending_gate decisions in `_shared/state/decisions.json` (id + status + updatedAt)
+ *   - Each bot's `MEMORY.md` (`mtimeMs` + `size`)
+ *   - `_shared/state/slack-inbox.jsonl` (`mtimeMs` + `size`)
+ *   - Open PR/deploy/soak watch config files & stable watch state snapshots
+ */
+export function computeBriefFingerprint(botsRoot = DEFAULT_BOTS_ROOT, options = {}) {
+  const hash = createHash("sha256");
+  const slackLogPath = options.slackLogPath || join(botsRoot, "_shared", "state", "slack-inbox.jsonl");
+
+  let openCount = 0;
+  let pendingGateCount = 0;
+  const activeDecisionEntries = [];
+  const decisionsPath = join(botsRoot, "_shared", "state", "decisions.json");
+  if (existsSync(decisionsPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(decisionsPath, "utf8"));
+      const list = Array.isArray(parsed?.decisions) ? parsed.decisions : Array.isArray(parsed) ? parsed : [];
+      for (const d of list) {
+        if (!d || typeof d !== "object") continue;
+        const st = String(d.status || "").toLowerCase();
+        if (st === "open") openCount++;
+        else if (st === "pending_gate") pendingGateCount++;
+        else continue;
+        activeDecisionEntries.push(`${d.id || ""}:${st}:${d.updatedAt || ""}`);
+      }
+      activeDecisionEntries.sort();
+    } catch {
+      try {
+        const st = statSync(decisionsPath);
+        activeDecisionEntries.push(`unreadable:${st.mtimeMs}:${st.size}`);
+      } catch {}
+    }
+  }
+  hash.update("decisions\0").update(activeDecisionEntries.join("|")).update("\0");
+
+  let botIds = [];
+  try {
+    botIds = readdirSync(botsRoot)
+      .filter((id) => !id.startsWith("_") && !id.startsWith("."))
+      .sort();
+  } catch {}
+
+  for (const id of botIds) {
+    const botDir = join(botsRoot, id);
+    try {
+      if (!statSync(botDir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const memPath = join(botDir, "MEMORY.md");
+    if (existsSync(memPath)) {
+      try {
+        const st = statSync(memPath);
+        hash.update(`mem:${id}:${st.mtimeMs}:${st.size}\0`);
+      } catch {}
+    }
+    for (const cfgFile of WATCH_CONFIG_FILES) {
+      const p = join(botDir, cfgFile);
+      if (!existsSync(p)) continue;
+      try {
+        const st = statSync(p);
+        hash.update(`wcfg:${id}/${cfgFile}:${st.mtimeMs}:${st.size}\0`);
+      } catch {}
+    }
+    for (const stFile of WATCH_STATE_FILES) {
+      const p = join(botDir, "state", stFile);
+      if (!existsSync(p)) continue;
+      hash.update(`wst:${id}/${stFile}:${readStableWatchState(p)}\0`);
+    }
+  }
+
+  if (existsSync(slackLogPath)) {
+    try {
+      const st = statSync(slackLogPath);
+      hash.update(`slack:${st.mtimeMs}:${st.size}\0`);
+    } catch {}
+  } else {
+    hash.update("slack:missing\0");
+  }
+
+  return {
+    fingerprint: hash.digest("hex"),
+    openCount,
+    pendingGateCount,
+    totalActiveDecisions: openCount + pendingGateCount,
+  };
 }
 
 export function parsePermalink(link) {
@@ -633,8 +865,6 @@ export function readBotActiveSections(botsRoot = DEFAULT_BOTS_ROOT, options = {}
     const remainingForBody = maxTotalBytes - usedBytes - sepBytes - headerBytes;
     if (perBotBodyBudget <= 0 || remainingForBody <= 16) break;
 
-    // Indent first, then enforce byte budget (including header) so each serialized bot block
-    // stays strictly <= maxBytesPerBot and the combined output stays <= maxTotalBytes.
     const indentedRaw = cleaned
       .split("\n")
       .map((line) => (line ? `  ${line}` : ""))
@@ -672,6 +902,16 @@ export function buildMorningBriefPrompt(now, options = {}) {
     month: "short",
     day: "numeric",
   });
+  const isReturnFromOoo = Boolean(options.returnedFromMode?.mode && options.returnedFromMode?.until);
+  const isMiddayCheckin = Boolean(options.isMiddayCheckin) && !isReturnFromOoo;
+  const slotHour = Number.isInteger(options.slotHour) ? options.slotHour : getZonedParts(now, timeZone).hour;
+  const slotHourLabel = `${pad2(slotHour)}:00`;
+
+  const briefTitle = isReturnFromOoo
+    ? `Re-entry brief — ${dateLabel}`
+    : isMiddayCheckin
+      ? `Status update — ${dateLabel} (${slotHourLabel})`
+      : `Morning brief — ${dateLabel}`;
 
   const checks = [];
   if (includeGitHubPrs) {
@@ -679,6 +919,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
       `**GitHub PRs (\`gh search prs --state=open --author=@me\` and \`--review-requested=@me\`):** ONLY your PRs that are approved and ready to merge, have failing CI or new unaddressed review comments, or PRs where a *person* explicitly asked ${ownerName} to review. Skip bot-authored PRs that merely request review through CODEOWNERS/teams (no count, no list), quiet drafts, and PRs waiting on someone else unless stale > 2 days.`,
     );
   }
+  const slackWindowLabel = isMiddayCheckin ? "Recent Slack" : "Overnight Slack";
   if (slackCandidates) {
     const itemLines = slackCandidates.length
       ? slackCandidates.map((c) => {
@@ -691,7 +932,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
       : ["   - (none — all clear on Slack)"];
     checks.push(
       [
-        `**Overnight Slack — pre-verified, use ONLY this list** (the trigger already dropped every thread ${ownerName} answered in-thread, in-DM, or elsewhere with that sender; do NOT re-read the log or add other Slack items):`,
+        `**${slackWindowLabel} — pre-verified, use ONLY this list** (the trigger already dropped every thread ${ownerName} answered in-thread, in-DM, or elsewhere with that sender; do NOT re-read the log or add other Slack items):`,
         ...itemLines,
         `   Include an item only if it still needs ${ownerName} directly (a question, decision, or review addressed to them). If an item was routed to a specialist bot, list it only when it needs ${ownerName}'s own input.`,
       ].join("\n"),
@@ -699,7 +940,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
   } else if (includeSlackLog) {
     const ownerTag = ownerUserId ? ` (\`${ownerUserId}\`)` : "";
     checks.push(
-      `**Overnight Slack (\`${slackLogPath}\`):** Check the last ~18h ONLY for unanswered human DMs / @mentions, Saved-for-Later reminders (\`logged_noise:usernoted:saved\`), or alert failures. Before listing any item, read its thread with \`slack_read_thread\` (thread replies included) and drop it if ${ownerName}${ownerTag} wrote the latest reply. Skip routine successes, banter, and anything ${ownerName} already answered.`,
+      `**${slackWindowLabel} (\`${slackLogPath}\`):** Check the last ~${isMiddayCheckin ? "6h" : "18h"} ONLY for unanswered human DMs / @mentions, Saved-for-Later reminders (\`logged_noise:usernoted:saved\`), or alert failures. Before listing any item, read its thread with \`slack_read_thread\` (thread replies included) and drop it if ${ownerName}${ownerTag} wrote the latest reply. Skip routine successes, banter, and anything ${ownerName} already answered.`,
     );
   }
   if (botActive) {
@@ -707,7 +948,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
       [
         "**Active efforts per bot (from each bot's local `MEMORY.md` `## Active`, zero extra Slack calls):**",
         botActive,
-        `   Use this for a short **What moved** section: what each effort is doing and the next decision for ${ownerName}, if any. Skip efforts with nothing to say.`,
+        `   Use this for a short ${isMiddayCheckin ? "**Done / moved since last update** / **In motion**" : "**What moved**"} summary: what each effort is doing and the next decision for ${ownerName}, if any. Skip efforts with nothing to say.`,
       ].join("\n"),
     );
   }
@@ -718,13 +959,14 @@ export function buildMorningBriefPrompt(now, options = {}) {
     checks.push(extra);
   }
 
+  const deliveryLabel = isMiddayCheckin ? `Status update (${slotHourLabel})` : "Morning brief";
   const deliveryLines = selfDmChannelId
     ? [
-        `1. Post ONE scannable **Index Brief** to ${ownerName}'s self-DM via \`slack_send_message(channel_id="${selfDmChannelId}", message="...")\` (top-level message, no \`thread_ts\`). Do **NOT** add a "_Reply in this thread to act on any of these_" mega-thread footer — every decision lives in its own thread.`,
-        "2. In this Pi chat, output **ONLY** one short line with the Slack link (for example `Morning brief posted to Slack (N open decisions): <message_link>` or `Morning brief posted to Slack (all clear): <message_link>`). Do not repeat the brief body here.",
+        `1. Post ONE scannable **${isMiddayCheckin ? "Status update" : "Index Brief"}** to ${ownerName}'s self-DM via \`slack_send_message(channel_id="${selfDmChannelId}", message="...")\` (top-level message, no \`thread_ts\`). Do **NOT** add a "_Reply in this thread to act on any of these_" mega-thread footer — every decision lives in its own thread.`,
+        `2. In this Pi chat, output **ONLY** one short line with the Slack link (for example \`${deliveryLabel} posted to Slack (N open decisions): <message_link>\` or \`${deliveryLabel} posted to Slack (all clear): <message_link>\`). Do not repeat the body here.`,
       ]
     : [
-        "1. Post the concise Index Brief directly in this Pi chat (no Slack self-DM channel is configured).",
+        `1. Post the concise ${isMiddayCheckin ? "Status update" : "Index Brief"} directly in this Pi chat (no Slack self-DM channel is configured).`,
       ];
 
   const decisionListing = options.openDecisions;
@@ -732,7 +974,7 @@ export function buildMorningBriefPrompt(now, options = {}) {
     const decLines = [];
     if (decisionListing.top.length > 0) {
       for (const d of decisionListing.top) {
-        const prio = d.priority === "p0" ? "[P0] " : "";
+        const prio = d.priority === "p0" || d.urgency === "p0" ? "[P0] " : "";
         const link = d.slackLink ? ` — ${d.slackLink}` : "";
         const rec = d.recommendation ? ` (Rec: ${d.recommendation})` : "";
         decLines.push(`   - ${prio}[${d.ownerBot}] ${d.title}${rec}${link}`);
@@ -752,26 +994,40 @@ export function buildMorningBriefPrompt(now, options = {}) {
       [
         "**Open decisions register (`_shared/state/decisions.json` — single source of truth for `**Needs your call**`):**",
         ...decLines,
-        `   Keep the top 5 inline (linked to each decision's own thread) + \`+ N more queued\` if more than 5 exist.`,
+        "   Keep the top 5 inline (linked to each decision's own thread) + `+ N more queued` if more than 5 exist.",
       ].join("\n"),
     );
   }
 
-  const isReturnFromOoo = Boolean(options.returnedFromMode?.mode && options.returnedFromMode?.until);
-  const briefTitle = isReturnFromOoo ? `Re-entry brief — ${dateLabel}` : `Morning brief — ${dateLabel}`;
-
-  const sectionRules = botActive
+  const sectionRules = isMiddayCheckin
     ? [
         "- Use real `**bold**` headings (Slack MCP renders single `*text*` as italics) and at most three short sections:",
-        "  1. `**Needs your call**` — max 5 inline bullets (ranked P0-first), 1 crisp plain-English line per decision with the recommended path and direct link to its own Self-DM thread tucked at the end, plus `+ N more queued` if >5 open.",
-        "  2. `**What moved**` — max 4 bullets, one per active effort that actually landed or changed (plain English, link tucked at the end). Skip efforts with no movement.",
-        "  3. `**Worth knowing**` *(optional, max 2 bullets — omit if empty)*.",
+        "  1. `**Needs your call**` — max 5 inline bullets (ranked P0-first), 1 crisp plain-English line per decision with the recommended path and direct link to its own Self-DM thread tucked at the end (omit if 0 open; add `+ N more queued` if >5 open).",
+        "  2. `**Done / moved since last update**` — max 4 bullets of what actually landed, merged, deployed, or changed since the previous update (plain English, link tucked at the end). Skip unchanged efforts.",
+        "  3. `**In motion**` — max 4 concise bullets of active work currently running or waiting on someone else (plain English, omit if empty).",
       ]
-    : [
-        "- Use real `**bold**` headings (Slack MCP renders single `*text*` as italics) and at most two short sections:",
-        "  1. `**Needs your call**` — max 5 inline bullets (ranked P0-first), 1 crisp plain-English line per decision with the recommended path and direct link to its own Self-DM thread tucked at the end, plus `+ N more queued` if >5 open.",
-        "  2. `**Worth knowing**` *(optional, max 3 bullets — omit if empty)*.",
-      ];
+    : botActive
+      ? [
+          "- Use real `**bold**` headings (Slack MCP renders single `*text*` as italics) and at most three short sections:",
+          "  1. `**Needs your call**` — max 5 inline bullets (ranked P0-first), 1 crisp plain-English line per decision with the recommended path and direct link to its own Self-DM thread tucked at the end, plus `+ N more queued` if >5 open.",
+          "  2. `**What moved**` — max 4 bullets, one per active effort that actually landed or changed (plain English, link tucked at the end). Skip efforts with no movement.",
+          "  3. `**Worth knowing**` *(optional, max 2 bullets — omit if empty)*.",
+        ]
+      : [
+          "- Use real `**bold**` headings (Slack MCP renders single `*text*` as italics) and at most two short sections:",
+          "  1. `**Needs your call**` — max 5 inline bullets (ranked P0-first), 1 crisp plain-English line per decision with the recommended path and direct link to its own Self-DM thread tucked at the end, plus `+ N more queued` if >5 open.",
+          "  2. `**Worth knowing**` *(optional, max 3 bullets — omit if empty)*.",
+        ];
+
+  const quietFallback = isMiddayCheckin
+    ? `- If nothing actually moved and nothing needs ${ownerName}, keep it to one line: \`🤖 **${briefTitle}** — all quiet since the last update.\``
+    : `- If nothing actually needs ${ownerName}, keep it to one line: \`🤖 **${briefTitle}** — all clear today.\``;
+
+  const introLine = isReturnFromOoo
+    ? `Compile ${ownerName}'s signal-only Index re-entry brief for ${dateLabel}.`
+    : isMiddayCheckin
+      ? `Compile ${ownerName}'s calm, plain-English **Status update** for ${dateLabel} (${slotHourLabel}) — delta since the last update only.`
+      : `Compile ${ownerName}'s signal-only Index morning brief for ${dateLabel}.`;
 
   const returnedNote = isReturnFromOoo
     ? `[Returned from ${options.returnedFromMode.mode} mode (ended ${options.returnedFromMode.until}) — widen Slack lookback to cover missed OOO window concisely]`
@@ -779,25 +1035,28 @@ export function buildMorningBriefPrompt(now, options = {}) {
 
   return [
     ...(returnedNote ? [returnedNote, ""] : []),
-    `Compile ${ownerName}'s signal-only Index ${isReturnFromOoo ? "re-entry" : "morning"} brief for ${dateLabel}.`,
+    introLine,
     "",
     "### What to check (signal only — never dump unchanged backlogs):",
     ...checks.map((line, idx) => `${idx + 1}. ${line}`),
     "",
     "### Formatting rules (calm, low cognitive load, plain English):",
     `- Open with \`🤖 **${briefTitle}**\`.`,
-    `- If nothing actually needs ${ownerName}, keep it to one line: \`🤖 **${briefTitle}** — all clear today.\``,
+    quietFallback,
     "- Lead right at the top with a 1–2 sentence **TL;DR** summarizing the whole picture in plain English.",
     "- Write in warm, everyday plain English — **no backtick code tags, PR/ticket numbers, commit hashes, file paths, or repo slugs**; name projects and work in plain words and tuck links cleanly at the end of bullets.",
     ...sectionRules,
-    "- Never invite replies inside the Morning Brief thread itself — every decision gets its own thread.",
+    "- Never invite replies inside the brief thread itself — every decision gets its own thread.",
     "",
     "### Delivery:",
     ...deliveryLines,
   ].join("\n");
 }
 
-export async function checkConfirmedBriefDelivery(ctx, { selfDmChannelId, sinceMs }) {
+export async function checkConfirmedBriefDelivery(
+  ctx,
+  { selfDmChannelId, sinceMs, slotHour = null, isMiddayCheckin = undefined },
+) {
   if (!selfDmChannelId || typeof ctx.mcp?.call !== "function") return { confirmed: false };
   try {
     const raw = await ctx.mcp.call(
@@ -807,12 +1066,27 @@ export async function checkConfirmedBriefDelivery(ctx, { selfDmChannelId, sinceM
     );
     const text = mcpText(raw);
     const blocks = text.split(/(?====\s*Message from\b)/i);
+    const slotPattern = Number.isInteger(slotHour)
+      ? `\\(${escapeRegExp(`${pad2(slotHour)}:00`)}\\)`
+      : `\\(\\d{2}:00\\)`;
+    const morningRe = /(?:🤖|:robot_face:)\s*[*_~]*(?:Morning\s+brief|Re-?entry\s+(?:index|brief))\b/i;
+    const statusRe = new RegExp(`(?:🤖|:robot_face:)\\s*[*_~]*Status\\s+update\\b[^\\n]*${slotPattern}`, "i");
+    const headerRe =
+      isMiddayCheckin === true
+        ? statusRe
+        : isMiddayCheckin === false
+          ? morningRe
+          : new RegExp(
+              `(?:🤖|:robot_face:)\\s*[*_~]*(?:(?:Morning\\s+brief|Re-?entry\\s+(?:index|brief))\\b|Status\\s+update\\b[^\\n]*${slotPattern})`,
+              "i",
+            );
+
     for (const block of blocks) {
       const tsMatch = /Message TS:\s*(\d+\.\d+)/i.exec(block);
       if (!tsMatch) continue;
       const msgMs = Math.floor(Number.parseFloat(tsMatch[1]) * 1000);
       if (!Number.isFinite(msgMs) || msgMs < sinceMs - 60_000) continue;
-      if (/(?:🤖|:robot_face:)\s*[*_~]*(?:Morning\s+brief|Re-?entry\s+(?:index|brief))\b/i.test(block)) {
+      if (headerRe.test(block)) {
         return { confirmed: true, messageTs: tsMatch[1] };
       }
     }
@@ -829,32 +1103,73 @@ export async function run(ctx) {
   const fmMod = await loadFleetModeSafe();
   const fleetMode = fmMod?.readFleetMode ? fmMod.readFleetMode(botsRoot, nowMs, ctx.bot?.id || "") : null;
 
-  // Skip while notify=silent or vacation without stamping lastSentDate so an early return catches up.
+  // Skip while notify=silent or vacation without stamping lastSentSlot/lastSentDate so an early return catches up.
   if (!manual && fleetMode && (fleetMode.notify === "silent" || fleetMode.mode === "vacation")) {
     return;
   }
 
-  const lastSentDate = typeof ctx.state?.lastSentDate === "string" ? ctx.state.lastSentDate : "";
-  const check = shouldFireMorningBrief(now, lastSentDate, cfg);
+  const check = resolveDueBriefSlot(now, ctx.state || {}, cfg);
   if (!check.shouldFire) {
     return;
   }
 
-  // Confirmed delivery check: if we already emitted today for a Slack self-DM brief, confirm delivery
-  // before stamping lastSentDate and clearing expired away mode.json.
-  const pending = ctx.state?.pendingBrief && ctx.state.pendingBrief.date === check.today ? ctx.state.pendingBrief : null;
+  const zoned = getZonedParts(now, cfg.timeZone);
+  const todayKey = check.today || zoned.dateKey;
+  const slotHour = Number.isInteger(check.slotHour) ? check.slotHour : cfg.hours[0];
+  const slotKey = check.slotKey || formatSlotKey(todayKey, slotHour);
+  const isFirstSlot = check.isFirstSlot !== undefined ? check.isFirstSlot : slotHour === cfg.hours[0];
+
+  const rawPending = ctx.state?.pendingBrief;
+  const pendingSlot =
+    rawPending && typeof rawPending === "object"
+      ? rawPending.slotKey || (rawPending.date === todayKey ? formatSlotKey(todayKey, cfg.hours[0]) : "")
+      : "";
+  const pending = pendingSlot === slotKey ? rawPending : null;
+  const pendingReturnedFromMode =
+    rawPending && rawPending.date === todayKey ? rawPending.returnedFromMode || null : null;
+  const returnedFromMode =
+    pendingReturnedFromMode || (fleetMode?.expired && fleetMode?.expiredFrom ? fleetMode.expiredFrom : null);
+  const isMiddayCheckin = !isFirstSlot && !returnedFromMode;
+
+  // Deterministic zero-token change gate for midday check-ins (slotHour > hours[0]):
+  // skip silently with 0 MCP calls and 0 tokens when 0 open decisions AND fingerprint matches last brief.
+  if (!manual && isMiddayCheckin && !pending) {
+    const fp = computeBriefFingerprint(botsRoot, { slackLogPath: cfg.slackLogPath });
+    if (
+      fp.totalActiveDecisions === 0 &&
+      typeof ctx.state?.lastBriefFingerprint === "string" &&
+      ctx.state.lastBriefFingerprint.length > 0 &&
+      fp.fingerprint === ctx.state.lastBriefFingerprint
+    ) {
+      await ctx.saveState({
+        ...(ctx.state || {}),
+        lastSentSlot: slotKey,
+        skippedNoChangeAt: now.toISOString(),
+        pendingBrief: null,
+      });
+      return;
+    }
+  }
+
+  // Confirmed delivery check: if we already emitted for this slot in Slack self-DM, confirm delivery
+  // before stamping lastSentSlot, lastSentDate, lastBriefFingerprint, and clearing expired mode.json.
   if (!manual && pending && cfg.selfDmChannelId) {
     const delivery = await checkConfirmedBriefDelivery(ctx, {
       selfDmChannelId: cfg.selfDmChannelId,
       sinceMs: Number(pending.emittedAtMs || 0),
+      slotHour,
+      isMiddayCheckin,
     });
     if (delivery.confirmed) {
+      const fp = computeBriefFingerprint(botsRoot, { slackLogPath: cfg.slackLogPath });
       await ctx.saveState({
-        lastSentDate: check.today,
+        lastSentSlot: slotKey,
+        lastSentDate: todayKey,
+        lastBriefFingerprint: fp.fingerprint,
         firedAt: now.toISOString(),
         confirmedMessageTs: delivery.messageTs || "",
       });
-      if (pending.returnedFromMode && fmMod?.writeFleetMode) {
+      if (returnedFromMode && fmMod?.writeFleetMode) {
         try {
           fmMod.writeFleetMode(botsRoot, { mode: "normal" }, nowMs);
         } catch {}
@@ -868,9 +1183,7 @@ export async function run(ctx) {
     }
   }
 
-  const returnedFromMode =
-    pending?.returnedFromMode || (fleetMode?.expired && fleetMode?.expiredFrom ? fleetMode.expiredFrom : null);
-  let lookbackMs = DEFAULT_LOOKBACK_MS;
+  let lookbackMs = isMiddayCheckin ? DEFAULT_MIDDAY_LOOKBACK_MS : DEFAULT_LOOKBACK_MS;
   if (returnedFromMode) {
     const startedMs = returnedFromMode.setAt ? Date.parse(returnedFromMode.setAt) : Number.NaN;
     lookbackMs = Number.isFinite(startedMs)
@@ -893,7 +1206,15 @@ export async function run(ctx) {
   const openDecisions = decMod?.listOpenDecisions ? decMod.listOpenDecisions(botsRoot, { limit: 5, includePendingGate: true }) : null;
 
   const botActive = readBotActiveSections(botsRoot);
-  const rawPrompt = buildMorningBriefPrompt(now, { ...cfg, slackCandidates, botActive, returnedFromMode, openDecisions });
+  const rawPrompt = buildMorningBriefPrompt(now, {
+    ...cfg,
+    slackCandidates,
+    botActive,
+    returnedFromMode,
+    openDecisions,
+    slotHour,
+    isMiddayCheckin,
+  });
   const prompt =
     fmMod?.prependFleetModeBanner && fleetMode && !fleetMode.isNormal
       ? fmMod.prependFleetModeBanner(rawPrompt, fleetMode, cfg.timeZone)
@@ -904,15 +1225,19 @@ export async function run(ctx) {
     await ctx.saveState({
       ...(ctx.state || {}),
       pendingBrief: {
-        date: check.today,
+        date: todayKey,
+        slotKey,
         emittedAtMs: nowMs,
         attempts: Number(pending?.attempts || 0) + 1,
         ...(returnedFromMode ? { returnedFromMode } : {}),
       },
     });
   } else {
+    const fp = computeBriefFingerprint(botsRoot, { slackLogPath: cfg.slackLogPath });
     await ctx.saveState({
-      lastSentDate: check.today,
+      lastSentSlot: slotKey,
+      lastSentDate: todayKey,
+      lastBriefFingerprint: fp.fingerprint,
       firedAt: now.toISOString(),
     });
     if (returnedFromMode && fmMod?.writeFleetMode) {

@@ -21,7 +21,7 @@ const DEFAULT_PING_DEDUPE_WINDOW_MS = 60_000;
 const MAX_DEDUPE_ENTRIES = 100;
 
 const SILENT_HEADER_RE =
-  /^(?:on\s+it\b|(?:✅|:white_check_mark:)\s*(?:done|locked|merged|sent|saved|completed)\b|[*_~]*(?:morning\s+brief|re-?entry\s+(?:brief|index)|index\s+brief|slack\s+digest|fyi|status|progress|update|summary|recap|note)\b(?:[*_~]*\s*[:—–\-]|[\s*_~]*$)|fleet\s+mode\b|stopped\b|handed\s+off\s+to\b|took\s+over\b|no\s+active\b|multiple\s+active\b)/i;
+  /^(?:on\s+it\b|(?:✅|:white_check_mark:)\s*(?:done|locked|merged|sent|saved|completed)\b|[*_~]*(?:morning\s+brief|re-?entry\s+(?:brief|index)|index\s+brief|status\s+update|slack\s+digest|fyi|status|progress|update|summary|recap|note)\b(?:[*_~]*\s*[:—–\-]|[\s*_~]*$)|fleet\s+mode\b|stopped\b|handed\s+off\s+to\b|took\s+over\b|no\s+active\b|multiple\s+active\b)/i;
 
 const URGENT_EMOJI_RE = /(?:🚨|:rotating_light:)/u;
 const URGENT_HEADER_CI_RE = /^[*_~]*\[?(?:P0|URGENT|CRITICAL|OUTAGE|INCIDENT)\]?[*_~]*(?:\s*[:—–\-|]|$)/i;

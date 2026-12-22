@@ -40,6 +40,7 @@
     "timeZone": "",
     "workdays": [1, 2, 3, 4, 5],
     "startHour": 9,
+    "hours": [9],
     "catchupEndHour": 15,
     "includeGitHubPrs": true,
     "extraChecks": []
