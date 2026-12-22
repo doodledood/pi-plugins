@@ -47,10 +47,28 @@
     },
     {
       "provider": "anthropic",
-      "id": "claude-opus-5-5",
-      "name": "Claude Opus 5.5 (300K)",
+      "id": "claude-opus-5-6-300k",
+      "name": "Claude Opus 5.6 (300K)",
       "targetProvider": "anthropic",
-      "targetModel": "claude-opus-5-5",
+      "targetModel": "claude-opus-5-6",
+      "contextWindow": 300000,
+      "targetContextWindow": 1000000
+    },
+    {
+      "provider": "anthropic",
+      "id": "claude-opus-5-6",
+      "name": "Claude Opus 5.6",
+      "targetProvider": "anthropic",
+      "targetModel": "claude-opus-5-6",
+      "contextWindow": 1000000,
+      "targetContextWindow": 1000000
+    },
+    {
+      "provider": "anthropic",
+      "id": "claude-sonnet-5-6-300k",
+      "name": "Claude Sonnet 5.6 (300K)",
+      "targetProvider": "anthropic",
+      "targetModel": "claude-sonnet-5-6",
       "contextWindow": 300000,
       "targetContextWindow": 1000000
     },
@@ -59,15 +77,6 @@
       "id": "claude-fable-5-2",
       "targetProvider": "anthropic",
       "targetModel": "claude-fable-5-2",
-      "contextWindow": 1000000,
-      "targetContextWindow": 1000000
-    },
-    {
-      "provider": "anthropic",
-      "id": "claude-opus-5-5-full",
-      "name": "Claude Opus 5.5 (Full Window)",
-      "targetProvider": "anthropic",
-      "targetModel": "claude-opus-5-5",
       "contextWindow": 1000000,
       "targetContextWindow": 1000000
     },

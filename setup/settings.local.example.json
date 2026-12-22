@@ -1,10 +1,11 @@
 {
   "defaultProvider": "anthropic",
-  "defaultModel": "claude-opus-5-5-full",
-  "defaultThinkingLevel": "high",
+  "defaultModel": "claude-opus-5-6",
+  "defaultThinkingLevel": "xhigh",
   "enabledModels": [
-    "anthropic/claude-opus-5-5:high",
-    "anthropic/claude-opus-5-5-full:high",
+    "anthropic/claude-opus-5-6-300k:high",
+    "anthropic/claude-opus-5-6:xhigh",
+    "anthropic/claude-sonnet-5-6-300k:xhigh",
     "openai/gpt-6.3-astra-300k:max",
     "openai/gpt-6.3-astra:max",
     "anthropic/claude-fable-5-2:max",
