@@ -460,3 +460,5 @@ npm test
 ```
 
 `npm run verify` runs structure checks, typechecks, and package test suites, including BTW's deterministic child-runtime and TUI coverage.
+
+In a clone, `npm install` also switches on a commit hook (`.githooks/commit-msg`), unless the clone already has hooks of its own. It refuses a commit whose message holds an API key, a token, private content, or the value of a credential variable from your shell. Git skips it for `git commit --no-verify`, and CI reads the message of every commit that a pull request or a push adds.

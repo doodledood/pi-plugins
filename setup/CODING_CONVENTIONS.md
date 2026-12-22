@@ -34,6 +34,7 @@ Each pull request must move the repository to a better place.
 ## Git and pull requests
 
 - Conventional commits: `feat:`, `fix:`, `chore:`, `docs:`, `refactor:`, `test:`. Branches `feature/*`, `fix/*` unless the project says otherwise.
+- Never let the shell expand text you publish, such as a commit or tag message, a pull request, an issue or a comment. Write it with your file tool or in a heredoc with a quoted marker (`<<'EOF'`), then pass the file (`git commit -F FILE`, `gh pr create --body-file FILE`). In double quotes or an unquoted heredoc, `$API_KEY` becomes the key itself, and backticks run as commands.
 - Ship work as vertical slices. A ticket lands as small PRs off main, each a thin end-to-end slice — one feature stage through every layer it touches, handler + service + entity + tests — that is safe to land on its own. Vertical PRs, not layer PRs that carry no logic of their own and only make sense combined.
   - Don't over-split: each PR is a meaningful slice a reviewer can understand on its own, and a simple feature stays one PR rather than a pile of tiny ones. Aim for the fewest PRs that each land safely on their own.
   - A pull request body must not use a GitHub closing keyword (`Closes #N`, `Fixes #N`, and the same family) for a Ticket that still has slices to land. Only the last slice that lands the Ticket may close it. Qualifying the keyword, such as "Closes #N once the next slice lands", still closes the Ticket when that pull request merges.

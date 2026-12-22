@@ -272,6 +272,13 @@ function alive(pid: number): boolean {
   return stat.slice(stat.lastIndexOf(")") + 2)[0] !== "Z";
 }
 
+/** The processes still running after a moment: a killed one stays visible until the system has cleared it. */
+async function survivors(pids: number[]): Promise<number[]> {
+  const until = Date.now() + 2_000;
+  while (pids.some(alive) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
+  return pids.filter(alive);
+}
+
 /**
  * Run one consult through the parent's model. `abortAfterMs` aborts the parent run that long after the tool
  * starts. A consult still pending at `deadlineMs` is reported unfinished, and its processes are then killed so
@@ -370,7 +377,7 @@ test("a timeout settles within 5 s when the advisor ignores SIGTERM, and nothing
   assert.ok(consult.durationMs !== undefined, "the consult never settled after its timeout");
   assert.ok(consult.durationMs <= 500 + 5_000, `settled ${consult.durationMs} ms after starting; the bound is the 500 ms timeout + 5 s`);
   assert.equal(consult.pids.length, 2, "the advisor and its grandchild both started");
-  assert.deepEqual(consult.pids.filter(alive), [], "an advisor process outlived the consult");
+  assert.deepEqual(await survivors(consult.pids), [], "an advisor process outlived the consult");
   assert.equal(consult.isError, true);
   assert.equal(consult.details.timedOut, true);
 });
@@ -380,7 +387,7 @@ test("an abort after the timeout kills at once", { timeout: 30_000 }, async () =
   const consult = await runConsult("ignore-term", {}, { abortAfterMs: 1_000, deadlineMs: 12_000 });
   assert.ok(consult.durationMs !== undefined, "the consult never settled after the abort");
   assert.ok(consult.durationMs < 1_000 + 1_500, `settled ${consult.durationMs} ms after starting; the abort came at 1,000 ms`);
-  assert.deepEqual(consult.pids.filter(alive), [], "an advisor process outlived the consult");
+  assert.deepEqual(await survivors(consult.pids), [], "an advisor process outlived the consult");
 });
 
 // ── AC-7.3: small contract defects ───────────────────────────────────────────
