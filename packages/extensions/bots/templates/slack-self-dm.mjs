@@ -638,11 +638,13 @@ export async function run(ctx, deps = {}) {
         };
       }
     }
-    // Clear stale pinned flag on threads whose decision has since closed
+    // A closed decision's thread stays open for follow-ups, counted from the close: its earlier expiry
+    // was never extended while pinned, so reusing it would drop the thread at once.
     for (const [ts, info] of Object.entries(state.activeThreads)) {
       if (info.pinned && !pinnedByTs.has(ts)) {
         info.pinned = false;
-        info.expiresAtMs = Math.min(Number(info.expiresAtMs || nowMs), Number(info.updatedAtMs || nowMs) + botPostTtlMs);
+        info.updatedAtMs = nowMs;
+        info.expiresAtMs = nowMs + userThreadTtlMs;
       }
     }
 

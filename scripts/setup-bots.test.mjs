@@ -7419,6 +7419,7 @@ test("decisions register + slack-self-dm CEO console durability: 96h pinned deci
     let channelPages = [
       { messages: `Channel: DM (D111)\n\n=== Message from Owner (U111) at 08:00 ===\nMessage TS: ${pinTs}\n> 🤖 [billing] *Decision: Hold or ship billing v2?*` },
     ];
+    const threadPayloads = new Map();
     let threadPayload = JSON.stringify({
       messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: 08:00\nMessage TS: ${pinTs}\n> 🤖 [billing] *Decision: Hold or ship billing v2?*\n\n=== THREAD REPLIES (0 total) ===`,
     });
@@ -7450,7 +7451,7 @@ test("decisions register + slack-self-dm CEO console durability: 96h pinned deci
             if (!args.cursor) return channelPages[0];
             return channelPages[1] || { messages: "Channel: DM (D111)" };
           }
-          if (tool === "slack_read_thread") return threadPayload;
+          if (tool === "slack_read_thread") return threadPayloads.get(args.message_ts) ?? threadPayload;
           return "";
         },
       },
@@ -7491,6 +7492,45 @@ test("decisions register + slack-self-dm CEO console durability: 96h pinned deci
 
     closeDecision(dir, decision.id, { resolution: "Option A" });
     assert.equal(listOpenDecisions(dir).totalOpen, 0);
+
+    // A post seen before its decision is registered carries the short bot-post expiry. Closing that decision hours
+    // later must still leave the thread open for the owner's follow-up, counted from the close.
+    const h = 3600 * 1000;
+    const t1 = t0 + 100 * h;
+    const postTs = `${t1 / 1000}.000001`;
+    const replyTs = (ms) => `${ms / 1000}.000001`;
+    const post = `Message TS: ${postTs}\n> 🤖 [billing] *Decision: Rename the plan?*`;
+    const setReplies = (...replies) => {
+      threadPayloads.set(postTs, JSON.stringify({
+        messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: 12:00\n${post}\n\n=== THREAD REPLIES (${replies.length} total) ===${replies
+          .map(([ms, text], i) => `\n\n--- Reply ${i + 1} of ${replies.length} ---\nFrom: Owner (U111)\nTime: 12:00\nMessage TS: ${replyTs(ms)}\n> ${text}`)
+          .join("")}`,
+      }));
+    };
+    channelPages = [{ messages: `Channel: DM (D111)\n\n=== Message from Owner (U111) at 12:00 ===\n${post}` }];
+    setReplies();
+    await runSelfDm(makeCtx(t1));
+    const { decision: late } = upsertDecision(dir, {
+      ownerBot: "billing",
+      title: "Rename the plan?",
+      dedupeKey: "pr:43",
+      slackThreadTs: postTs,
+      priority: "p0",
+    }, t1 + 60_000);
+    channelPages = [{ messages: "Channel: DM (D111)" }];
+    const answer = [t1 + 5 * h, "Yes, send it"];
+    setReplies(answer);
+    await runSelfDm(makeCtx(t1 + 5 * h + 30_000));
+    assert.equal(sentToBots.length, 4, "reply while the decision is open is delivered");
+
+    closeDecision(dir, late.id, { resolution: "Yes" });
+    const closedAt = t1 + 5 * h + 180_000;
+    await runSelfDm(makeCtx(closedAt));
+    setReplies(answer, [closedAt + 35 * 60_000, "Actually, change one thing"]);
+    await runSelfDm(makeCtx(closedAt + 36 * 60_000));
+    assert.equal(sentToBots.length, 5, "reply after the decision closed is delivered");
+    assert.equal(sentToBots[4].botId, "billing");
+    assert.match(sentToBots[4].message, /Actually, change one thing/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
