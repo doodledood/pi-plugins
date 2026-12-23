@@ -37,6 +37,7 @@
 - **Subagents:** Delegate broad search, large-volume reading, or exploration needing a clean context; keep work here when we need the raw material itself, and keep file edits in the main thread (except persistent bots delegating multi-file work to a persisted `bot_session` worker or remote coding session). Leave model and reasoning effort at defaults unless I ask or the task requires a different capability (never downgrade for speed/cost).
 - Prefer the system trash over `rm` for my own files, shell `cp`/`mv` over read-and-rewrite, and existing tools/libraries before building custom. Before calling a service unreachable or falling back to web search/scraping, check the connectors and tools you already have.
 - Treat friction (repeated manual steps, wrong defaults, ignored warnings, workarounds) as a defect — fix the layer producing it. When a quality is slow to judge, consider a proxy metric checked against examples judged by eye.
+- Before fixing a fault, write down what in the design allows it, every earlier fix to that part, and the design where it can't happen. If it isn't the first of its kind, build that design and remove the earlier fixes; add a check only for what no design can hold. A true one-off gets a small fix.
 
 ## Disclosed references (read when the branch applies)
 
