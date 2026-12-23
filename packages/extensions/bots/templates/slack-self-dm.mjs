@@ -3,9 +3,11 @@
 //   - Plain top-level messages stay untouched personal scratchpad notes ($0; default selfDmTopLevelReplyMaxAgeHours=0).
 //   - "hey[,] bot ..." / "hey <bot> ..." chats directly in a thread (prefix-free follow-ups).
 //   - Standalone "I'm back" / "status" / "mode ..." commands route cleanly to Chief of Staff.
-//   - Open decisions from _shared/state/decisions.json are permanently pinned (never expire or evict).
+//   - Open decisions from _shared/state/decisions.json are permanently pinned (never expire).
 //   - Replies inside 🤖 [<specialist>] or pinned decision threads route straight to that specialist
 //     (queueing cleanly in its durable inbox even if offline; only falling back to defaultBotId if deleted).
+//   - Every other thread listens for selfDmThreadMaxAgeHours after its last message, or until answered when a bot asked
+//     something in it. A channel read every 3 minutes says which of them changed; only those are opened.
 //   - Bounded paginated catch-up (oldest + cursor) on both roots & thread replies; cursors advance ONLY after delivery.
 
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
@@ -58,6 +60,7 @@ const {
   resolveFleetMode,
   writeFleetMode,
 } = await fresh("./fleet-mode.mjs");
+const { classifySelfDmNotification } = await fresh("./bot-notify.mjs");
 
 let cachedDecisionsKey = "";
 let cachedDecisionsMod = null;
@@ -91,6 +94,9 @@ const MAX_CHANNEL_PAGES = 10;
 const CHANNEL_PAGE_LIMIT = 50;
 const MAX_THREAD_PAGES = 10;
 const THREAD_PAGE_LIMIT = 100;
+const THREAD_SCAN_INTERVAL_MS = 3 * 60 * 1000;
+const NEVER_EXPIRES = Number.MAX_SAFE_INTEGER;
+const CLOSING_RECEIPT_RE = /^\s*(?:🤖|:robot_face:)\s*(?:\[[a-z0-9_-]+\]\s*)?[*_~]*(?:✅|:white_check_mark:)/iu;
 
 export const isBotAuthoredMessage = isBotAuthoredText;
 export const parseSelfDmChannelMessages = parseChannelMessages;
@@ -119,6 +125,17 @@ export function computePinnedColdSeedTs({ threadTs = "", messages = [], surfaced
     return threadTs && compareSlackTs(threadTs, surfacedTs) > 0 ? threadTs : surfacedTs;
   }
   return threadTs || "";
+}
+
+// A thread expires a set time after its last message, except while a bot's question in it is unanswered.
+function threadExpiryAfter(newMsgs, currentExpiresAtMs, nowMs, ttlMs) {
+  let awaitingOwner = currentExpiresAtMs === NEVER_EXPIRES;
+  for (const { text } of newMsgs) {
+    if (!isBotAuthoredText(text) || CLOSING_RECEIPT_RE.test(text)) awaitingOwner = false;
+    // An alert marker outranks the question in the notifier's reading; here only the question counts.
+    else if (classifySelfDmNotification(text.replace(/🚨|:rotating_light:/gu, "")) === "needs_you") awaitingOwner = true;
+  }
+  return awaitingOwner ? NEVER_EXPIRES : nowMs + ttlMs;
 }
 
 export function parseStandaloneOwnerCommand(rawText) {
@@ -581,8 +598,13 @@ export async function run(ctx, deps = {}) {
       );
     }
 
+    // Every few minutes the channel read starts at the oldest tracked thread, so it also says which threads changed.
+    const scanned = state.initialized && nowMs - Number(state.lastThreadScanMs || 0) >= THREAD_SCAN_INTERVAL_MS;
+    const oldestTrackedTs = Math.min(...[state.lastRootTs, ...Object.keys(state.activeThreads)].map(Number).filter((n) => n > 0));
     const rootMsgs = state.initialized
-      ? await fetchChannelRootsPaginated(ctx.mcp, channelId, { oldest: state.lastRootTs })
+      ? await fetchChannelRootsPaginated(ctx.mcp, channelId, scanned
+          ? { oldest: `${Math.floor(oldestTrackedTs) - 1}.000000`, limit: THREAD_PAGE_LIMIT }
+          : { oldest: state.lastRootTs })
       : await fetchChannelRootsPaginated(ctx.mcp, channelId, { limit: 20, maxPages: 1 });
     const newestRootTs = rootMsgs.at(-1)?.ts || "";
 
@@ -602,13 +624,11 @@ export async function run(ctx, deps = {}) {
     const defaultBotId = config.defaultBotId || "chief-of-staff";
     let fleetMode = readFleetMode(botsRoot, nowMs);
     const modeTimeZone = resolveModeTimeZone(config);
-    const userThreadTtlMs = (config.selfDmThreadMaxAgeHours || 24) * 3600 * 1000;
-    const botPostTtlMs = (config.selfDmBotPostMaxAgeHours || 4) * 3600 * 1000;
+    const threadTtlMs = (config.selfDmThreadMaxAgeHours || 168) * 3600 * 1000;
     const rawTopLevelHours = config.selfDmTopLevelReplyMaxAgeHours;
     const topLevelReplyHours =
       rawTopLevelHours === undefined || rawTopLevelHours === null ? 0 : Math.max(0, Number(rawTopLevelHours) || 0);
     const topLevelReplyTtlMs = topLevelReplyHours * 3600 * 1000;
-    const maxActiveThreads = Math.max(1, Number(config.selfDmMaxActiveThreads || 10));
     const rootByTs = new Map(rootMsgs.map((m) => [m.ts, m]));
 
     // Merge permanently pinned open decisions from _shared/state/decisions.json
@@ -618,6 +638,7 @@ export async function run(ctx, deps = {}) {
     for (const p of pinnedList) {
       const existing = state.activeThreads[p.threadTs];
       if (existing) {
+        if (!existing.pinned) existing.expiresAtMs = 0;
         existing.pinned = true;
         existing.decisionId = p.decisionId;
         existing.botId = p.ownerBot;
@@ -634,17 +655,17 @@ export async function run(ctx, deps = {}) {
           threadLatest: "",
           createdAtMs: nowMs,
           updatedAtMs: nowMs,
-          expiresAtMs: Number.MAX_SAFE_INTEGER,
+          expiresAtMs: 0,
         };
       }
     }
-    // A closed decision's thread stays open for follow-ups, counted from the close: its earlier expiry
-    // was never extended while pinned, so reusing it would drop the thread at once.
+    // A closed decision's thread stays open for follow-ups, counted from the close, or until answered when a newer
+    // question came up in it while it was pinned.
     for (const [ts, info] of Object.entries(state.activeThreads)) {
       if (info.pinned && !pinnedByTs.has(ts)) {
         info.pinned = false;
         info.updatedAtMs = nowMs;
-        info.expiresAtMs = nowMs + userThreadTtlMs;
+        if (info.expiresAtMs !== NEVER_EXPIRES) info.expiresAtMs = nowMs + threadTtlMs;
       }
     }
 
@@ -713,7 +734,7 @@ export async function run(ctx, deps = {}) {
               ...(linkedTarget ? { linkedTarget } : {}),
               createdAtMs: nowMs,
               updatedAtMs: nowMs,
-              expiresAtMs: nowMs + botPostTtlMs,
+              expiresAtMs: threadExpiryAfter([msg], 0, nowMs, threadTtlMs),
             };
           }
           advanceRootCursor(msg.ts);
@@ -768,11 +789,9 @@ export async function run(ctx, deps = {}) {
               kind: "user_wake",
               botId: defaultBotId,
               lastTs: msg.ts,
-              replyCount: msg.threadReplyCount || 0,
-              threadLatest: msg.threadLatest || "",
               createdAtMs: nowMs,
               updatedAtMs: nowMs,
-              expiresAtMs: nowMs + userThreadTtlMs,
+              expiresAtMs: nowMs + threadTtlMs,
             };
             deliveries.push({ threadTs: msg.ts, command: standaloneCmd.kind, ...d });
             advanceRootCursor(msg.ts);
@@ -816,6 +835,7 @@ export async function run(ctx, deps = {}) {
                 delete botPostInfo.linkedTarget;
                 botPostInfo.topLevelAnswered = true;
                 botPostInfo.updatedAtMs = nowMs;
+                botPostInfo.expiresAtMs = nowMs + threadTtlMs;
               }
               await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Stopped — revoked ${res.removedRules.length} rule(s), removed ${res.removedWatches.length} watch(es), and muted that thread.`, msg.ts, { bot: targetBotId || ctx.bot?.id, botsRoot, nowMs });
               deliveries.push({ threadTs: msg.ts, botPostTs: botPost.ts, mode: "deterministic_top_level_stop" });
@@ -846,17 +866,16 @@ export async function run(ctx, deps = {}) {
             if (botPostInfo) {
               botPostInfo.topLevelAnswered = true;
               botPostInfo.updatedAtMs = nowMs;
+              botPostInfo.expiresAtMs = nowMs + threadTtlMs;
             }
             state.activeThreads[anchorMsg.ts] = {
               kind: "user_wake",
               botId: targetBotId,
               fromBotPostTs: botPost.ts,
               lastTs: anchorMsg.ts,
-              replyCount: anchorMsg.threadReplyCount || 0,
-              threadLatest: anchorMsg.threadLatest || "",
               createdAtMs: nowMs,
               updatedAtMs: nowMs,
-              expiresAtMs: nowMs + userThreadTtlMs,
+              expiresAtMs: nowMs + threadTtlMs,
             };
             deliveries.push({ threadTs: anchorMsg.ts, topLevelReplyTo: botPost.ts, ...d });
             advanceRootCursor(anchorMsg.ts);
@@ -889,7 +908,7 @@ export async function run(ctx, deps = {}) {
           const d = deliverSelfDm(anchorInfo.botId, prompt);
           i = endIdx;
           anchorInfo.updatedAtMs = nowMs;
-          anchorInfo.expiresAtMs = nowMs + userThreadTtlMs;
+          anchorInfo.expiresAtMs = nowMs + threadTtlMs;
           deliveries.push({ threadTs: anchorMsg.ts, followUp: true, topLevelContinuation: true, ...d });
           advanceRootCursor(latestMsg.ts);
           continue;
@@ -939,11 +958,9 @@ export async function run(ctx, deps = {}) {
             kind: "user_wake",
             botId: defaultBotId,
             lastTs: msg.ts,
-            replyCount: msg.threadReplyCount || 0,
-            threadLatest: msg.threadLatest || "",
             createdAtMs: nowMs,
             updatedAtMs: nowMs,
-            expiresAtMs: nowMs + userThreadTtlMs,
+            expiresAtMs: nowMs + threadTtlMs,
           };
           deliveries.push({ threadTs: msg.ts, command: wakeStandalone.kind, ...d });
           advanceRootCursor(msg.ts);
@@ -978,12 +995,10 @@ export async function run(ctx, deps = {}) {
             kind: "user_wake",
             botId: targetBotId,
             lastTs: msg.ts,
-            replyCount: msg.threadReplyCount || 0,
-            threadLatest: msg.threadLatest || "",
             linkedTarget: { ...scope, link: cmd.linkTarget.link },
             createdAtMs: nowMs,
             updatedAtMs: nowMs,
-            expiresAtMs: nowMs + userThreadTtlMs,
+            expiresAtMs: nowMs + threadTtlMs,
           };
           await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Handed off to *${targetBotId}* — autonomous Q&A active for 24h on ${cmd.linkTarget.link}. Reply \`stop\` here anytime to cut it off immediately.`, msg.ts, { bot: targetBotId, botsRoot, nowMs });
           deliveries.push({ threadTs: msg.ts, takeover: activation.ruleId, ...d });
@@ -1001,11 +1016,9 @@ export async function run(ctx, deps = {}) {
           kind: "user_wake",
           botId: targetBotId,
           lastTs: msg.ts,
-          replyCount: msg.threadReplyCount || 0,
-          threadLatest: msg.threadLatest || "",
           createdAtMs: nowMs,
           updatedAtMs: nowMs,
-          expiresAtMs: nowMs + userThreadTtlMs,
+          expiresAtMs: nowMs + threadTtlMs,
         };
         deliveries.push({ threadTs: msg.ts, ...d });
         advanceRootCursor(msg.ts);
@@ -1020,18 +1033,18 @@ export async function run(ctx, deps = {}) {
     for (const [threadTs, info] of Object.entries(state.activeThreads)) {
       const pinnedInfo = pinnedByTs.get(threadTs) || null;
       const isPinned = Boolean(pinnedInfo);
-      const expiresAtMs = Number(info.expiresAtMs || Number(info.updatedAtMs || 0) + (info.kind === "bot_post" ? botPostTtlMs : userThreadTtlMs));
-      if (!isPinned && nowMs >= expiresAtMs) {
+      const root = rootByTs.get(threadTs);
+      const unchanged = root && root.threadReplyCount === Number(info.replyCount || 0) && (root.threadLatest || "") === (info.threadLatest || "");
+      // Expire only once a scan shows nothing new, so a reply sent while polling was down is still read.
+      if (!isPinned && scanned && nowMs >= Number(info.expiresAtMs || 0) && (unchanged || !root)) {
         delete state.activeThreads[threadTs];
         continue;
       }
-
-      const root = rootByTs.get(threadTs);
-      if (root && root.threadReplyCount === Number(info.replyCount || 0) && (root.threadLatest || "") === (info.threadLatest || "")) {
+      if (unchanged) {
         if (!info.lastTs && root.threadReplyCount === 0) info.lastTs = threadTs;
         continue;
       }
-      if (!root && !isPinned && nowMs - Number(info.lastScrolledPollMs || 0) < 180_000) continue;
+      if (!root && !isPinned && !scanned) continue;
 
       try {
         const tMsgs = await fetchThreadMessagesPaginated(ctx.mcp, channelId, threadTs);
@@ -1042,22 +1055,22 @@ export async function run(ctx, deps = {}) {
               messages: tMsgs,
               surfacedAt: pinnedInfo?.surfacedAt || "",
             });
-        const newOwnerReplies = [];
-        let newestTs = effectiveLastTs || threadTs;
-        for (const r of tMsgs.filter((m) => !m.isParent)) {
-          if (compareSlackTs(r.ts, newestTs) > 0) newestTs = r.ts;
-          if (compareSlackTs(r.ts, effectiveLastTs || threadTs) <= 0 || r.senderId !== ownerId || isBotAuthoredText(r.text)) continue;
-          newOwnerReplies.push(r);
-        }
+        const newReplies = tMsgs.filter((m) => !m.isParent && compareSlackTs(m.ts, effectiveLastTs || threadTs) > 0);
+        const newOwnerReplies = newReplies.filter((r) => r.senderId === ownerId && !isBotAuthoredText(r.text));
+        const markRead = () => {
+          info.lastTs = newReplies.at(-1)?.ts || effectiveLastTs || threadTs;
+          if (newReplies.length > 0) {
+            info.updatedAtMs = nowMs;
+            info.expiresAtMs = threadExpiryAfter(newReplies, info.expiresAtMs, nowMs, threadTtlMs);
+          }
+          if (newOwnerReplies.length > 0) info.ownerReplied = true;
+          // The count actually read: if it lags the channel's, the next scan opens the thread again.
+          info.replyCount = tMsgs.filter((m) => !m.isParent).length;
+          if (root) info.threadLatest = root.threadLatest || "";
+        };
 
         if (newOwnerReplies.length === 0) {
-          info.lastTs = newestTs;
-          if (root) {
-            info.replyCount = root.threadReplyCount;
-            info.threadLatest = root.threadLatest || "";
-          } else {
-            info.lastScrolledPollMs = nowMs;
-          }
+          markRead();
           continue;
         }
 
@@ -1079,12 +1092,7 @@ export async function run(ctx, deps = {}) {
             botId: info.botId || defaultBotId,
           });
           fleetMode = res.mode;
-          info.lastTs = newestTs;
-          info.ownerReplied = true;
-          info.updatedAtMs = nowMs;
-          if (!isPinned) info.expiresAtMs = nowMs + (info.kind === "bot_post" ? botPostTtlMs : userThreadTtlMs);
-          if (root) { info.replyCount = root.threadReplyCount; info.threadLatest = root.threadLatest || ""; }
-          else info.lastScrolledPollMs = nowMs;
+          markRead();
           deliveries.push({ threadTs, mode: res.kind, fleetMode: fleetMode.mode });
           continue;
         }
@@ -1093,12 +1101,7 @@ export async function run(ctx, deps = {}) {
           const res = stopTakeover({ botsRoot, channelId: info.linkedTarget.channelId, threadTs: info.linkedTarget.threadTs, mute: true, nowMs });
           delete info.linkedTarget;
           await sendSelfDmMessage(ctx.mcp, channelId, `🤖 Stopped — revoked ${res.removedRules.length} rule(s), removed ${res.removedWatches.length} watch(es), and muted that thread.`, threadTs, { bot: info.botId || ctx.bot?.id, botsRoot, nowMs });
-          info.lastTs = newestTs;
-          info.ownerReplied = true;
-          info.updatedAtMs = nowMs;
-          if (!isPinned) info.expiresAtMs = nowMs + (info.kind === "bot_post" ? botPostTtlMs : userThreadTtlMs);
-          if (root) { info.replyCount = root.threadReplyCount; info.threadLatest = root.threadLatest || ""; }
-          else info.lastScrolledPollMs = nowMs;
+          markRead();
           deliveries.push({ threadTs, mode: "deterministic_thread_stop" });
           continue;
         }
@@ -1138,37 +1141,19 @@ export async function run(ctx, deps = {}) {
         // Deliver FIRST; advance cursors ONLY after delivery succeeds!
         const d = deliverSelfDm(targetBotId, prompt);
         info.botId = targetBotId;
-        info.lastTs = newestTs;
-        info.ownerReplied = true;
-        info.updatedAtMs = nowMs;
-        if (!isPinned) {
-          info.expiresAtMs = nowMs + (info.kind === "bot_post" ? botPostTtlMs : userThreadTtlMs);
-        }
-        if (root) {
-          info.replyCount = root.threadReplyCount;
-          info.threadLatest = root.threadLatest || "";
-        } else {
-          info.lastScrolledPollMs = nowMs;
-        }
+        markRead();
         deliveries.push({ threadTs, followUp: true, ...(isPinned ? { pinnedDecisionId: pinnedByTs.get(threadTs).decisionId } : {}), ...d });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push({ scope: "thread", threadTs, botId: info.botId, error: msg });
+        // Unreadable and missing from a scan that reaches back to it: the post was deleted.
+        if (scanned && !root && !isPinned) delete state.activeThreads[threadTs];
       }
     }
 
-    // Never evict pinned open decision threads; cap ONLY unpinned threads by maxActiveThreads.
-    const pinnedEntries = [];
-    const unpinnedEntries = [];
-    for (const entry of Object.entries(state.activeThreads)) {
-      if (pinnedByTs.has(entry[0])) pinnedEntries.push(entry);
-      else unpinnedEntries.push(entry);
-    }
-    unpinnedEntries.sort((a, b) => Number(b[1].updatedAtMs || 0) - Number(a[1].updatedAtMs || 0));
-    state.activeThreads = Object.fromEntries([...pinnedEntries, ...unpinnedEntries.slice(0, maxActiveThreads)]);
-
     state.lastPollAtMs = nowMs;
     state.lastPollByBot = ctx.bot.id;
+    if (scanned) state.lastThreadScanMs = nowMs;
     writeJsonAtomic(statePath, state);
 
     if (errors.length > 0) {
@@ -1183,7 +1168,7 @@ export async function run(ctx, deps = {}) {
       lastPollAt: new Date(nowMs).toISOString(),
       lastPollByBot: ctx.bot.id,
       activeThreadCount: Object.keys(state.activeThreads).length,
-      pinnedDecisionCount: pinnedEntries.length,
+      pinnedDecisionCount: pinnedList.length,
       deliveries,
       ...(errors.length > 0 ? { errors } : {}),
     });

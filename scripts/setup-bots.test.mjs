@@ -7397,7 +7397,6 @@ test("decisions register + slack-self-dm CEO console durability: 96h pinned deci
         selfDmChannelId: "D111",
         defaultBotId: "chief-of-staff",
         selfDmMinPollIntervalMs: 0,
-        selfDmMaxActiveThreads: 2,
         triage: { enabled: false },
       }),
     );
@@ -7451,7 +7450,7 @@ test("decisions register + slack-self-dm CEO console durability: 96h pinned deci
             if (!args.cursor) return channelPages[0];
             return channelPages[1] || { messages: "Channel: DM (D111)" };
           }
-          if (tool === "slack_read_thread") return threadPayloads.get(args.message_ts) ?? threadPayload;
+          if (tool === "slack_read_thread") return threadPayloads.get(args.message_ts) ?? (args.message_ts === pinTs ? threadPayload : "");
           return "";
         },
       },
@@ -7493,8 +7492,8 @@ test("decisions register + slack-self-dm CEO console durability: 96h pinned deci
     closeDecision(dir, decision.id, { resolution: "Option A" });
     assert.equal(listOpenDecisions(dir).totalOpen, 0);
 
-    // A post seen before its decision is registered carries the short bot-post expiry. Closing that decision hours
-    // later must still leave the thread open for the owner's follow-up, counted from the close.
+    // Closing a decision hours after its post was first seen must still leave the thread open for the owner's
+    // follow-up, counted from the close.
     const h = 3600 * 1000;
     const t1 = t0 + 100 * h;
     const postTs = `${t1 / 1000}.000001`;
@@ -7531,6 +7530,194 @@ test("decisions register + slack-self-dm CEO console durability: 96h pinned deci
     assert.equal(sentToBots.length, 5, "reply after the decision closed is delivered");
     assert.equal(sentToBots[4].botId, "billing");
     assert.match(sentToBots[4].message, /Actually, change one thing/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("slack-self-dm: a thread keeps listening however many newer threads there are, and an unanswered card until it is answered or closed", async () => {
+  const { closeDecision, upsertDecision } = await import(
+    new URL("../packages/extensions/bots/templates/decisions.mjs", import.meta.url).href
+  );
+  const { run: runSelfDm } = await import(
+    new URL("../packages/extensions/bots/templates/slack-self-dm.mjs", import.meta.url).href
+  );
+  const dir = mkdtempSync(join(tmpdir(), "pi-self-dm-listening-"));
+  try {
+    mkdirSync(join(dir, "_shared", "state"), { recursive: true });
+    for (const id of ["chief-of-staff", "billing"]) {
+      mkdirSync(join(dir, id), { recursive: true });
+      writeFileSync(join(dir, id, "bot.json"), JSON.stringify({ id, name: id, role: id }));
+    }
+    writeFileSync(
+      join(dir, "_shared", "slack-inbox.config.json"),
+      JSON.stringify({ ownerUserId: "U111", ownerName: "Owner", selfDmChannelId: "D111", selfDmMinPollIntervalMs: 0, triage: { enabled: false } }),
+    );
+
+    // A stand-in for the Slack DM: `oldest` and per-root reply counts behave like the real tool's.
+    const roots = new Map();
+    const ts = (ms) => `${Math.floor(ms / 1000)}.000001`;
+    const say = (ms, text) => (roots.set(ts(ms), { text, replies: [] }), ts(ms));
+    const reply = (root, ms, text) => roots.get(root).replies.push({ ts: ts(ms), text });
+    let threadReads = 0;
+    let failNextThreadRead = false;
+    let threadLag = 0;
+    const call = async (tool, args) => {
+      if (tool === "slack_read_channel") {
+        assert.match(args.oldest || "0.0", /^\d+\.\d+$/);
+        const shown = [...roots].filter(([t]) => Number(t) >= Number(args.oldest || 0)).sort((a, b) => Number(b[0]) - Number(a[0]));
+        return JSON.stringify({
+          messages: `Channel: DM (D111)\n\n${shown
+            .map(([t, r]) => `=== Message from Owner (U111) at 10:00 ===\nMessage TS: ${t}\n> ${r.text}${r.replies.length ? `\n> Thread: ${r.replies.length} replies (latest: ${r.replies.at(-1).ts})` : ""}`)
+            .join("\n\n")}`,
+        });
+      }
+      threadReads++;
+      if (failNextThreadRead) {
+        failNextThreadRead = false;
+        throw new Error("simulated Slack failure");
+      }
+      if (!roots.has(args.message_ts)) throw new Error("no such thread");
+      const { text, replies: all } = roots.get(args.message_ts);
+      const replies = all.slice(0, all.length - threadLag);
+      return JSON.stringify({
+        messages: `=== THREAD PARENT MESSAGE ===\nFrom: Owner (U111)\nTime: 10:00\nMessage TS: ${args.message_ts}\n> ${text}\n\n=== THREAD REPLIES (${replies.length} total) ===${replies
+          .map((x, i) => `\n\n--- Reply ${i + 1} of ${replies.length} ---\nFrom: Owner (U111)\nTime: 10:00\nMessage TS: ${x.ts}\n> ${x.text}`)
+          .join("")}`,
+      });
+    };
+    const delivered = [];
+    const poll = (nowMs) =>
+      runSelfDm({
+        botsRoot: dir,
+        bot: { id: "chief-of-staff", dir: join(dir, "chief-of-staff") },
+        state: {},
+        saveState: async () => {},
+        emit: (m) => delivered.push(["chief-of-staff", m]),
+        sendToBot: (botId, m) => (delivered.push([botId, m]), { botId, active: true }),
+        listBots: () => ["chief-of-staff", "billing"].map((id) => ({ id, name: id, role: id, active: true })),
+        now: () => nowMs,
+        mcp: { call },
+      });
+    const answers = () => delivered.map(([bot, m]) => [bot, m.split("**Owner wrote:**\n")[1].split("\n")[0]]);
+
+    const min = 60_000;
+    const h = 60 * min;
+    const day = 24 * h;
+    const t0 = Date.parse("2026-12-10T08:00:00.000Z");
+    say(t0 - h, "🤖 baseline");
+    await poll(t0);
+
+    // The owner's thread goes quiet while a day's worth of newer threads and decisions comes and goes.
+    const thread = say(t0 + min, "hey billing check the invoices");
+    await poll(t0 + 2 * min);
+    for (let i = 0; i < 12; i++) {
+      const at = t0 + h + i * 5 * min;
+      const post = say(at, `🤖 [chief-of-staff] *Decision:* Question ${i}?`);
+      const { decision } = upsertDecision(dir, { ownerBot: "chief-of-staff", title: `Question ${i}?`, dedupeKey: `q${i}`, slackThreadTs: post }, at);
+      await poll(at + min);
+      closeDecision(dir, decision.id, { resolution: "Yes" });
+      await poll(at + 2 * min);
+    }
+    reply(thread, t0 + 4 * h, "🤖 [billing] *Approval needed:* Send the refunds?");
+    await poll(t0 + 4 * h + 4 * min);
+    reply(thread, t0 + 4 * h + 5 * min, "Yes");
+    await poll(t0 + 4 * h + 8 * min);
+    assert.deepEqual(answers(), [["billing", "check the invoices"], ["billing", "Yes"]], "newer threads must not push out an older one");
+
+    // Quiet threads cost nothing: with a dozen tracked and none changed, no thread is opened.
+    threadReads = 0;
+    await poll(t0 + 4 * h + 12 * min);
+    assert.equal(threadReads, 0, "unchanged threads are not opened");
+
+    // A reply sent before the poller first sees the thread is still read.
+    const early = say(t0 + 4 * h + 13 * min, "hey billing check the credits");
+    reply(early, t0 + 4 * h + 13 * min + 20_000, "Only this month's");
+    await poll(t0 + 4 * h + 16 * min);
+    assert.deepEqual(answers().slice(2), [["billing", "check the credits"], ["billing", "Only this month's"]]);
+    delivered.splice(2);
+
+    // When the thread read lags the channel's reply count, the reply is picked up by a later scan.
+    reply(thread, t0 + 4 * h + 20 * min, "And the taxes");
+    threadLag = 1;
+    await poll(t0 + 4 * h + 21 * min);
+    assert.equal(delivered.length, 2);
+    threadLag = 0;
+    await poll(t0 + 4 * h + 25 * min);
+    assert.deepEqual(answers().slice(2), [["billing", "And the taxes"]]);
+    delivered.splice(2);
+
+    // A question asked while an earlier decision still pins the thread outlives that decision's close.
+    const pinned = say(t0 + 4 * h + 26 * min, "🤖 [billing] *Decision:* Move the invoices?");
+    const { decision: first } = upsertDecision(dir, { ownerBot: "billing", title: "Move the invoices?", dedupeKey: "move", slackThreadTs: pinned }, t0 + 4 * h + 26 * min);
+    await poll(t0 + 4 * h + 27 * min);
+    reply(pinned, t0 + 4 * h + 28 * min, "Yes, move them");
+    reply(pinned, t0 + 4 * h + 29 * min, "🤖 [billing] *Decision:* Delete the old copies?");
+    await poll(t0 + 4 * h + 31 * min);
+    closeDecision(dir, first.id, { resolution: "Yes" });
+    await poll(t0 + 4 * h + 35 * min);
+    assert.deepEqual(answers().slice(2), [["billing", "Yes, move them"]]);
+    delivered.splice(2);
+
+    // A failed read is retried on the next scan, not lost.
+    reply(thread, t0 + 5 * h, "One more thing");
+    failNextThreadRead = true;
+    await poll(t0 + 5 * h + 4 * min);
+    assert.equal(delivered.length, 2);
+    await poll(t0 + 5 * h + 8 * min);
+    assert.deepEqual(answers()[2], ["billing", "One more thing"]);
+
+    // Unanswered cards outlive the normal lifetime, as a post of their own or as a reply, registered or not.
+    const cardPost = say(t0 + day, "🤖 [billing] *Decision:* Rename the plan?");
+    reply(thread, t0 + day, "🤖 [billing] *Approval needed:* Close the account?");
+    const plainPost = say(t0 + day + min, "🤖 _Digest_: all quiet");
+    const alertPost = say(t0 + day + min + 20_000, "🤖 [billing] 🚨 *Approval needed:* Stop the payouts?");
+    const settledPost = say(t0 + day + 2 * min, "🤖 [billing] *Decision:* Still relevant?");
+    const answeredPost = say(t0 + day + 3 * min, "🤖 [billing] *Decision:* Pay early?");
+    await poll(t0 + day + 4 * min);
+    reply(thread, t0 + day + 5 * min, "🤖 [billing] One detail I left out.");
+    reply(settledPost, t0 + day + 5 * min, "🤖 ✅ Done: no longer needed");
+    reply(answeredPost, t0 + day + 5 * min, "No");
+    await poll(t0 + day + 8 * min);
+    assert.deepEqual(answers()[3], ["billing", "No"]);
+    // A decision settled elsewhere leaves its thread open for follow-ups for the normal lifetime, not forever.
+    const closedPost = say(t0 + day + 9 * min, "🤖 [billing] *Decision:* Change the due date?");
+    await poll(t0 + day + 12 * min);
+    const { decision: elsewhere } = upsertDecision(dir, { ownerBot: "billing", title: "Change the due date?", dedupeKey: "due", slackThreadTs: closedPost }, t0 + day + 13 * min);
+    // A decision registered with a thread id that is not a Slack timestamp must not stop polling.
+    upsertDecision(dir, { ownerBot: "billing", title: "Bad link", dedupeKey: "bad", slackThreadTs: "p1797494400000001" }, t0 + day + 13 * min);
+    await poll(t0 + day + 16 * min);
+    closeDecision(dir, elsewhere.id, { resolution: "Yes" });
+    await poll(t0 + day + 20 * min);
+    await poll(t0 + 4 * day);
+    reply(closedPost, t0 + 4 * day + min, "Which date?");
+    await poll(t0 + 4 * day + 4 * min);
+    assert.deepEqual(answers()[4], ["billing", "Which date?"]);
+    const closedQuietPost = say(t0 + 4 * day + 5 * min, "🤖 [billing] *Decision:* Skip the reminder?");
+    await poll(t0 + 4 * day + 8 * min);
+    const { decision: quietClose } = upsertDecision(dir, { ownerBot: "billing", title: "Skip the reminder?", dedupeKey: "skip", slackThreadTs: closedQuietPost }, t0 + 4 * day + 9 * min);
+    await poll(t0 + 4 * day + 12 * min);
+    closeDecision(dir, quietClose.id, { resolution: "Yes" });
+    await poll(t0 + 4 * day + 16 * min);
+    const late = t0 + 20 * day;
+    for (let at = t0 + 5 * day; at < late; at += day) await poll(at);
+    threadReads = 0;
+    await poll(late - min);
+    assert.equal(threadReads, 1, "only the badly registered thread is retried; old open cards are not opened either while nothing changes");
+    for (const root of [cardPost, thread, pinned, alertPost, plainPost, settledPost, answeredPost, closedPost, closedQuietPost]) reply(root, late, `Answer to ${root}`);
+    await poll(late + 4 * min);
+    assert.deepEqual(
+      answers().slice(5).map(([bot, text]) => `${bot}: ${text}`).sort(),
+      [cardPost, thread, pinned, alertPost].map((root) => `billing: Answer to ${root}`).sort(),
+      "only the threads with an open card are still listening after 20 days",
+    );
+
+    // A reply sent while polling was down for longer than the lifetime is read before the thread expires.
+    const quiet = say(late + 5 * min, "🤖 [billing] _Status_: all paid");
+    await poll(late + 8 * min);
+    reply(quiet, late + h, "Which ones?");
+    await poll(late + 9 * day);
+    assert.deepEqual(answers().at(-1), ["billing", "Which ones?"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

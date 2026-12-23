@@ -4,7 +4,7 @@
 //   - Chief of Staff vets, publishes a Decision Card with `🤖 [<ownerBot>]`, and calls `markSurfaced`
 //     (attaching `slackThreadTs` + `slackLink`, setting status `open`).
 //   - `slack-self-dm.mjs` merges `getOpenPinnedThreads()` so open Decision Card threads never expire
-//     or get evicted and always route the owner's replies straight to `ownerBot`.
+//     and always route the owner's replies straight to `ownerBot`.
 //   - Specialists close decisions once resolved (`closeDecision`), keeping `decisions.json` clean.
 //
 // CLI usage:
