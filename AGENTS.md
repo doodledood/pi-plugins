@@ -8,6 +8,10 @@
 - Nothing copies agent rules into or out of this repository automatically. When a person asks to bring a rule in, rewrite it for any reader instead of copying the file. Never add a schedule, hook or agent-chosen step that copies them. Reasons: `docs/adr/20261222-keep-this-repository-a-general-seed-that-nothing-copies-into.md`.
 - Verify changes through `scripts/verify` (see *Project surfaces*); its `project-checks` recipe runs the structure check, every typecheck and every test.
 
+## Fixing a fault
+
+Before fixing a fault, write down what in the design allows it, every earlier fix to that part, and the design where it can't happen. If it isn't the first of its kind, build that design and remove the earlier fixes; add a check only for what no design can hold. A true one-off gets a small fix.
+
 ## Sync checklist for resource changes
 
 When adding, removing, renaming, or moving an extension/theme, keep all install surfaces in sync in the same change:
@@ -24,7 +28,7 @@ If an extension starts reading or writing local files, env vars, credentials, br
 
 ## Project surfaces
 
-<!-- setup-project surfaces v38 -->
+<!-- setup-project surfaces v49 -->
 
 This project keeps its direction, vocabulary, and decision memory in the repo — shared
 ground for every contributor and agent, regardless of tooling. Read `NORTH_STAR.md` and
@@ -73,7 +77,11 @@ ground for every contributor and agent, regardless of tooling. Read `NORTH_STAR.
 - **Verification** — `scripts/verify`: how this project checks that its work still does its job.
   Run it before saying a change works, when reproducing a reported problem, and when a change
   touches something one of its recipes covers (`scripts/verify list` shows them); a change that
-  needs a check no recipe has adds one. Every check this project keeps is a recipe, the checks it
+  needs a check no recipe has — or cannot directly observe what it changes — extends the
+  harness with reusable checks or model-readable views (keeping generated captures
+  uncommitted). Every change deletes throwaway scripts and keeps checks it meets sound and
+  clean without weakening coverage or editing frozen scoring suites, reporting an overhaul
+  that is a project of its own or unrelated edits barred by project rules instead. Every check this project keeps is a recipe, the checks it
   runs across the whole tree among them: call their commands directly while iterating, and drive the recipe for the
   evidence a change rests on. Recipes without the ask-first mark are free: run them as often as
   they help.
